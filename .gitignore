@@ -4,3 +4,6 @@ raw/
 node_modules/
 __pycache__/
 .superpowers/
+.venv/
+*.egg-info/
+.pytest_cache/
