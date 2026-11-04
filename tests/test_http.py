@@ -46,12 +46,35 @@ def test_405_com_problem_json_é_falha(servidor_falso):
         http.Cliente("teste").obter(servidor_falso.url("/prob"))
 
 
-def test_disjuntor_abre_apos_5_falhas(servidor_falso):
+def test_disjuntor_abre_apos_5_chamadas_falhas_sem_tocar_a_rede(servidor_falso):
     servidor_falso.responder("/morto", status=503)
-    c = http.Cliente("teste", falhas_para_abrir=5)
+    c = http.Cliente("teste", falhas_para_abrir=5, tentativas=1)
     for _ in range(5):
-        with pytest.raises(http.FonteIndisponivel):
+        with pytest.raises(http.FonteIndisponivel) as e:
             c.obter(servidor_falso.url("/morto"))
+        assert not isinstance(e.value, http.DisjuntorAberto)
+    assert servidor_falso.chamadas("/morto") == 5
     with pytest.raises(http.DisjuntorAberto):
         c.obter(servidor_falso.url("/morto"))
-    assert servidor_falso.chamadas("/morto") == 5
+    assert servidor_falso.chamadas("/morto") == 5  # a sexta chamada nao foi a rede
+
+
+def test_retentativas_nao_alimentam_o_disjuntor(servidor_falso):
+    # 504 intermitente: falhas dentro de uma chamada que acaba dando certo nao contam
+    servidor_falso.responder("/morto", status=503)
+    c = http.Cliente("teste", falhas_para_abrir=5, tentativas=3)
+    for _ in range(4):
+        with pytest.raises(http.FonteIndisponivel) as e:
+            c.obter(servidor_falso.url("/morto"))
+        assert not isinstance(e.value, http.DisjuntorAberto)
+    assert servidor_falso.chamadas("/morto") == 12  # 4 chamadas x 3 tentativas
+    servidor_falso.responder("/morto", status=200)
+    assert c.obter(servidor_falso.url("/morto")) == b'{"ok":true}'
+
+
+def test_uma_chamada_retenta_ate_o_limite_de_tentativas(servidor_falso):
+    servidor_falso.responder("/instavel", status=504)
+    c = http.Cliente("teste", tentativas=3)
+    with pytest.raises(http.FonteIndisponivel):
+        c.obter(servidor_falso.url("/instavel"))
+    assert servidor_falso.chamadas("/instavel") == 3

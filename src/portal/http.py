@@ -94,9 +94,9 @@ class Cliente:
             try:
                 corpo = self._requisitar(url, tipo_esperado, params)
             except _Falha as f:
-                self._registrar_falha()
                 ultimo = FonteIndisponivel(self.fonte, url, f.motivo)
                 if not f.transitoria:
+                    self._registrar_falha()
                     raise ultimo from None
                 espera_servidor = f.retry_after
             else:
@@ -106,6 +106,9 @@ class Cliente:
             if tentativa < self.tentativas - 1:
                 backoff = self.espera_base * (2**tentativa)
                 time.sleep(min(ESPERA_TETO, max(backoff, espera_servidor or 0.0)))
+        # O disjuntor conta chamadas que desistiram, nao tentativas: a retentativa absorve
+        # a falha transitoria dentro da chamada; o disjuntor abandona a fonte morta entre chamadas.
+        self._registrar_falha()
         assert ultimo is not None
         raise ultimo
 
