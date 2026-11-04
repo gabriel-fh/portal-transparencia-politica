@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 # Identificavel e descritivo de proposito: APIs federais barram o curl/* padrao (HTTP 403).
-USER_AGENT_PADRAO = "portal-transparencia-politica/0.1 (projeto de dados abertos; pesquisa civica)"
+USER_AGENT_PADRAO = "portal-transparencia-politica/0.1 (projeto de dados abertos; pesquisa civica; +https://github.com/gabriel-fh/portal-transparencia-politica)"
 PG_DSN_PADRAO = "postgresql://portal:portal@localhost:5432/portal"
 
 

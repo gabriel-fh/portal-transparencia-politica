@@ -62,6 +62,8 @@ class Cliente:
         tentativas: int = TENTATIVAS_PADRAO,
         espera_base: float | None = None,
     ):
+        if tentativas < 1:
+            raise ValueError(f"tentativas deve ser >= 1, recebido {tentativas}")
         self.fonte = fonte
         self.falhas_para_abrir = falhas_para_abrir
         self.tentativas = tentativas
@@ -96,7 +98,9 @@ class Cliente:
             except _Falha as f:
                 ultimo = FonteIndisponivel(self.fonte, url, f.motivo)
                 if not f.transitoria:
-                    self._registrar_falha()
+                    # 404 e afins dizem que o recurso nao existe, nao que a fonte morreu.
+                    if f.fonte_doente:
+                        self._registrar_falha()
                     raise ultimo from None
                 espera_servidor = f.retry_after
             else:
@@ -109,8 +113,7 @@ class Cliente:
         # O disjuntor conta chamadas que desistiram, nao tentativas: a retentativa absorve
         # a falha transitoria dentro da chamada; o disjuntor abandona a fonte morta entre chamadas.
         self._registrar_falha()
-        assert ultimo is not None
-        raise ultimo
+        raise ultimo  # tentativas >= 1 garante que ha uma falha registrada
 
     def _registrar_falha(self) -> None:
         with self._trava:
@@ -130,16 +133,33 @@ class Cliente:
             )
         recebido = _tipo_base(r.headers.get("content-type"))
         if recebido != _tipo_base(tipo_esperado):
-            raise _Falha(f"tipo de conteudo inesperado: {recebido or 'ausente'}, esperado {tipo_esperado}")
+            raise _Falha(
+                f"tipo de conteudo inesperado: {recebido or 'ausente'}, esperado {tipo_esperado}",
+                fonte_doente=True,
+            )
         return r.content
 
     def fechar(self) -> None:
         self._http.close()
 
+    def __enter__(self) -> "Cliente":
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.fechar()
+
 
 class _Falha(Exception):
-    def __init__(self, motivo: str, transitoria: bool = False, retry_after: float | None = None):
+    def __init__(
+        self,
+        motivo: str,
+        transitoria: bool = False,
+        retry_after: float | None = None,
+        fonte_doente: bool = False,
+    ):
         super().__init__(motivo)
         self.motivo = motivo
         self.transitoria = transitoria
+        # Transitoria (429, 5xx, rede) sempre indica fonte doente; o resto so se marcado.
+        self.fonte_doente = fonte_doente or transitoria
         self.retry_after = retry_after
