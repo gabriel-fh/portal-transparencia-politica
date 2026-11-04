@@ -1,0 +1,53 @@
+"""Acesso ao Postgres: conexao, migracoes e registro de proveniencia."""
+from datetime import date
+from pathlib import Path
+
+import psycopg
+
+from portal.config import Settings
+
+
+def connect() -> psycopg.Connection:
+    return psycopg.connect(Settings().pg_dsn)
+
+
+def migrate(conn: psycopg.Connection, sql_dir: Path) -> list[str]:
+    """Aplica em ordem de nome os .sql ainda nao registrados; devolve os nomes aplicados.
+
+    Cada arquivo roda numa transacao propria junto com o seu registro em schema_migracao.
+    """
+    with conn.transaction():
+        conn.execute(
+            "create table if not exists schema_migracao ("
+            "nome text primary key, aplicada_em timestamptz not null default now())"
+        )
+        ja = {linha[0] for linha in conn.execute("select nome from schema_migracao")}
+    aplicadas = []
+    for arquivo in sorted(sql_dir.glob("*.sql"), key=lambda p: p.name):
+        if arquivo.name in ja:
+            continue
+        with conn.transaction():
+            conn.execute(arquivo.read_text(encoding="utf-8"))
+            conn.execute("insert into schema_migracao (nome) values (%s)", (arquivo.name,))
+        aplicadas.append(arquivo.name)
+    return aplicadas
+
+
+def registrar_coleta(
+    conn: psycopg.Connection,
+    fonte: str,
+    recurso: str,
+    url: str,
+    caminho_raw: str,
+    status: str,
+    registros: int | None,
+    dt_fato: date | None,
+) -> int:
+    """Insere uma linha em coleta (dt_coleta = agora) e devolve o id."""
+    with conn.transaction():
+        linha = conn.execute(
+            "insert into coleta (fonte, recurso, url, caminho_raw, status, registros, dt_fato) "
+            "values (%s, %s, %s, %s, %s, %s, %s) returning id",
+            (fonte, recurso, url, caminho_raw, status, registros, dt_fato),
+        ).fetchone()
+    return linha[0]
