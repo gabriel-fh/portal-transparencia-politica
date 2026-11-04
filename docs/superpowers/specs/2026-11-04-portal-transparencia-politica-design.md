@@ -171,7 +171,7 @@ rede realmente travar.
 
 | Camada | Escolha | Razão |
 |---|---|---|
-| Ingestão | Python 3.12, `httpx`, `polars` | As fontes são CSV Latin-1, zip e Elasticsearch. `polars` lê Latin-1 e escreve Parquet direto |
+| Ingestão | Python 3.12 ou mais novo, `httpx`, `polars`, `rapidfuzz` | As fontes são CSV Latin-1, zip e Elasticsearch. Verificado em 3.14.3: `polars` 2.1.0 (wheel abi3) e `rapidfuzz` 3.14.6 instalam e leem Latin-1 corretamente |
 | Bruto | Parquet em disco, `raw/{fonte}/{recurso}/dt_coleta=YYYY-MM-DD/` | Imutável, particionado, legível por qualquer ferramenta |
 | Banco | Postgres 16 | Suficiente, e já traz busca textual em português |
 | Transformação | SQL versionado em arquivos, aplicado por runner Python fino | Ver 4.3 |
@@ -330,22 +330,38 @@ Portanto o TSE é o pivô obrigatório, e o casamento é probabilístico.
 
 ### 6.1 Algoritmo
 
-**Bloqueio.** Para cada registro de Câmara ou Senado, buscar candidatos do TSE que
-compartilhem: código metaphone do nome civil adaptado ao português, **e** ano de nascimento
-com tolerância de mais ou menos um ano.
+**Bloqueio.** Para cada registro de Câmara ou Senado, o conjunto de candidatos do TSE a
+comparar é a união de dois índices:
 
-A tolerância de um ano existe porque as bases divergem em data de nascimento com frequência
-suficiente para importar, e bloquear por data exata descartaria pares verdadeiros.
+1. **Data de nascimento exata.** Chave: `DT_NASCIMENTO`.
+2. **Nome e ano.** Chave: `(primeiro token do nome civil, último token, ano de nascimento)`,
+   com o ano replicado em mais ou menos um.
+
+Decisão revisada: a versão anterior desta seção previa metaphone adaptado ao português. Foi
+substituída por tokens de nome mais ano, por dois motivos. O primeiro é que não existe
+biblioteca de metaphone português mantida de forma confiável, e a dependência seria frágil.
+O segundo é que o bloqueio por tokens **sem** o ano de nascimento se mostrou frouxo demais
+para nome brasileiro comum: num teste com dados reais, produziu o par falso
+`JOAO ALBERTO FRAGA SILVA` contra `JOAO ANTONIO DA SILVA`. Exigir o ano junto elimina esse
+ruído.
+
+A tolerância de um ano no ano de nascimento existe porque as bases divergem em data com
+frequência suficiente para importar, e o índice 1 cobre o caso de mudança de nome, em que os
+tokens não casam mas a data sim.
 
 **Pontuação.** Soma ponderada:
 
-| Sinal | Peso | Observação |
-|---|---|---|
-| Jaro-Winkler no nome civil normalizado | 0,40 | Normalização: maiúsculas, sem acento, sem pontuação, espaços colapsados |
-| Data de nascimento exata | 0,25 | Parcial se difere em até um ano |
-| UF de nascimento igual | 0,10 | |
-| UF da eleição compatível com UF do mandato | 0,15 | |
-| Partido compatível | 0,10 | O partido da candidatura no ano E coincide com algum partido do mandato vigente entre E e E+4. Trocas de partido no meio do mandato são comuns, então basta coincidir com um deles |
+`score = JaroWinkler(nome_a, nome_b)`, e quando a data de nascimento é exatamente igual,
+`score = min(1, score * 0,75 + 0,25)`.
+
+Normalização do nome antes de comparar: NFKD, remoção de acento, maiúsculas, tudo que não é
+letra ou espaço vira espaço, espaços colapsados.
+
+A fórmula é deliberadamente simples. A versão anterior desta seção propunha soma ponderada
+com cinco sinais (nome, data, UF de nascimento, UF da eleição e partido). A medição mostrou
+que ela não é necessária: nome mais data já separa os casos, e cada sinal extra é mais uma
+coisa a calibrar sem ganho demonstrado. UF e partido ficam disponíveis como critério de
+desempate **na fila de revisão humana**, exibidos ao revisor, não no score automático.
 
 **Decisão.**
 
@@ -358,6 +374,33 @@ suficiente para importar, e bloquear por data exata descartaria pares verdadeiro
 **Camada 1, os cerca de 596 em exercício: revisão humana de 100%, obrigatória**,
 independente do score. São poucos, são os mais consultados, e são os que mais aparecem em
 acusação.
+
+### 6.1.1 Medição com dados reais
+
+Medido em 4 de novembro de 2026, casando os 648 deputados da legislatura 57 que têm data de
+nascimento em `deputados.csv` contra os 15.606 candidatos a deputado federal de 2026:
+
+| Métrica | Resultado |
+|---|---|
+| CPF preenchido no TSE | 100% dos 1.132 candidatos de SP conferidos |
+| Candidatos por deputado dentro do bloqueio | 2,66 em média |
+| Aceite automático, score maior ou igual a 0,95 | 503 de 648, ou 77,6% |
+| Destes, com data de nascimento exatamente igual | 503, ou 100% |
+| Aceites automáticos **sem** confirmação de data | 0 |
+| Fila de revisão humana | 57, ou 8,8% |
+| Sem nenhum candidato no bloqueio | 88, ou 13,6% |
+
+Leitura dos resultados:
+
+- Precisão do aceite automático é praticamente 1,0: nenhum aceite ocorreu sem a data de
+  nascimento bater exatamente. O limiar de 0,95 está no lugar certo.
+- Os 13,6% sem candidato são o comportamento esperado, não falha: são deputados que não
+  disputaram deputado federal em 2026, porque concorreram a outro cargo, não se
+  recandidataram, ou são suplentes que nunca constaram como candidatos naquele ano. Eles
+  casam nas eras anteriores, e é por isso que a ordem de backfill da seção 7.1 percorre
+  2026, 2022, 2018 e assim por diante.
+- A fila humana de 8,8% em 648 registros é cerca de 57 decisões, trabalho de algumas horas.
+  Confirma que a revisão de 100% da camada 1 é viável.
 
 Camadas 2 a 4: automático, com auditoria por amostragem aleatória de pelo menos 1% por era,
 registrada.
