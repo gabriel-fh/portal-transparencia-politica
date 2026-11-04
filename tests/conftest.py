@@ -5,6 +5,9 @@ funciona. Quem quiser acessar por nome de coluna abre o proprio cursor:
 `conn.cursor(row_factory=psycopg.rows.dict_row)`.
 """
 import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import psycopg
@@ -38,3 +41,98 @@ def conn(dsn_teste):
 @pytest.fixture
 def sql_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "sql"
+
+
+class ServidorFalso:
+    """Servidor HTTP real em thread, com respostas roteirizadas por caminho.
+
+    Caminho sem roteiro responde 200 com `{"ok":true}`. Usado pelos testes de cliente HTTP
+    (nao ha mock de httpx: o que importa e o comportamento real no fio).
+    """
+
+    CORPO_OK = b'{"ok":true}'
+
+    def __init__(self):
+        self._roteiros: dict[str, dict] = {}
+        self._contagem: dict[str, int] = {}
+        self._instantes: dict[str, list[float]] = {}
+        self._trava = threading.Lock()
+        self.ultimo_user_agent: str | None = None
+        self.ultimo_accept: str | None = None
+        servidor = self
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._criar_handler(servidor))
+        self._httpd.daemon_threads = True
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _criar_handler(servidor):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                caminho = self.path.split("?", 1)[0]
+                status, headers, tipo, corpo = servidor._registrar(
+                    caminho, self.headers.get("User-Agent"), self.headers.get("Accept")
+                )
+                self.send_response(status)
+                self.send_header("Content-Type", tipo)
+                self.send_header("Content-Length", str(len(corpo)))
+                for nome, valor in headers.items():
+                    self.send_header(nome, valor)
+                self.end_headers()
+                self.wfile.write(corpo)
+
+            def log_message(self, *args):
+                pass
+
+        return Handler
+
+    def _registrar(self, caminho, user_agent, accept):
+        with self._trava:
+            self.ultimo_user_agent = user_agent
+            self.ultimo_accept = accept
+            self._contagem[caminho] = self._contagem.get(caminho, 0) + 1
+            self._instantes.setdefault(caminho, []).append(time.monotonic())
+            r = self._roteiros.get(caminho)
+            if r is None:
+                return 200, {}, "application/json", self.CORPO_OK
+            resposta = (r["status"], r["headers"], r["tipo"], r["corpo"])
+            if r["depois_ok"]:
+                del self._roteiros[caminho]
+            return resposta
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_address[1]}{path}"
+
+    def responder(self, path, *, status=200, headers=None, tipo="application/json",
+                  corpo=CORPO_OK, depois_ok=False):
+        """Roteiriza a resposta de `path`; com `depois_ok`, so a primeira chamada usa o roteiro."""
+        with self._trava:
+            self._roteiros[path] = {
+                "status": status, "headers": headers or {}, "tipo": tipo,
+                "corpo": corpo, "depois_ok": depois_ok,
+            }
+
+    def chamadas(self, path: str) -> int:
+        with self._trava:
+            return self._contagem.get(path, 0)
+
+    def esperou_ao_menos(self, segundos: float) -> bool:
+        """True se algum par de chamadas consecutivas ao mesmo caminho teve intervalo >= segundos."""
+        with self._trava:
+            for instantes in self._instantes.values():
+                for antes, depois in zip(instantes, instantes[1:]):
+                    if depois - antes >= segundos:
+                        return True
+        return False
+
+    def fechar(self):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+@pytest.fixture
+def servidor_falso():
+    s = ServidorFalso()
+    yield s
+    s.fechar()
