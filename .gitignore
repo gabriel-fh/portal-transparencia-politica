@@ -3,3 +3,4 @@ raw/
 .env
 node_modules/
 __pycache__/
+.superpowers/
