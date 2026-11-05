@@ -395,6 +395,13 @@ def _exigir_sem_colisao_de_mandato(conn, manter: int, absorver: int) -> None:
     antes), e esta guarda existe porque "nao alcancavel hoje"
     ja deixou de ser verdade duas vezes neste projeto, as duas por causa de um conserto.
     """
+    # POR QUE a guarda considera o `codigo_mandato` (e por que dois mandatos de senador no mesmo dia, na
+    # mesma pessoa, sao legitimos): a FONTE publica isso. Medido em 2026-11-05, o senador 6295 tem dois
+    # Titulares (CodigoMandato 582 e 592) com o mesmo inicio, a mesma UF e as mesmas duas legislaturas, e
+    # janelas de exercicio complementares (1 em 2020 e 11 de 2020 em diante). Uma pessoa com duas cadeiras
+    # comecando no mesmo dia e dado real, e depois de uma fusao e a mesma situacao. O que continua
+    # impossivel e o MESMO codigo nas duas pessoas (ou ambos sem codigo, como na Camara), e e isso que
+    # esta consulta recusa. A 018 afrouxou a guarda de proposito; a razao fica aqui porque e ela que envelhece.
     conflito = conn.execute(
         "select a.id, b.id, a.cargo, a.inicio from mandato a "
         "join mandato b on b.pessoa_id = %(manter)s and b.cargo = a.cargo "

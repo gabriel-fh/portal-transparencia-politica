@@ -15,6 +15,17 @@ def _vazio_para_nulo(coluna: str) -> pl.Expr:
     return pl.when(texto == "").then(None).otherwise(texto)
 
 
+def _registrar_descartados(conn, coleta_id: int, descartados: int) -> None:
+    """Toda carga escreve `coleta.descartados`, com 0 quando nada foi descartado (Rodada 2).
+
+    Assim NULL so significa "nenhuma carga rodou nesta coleta", que e o que o comentario da coluna diz.
+    "Descartado" e linha do corpo que NAO virou linha propria no nucleo, por descarte ou por consolidacao
+    (a listagem de deputados por legislatura repete o deputado por partido: 163 linhas viram 120 mandatos,
+    e as 43 restantes contam aqui).
+    """
+    conn.execute("update coleta set descartados = %s where id = %s", (descartados, coleta_id))
+
+
 def _caminho_da_coleta(conn, coleta_id: int, fonte: str, aceita_recurso, descricao: str) -> str:
     """Caminho do Parquet da coleta pedida; unico ponto que confere fonte, recurso e status.
 
@@ -86,6 +97,7 @@ def carregar_camara_deputados(conn, coleta_id: int) -> int:
         )
         # `on commit drop` nao serve: dentro de transacao externa (savepoint) a tabela sobreviveria
         conn.execute("drop table stage_camara")
+    _registrar_descartados(conn, coleta_id, 0)
     return inseridas
 
 
@@ -187,6 +199,7 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
+    _registrar_descartados(conn, coleta_id, 0)
     return gravadas
 
 
@@ -250,6 +263,7 @@ def carregar_senado_senadores(conn, coleta_id: int) -> int:
             (coleta_id,),
         )
         conn.execute("drop table stage_senado")
+    _registrar_descartados(conn, coleta_id, 0)
     return inseridas
 
 
@@ -308,12 +322,26 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
             for registro in df.select("codigo", "codigo_mandato", "uf", "legislatura", "inicio", "fim",
                                       "condicao").iter_rows():
                 copia.write_row(registro)
+        # Linha anterior a 018 (codigo nulo) com VARIOS mandatos da coleta no mesmo inicio (o caso do 6295: 582 e
+        # 592): nao ha como saber qual dos codigos e dela, e adivinhar alargaria a janela que o invariante do
+        # voto usa. Antes isto abandonava a linha em silencio e a carga criava uma terceira; agora levanta,
+        # nomeando, e nada e gravado. O operador decide qual codigo a linha antiga tem (ou a apaga).
+        ambiguas = conn.execute(
+            "select i.id_externo, s.inicio, array_agg(distinct s.codigo_mandato order by s.codigo_mandato) "
+            "from stage_senado_mandato s join pessoa_identificador i on i.sistema = 'senado' and i.id_externo = s.codigo "
+            "join mandato m on m.pessoa_id = i.pessoa_id and m.cargo = 'senador' and m.inicio = s.inicio "
+            "and m.codigo_mandato is null "
+            "group by i.id_externo, s.inicio having count(distinct s.codigo_mandato) > 1").fetchall()
+        if ambiguas:
+            raise ValueError(
+                "mandato anterior a 018 sem codigo, e a coleta traz mais de um mandato no mesmo inicio: "
+                + "; ".join(f"senador {c} inicio {i} codigos {cods}" for c, i, cods in ambiguas)
+                + ". Nao ha como saber qual codigo e da linha antiga; nada foi gravado")
         conn.execute(
             "update mandato m set codigo_mandato = s.codigo_mandato from stage_senado_mandato s "
             "join pessoa_identificador i on i.sistema = 'senado' and i.id_externo = s.codigo "
             "where m.pessoa_id = i.pessoa_id and m.cargo = 'senador' and m.inicio = s.inicio "
-            "and m.codigo_mandato is null and (select count(*) from stage_senado_mandato x "
-            "where x.codigo = s.codigo and x.inicio = s.inicio) = 1")
+            "and m.codigo_mandato is null")
         gravadas = conn.execute(
             "insert into mandato (pessoa_id, cargo, uf, legislatura, inicio, fim, condicao, codigo_mandato, coleta_id) "
             "select i.pessoa_id, 'senador', s.uf, s.legislatura, s.inicio, s.fim, s.condicao, s.codigo_mandato, %s "
@@ -325,6 +353,7 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_senado_mandato")
+    _registrar_descartados(conn, coleta_id, 0)
     return gravadas
 
 
@@ -373,6 +402,7 @@ def carregar_senado_detalhe(conn, coleta_id: int) -> int:
                 "and i.id_externo = %s",
                 (nascimento, uf, municipio, coleta_id, codigo),
             ).rowcount
+    _registrar_descartados(conn, coleta_id, 0)
     return atualizadas
 
 
@@ -415,6 +445,43 @@ def _fora_do_vocabulario(df: pl.DataFrame, coluna: str, vocabulario, descricao: 
         df.filter(pl.col(coluna).is_not_null() & ~pl.col(coluna).is_in(list(vocabulario)))[coluna].unique())
     if desconhecidos:
         raise ValueError(f"{descricao} fora do vocabulario conhecido: {desconhecidos[:10]}")
+
+
+VOTOS_SEM_MANDATO_ATIVO = """
+select vo.id_externo, p.id, s.uf, array_agg(distinct m.uf) filter (where m.uf is not null)
+from {stage} s join votacao vo on vo.id = s.votacao_id join pessoa p on p.id = s.pessoa_id
+left join mandato m on m.pessoa_id = s.pessoa_id and m.cargo = %(cargo)s
+where not exists (
+    select 1 from mandato m2
+    where m2.pessoa_id = s.pessoa_id and m2.cargo = %(cargo)s
+      and vo.data between m2.inicio and coalesce(m2.fim, '9999-12-31')
+      and (not %(exercicio)s or exists (
+            select 1 from mandato_exercicio e where e.mandato_id = m2.id
+              and vo.data between e.inicio and coalesce(e.fim, '9999-12-31')))
+      and (s.uf is null or m2.uf is null or m2.uf = s.uf))
+group by vo.id_externo, p.id, s.uf
+order by 1, 2
+"""
+
+
+def _exigir_voto_com_mandato(conn, stage: str, cargo: str, exercicio: bool) -> None:
+    """Pos-condicao (Ruling 97), DENTRO da transacao, sobre as linhas que ESTA transacao inseriu.
+
+    Todo voto tem de ter, na data da votacao, mandato do cargo da casa (e, no Senado, janela de exercicio
+    aberta) e na UF que a propria fonte diz no voto. Quebrou: levanta nomeando as linhas e a transacao
+    inteira e desfeita. Era so um teste; invariante mantido so por teste nao se mantem.
+
+    O QUE ELA NAO PEGA, e e dito aqui para ninguem supor mais: um voto movido para OUTRO parlamentar da
+    mesma UF no mesmo termo (o teste so pelo termo na Camara) tem mandato ativo e passa. A UF pega a troca
+    entre estados, que e a maioria das trocas, e nao as de dentro da bancada estadual.
+    """
+    orfaos = conn.execute(VOTOS_SEM_MANDATO_ATIVO.format(stage=stage), {"cargo": cargo, "exercicio": exercicio}).fetchall()
+    if orfaos:
+        amostra = "; ".join(f"votacao {v} pessoa {p} (uf do voto {u}, uf dos mandatos {ufs})" for v, p, u, ufs in orfaos[:10])
+        raise ValueError(
+            f"{len(orfaos)} voto(s) sem mandato de {cargo} ativo na data da votacao"
+            f"{' e em exercicio' if exercicio else ''}, na UF do voto: {amostra}. "
+            f"A identidade pode ter grudado o voto na pessoa errada; nada foi gravado")
 
 
 def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) -> int:
@@ -490,6 +557,7 @@ def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) 
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_camara_mandato")
+    _registrar_descartados(conn, coleta_id, bruto.height - lista.height)
     return gravadas
 
 
@@ -535,6 +603,7 @@ def carregar_camara_votacoes(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_votacao")
+    _registrar_descartados(conn, coleta_id, 0)
     return gravadas
 
 
@@ -587,6 +656,7 @@ def carregar_votos(conn, coleta_id: int) -> int:
             "uf = excluded.uf, data_hora = excluded.data_hora, coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
+        _exigir_voto_com_mandato(conn, "stage_voto", "deputado_federal", exercicio=False)
         conn.execute("drop table stage_voto")
     return gravadas
 
@@ -715,6 +785,7 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
             "uf = excluded.uf, coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
+        _exigir_voto_com_mandato(conn, "stage_voto_senado", "senador", exercicio=True)
         conn.execute("drop table stage_voto_senado")
     return gravadas
 
@@ -743,6 +814,7 @@ def carregar_senado_exercicios(conn, coleta_id: int) -> int:
                            _data_estrita(e["DataFim"]) if e.get("DataFim") else None,
                            e.get("SiglaCausaAfastamento")))
     if not linhas:
+        _registrar_descartados(conn, coleta_id, 0)
         return 0
     with conn.transaction():
         conn.execute(
@@ -769,4 +841,5 @@ def carregar_senado_exercicios(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_exercicio")
+    _registrar_descartados(conn, coleta_id, 0)
     return gravadas

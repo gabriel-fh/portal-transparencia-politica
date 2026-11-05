@@ -570,17 +570,6 @@ def test_coletar_votos_recusa_volume_implausivel_no_piso_de_producao(banco, tmp_
     assert banco.execute("select count(*) from coleta where recurso = 'votos_2025'").fetchone()[0] == 0
 
 
-def test_pisos_de_producao_vem_da_fonte_real_e_nao_da_fixture():
-    """Medidos em 2026-11-05 em todos os anos de 2003 a 2026 (os anos de 2001 e 2002 nao tem orientacao)."""
-    # a menor contagem real foi 12380 votos (2003), 396 orientacoes (2003) e 1493 votacoes (2020)
-    assert camara.MINIMO_VOTOS_PRODUCAO < 12_380 and camara.MINIMO_ORIENTACOES_PRODUCAO < 396
-    assert camara.MINIMO_VOTACOES_PRODUCAO < 1_493
-    # e a amostra das fixtures NAO alcanca os pisos: se alcancasse, o piso teria sido calibrado nela
-    assert camara.parse_csv(_ler("camara_votos_amostra.csv")).height < camara.MINIMO_VOTOS_PRODUCAO
-    assert camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).height < camara.MINIMO_ORIENTACOES_PRODUCAO
-    assert camara.parse_csv(_ler("camara_votacoes_amostra.csv")).height < camara.MINIMO_VOTACOES_PRODUCAO
-
-
 def test_coletar_votos_recusa_deputado_repetido_na_mesma_votacao(banco, tmp_raw, servidor_falso, monkeypatch):
     df = camara.parse_csv(_ler("camara_votos_amostra.csv"))
     corpo = pl.concat([df, df.head(1)])
@@ -806,8 +795,19 @@ def test_contagem_de_descartados_fica_na_coleta_e_nao_so_no_log(banco, base_voto
     assert _descartados(banco, base_votos.orientacoes) == 4
     # Senado: P-NRV e AP na 6926 e LP na 6935, em votacao nominal. A secreta (6930) nao conta: e presenca por desenho
     assert _descartados(banco, base_votos.votacoes_senado) == 3
-    # quem nao rodou carga de votos nao tem numero: nulo e "nao sei", zero e "nada foi descartado"
-    assert _descartados(banco, base_votos.votacoes) is None
+    # toda carga escreve: zero e "nada descartado", e so NULL e "nenhuma carga rodou"
+    assert _descartados(banco, base_votos.votacoes) == 0
+    # a listagem repete o deputado por partido: 163 linhas viram 120 mandatos, as 43 consolidadas contam
+    assert _descartados(banco, base_votos.lista_leg57) == 43
+    assert _descartados(banco, base_votos.deputados) == 0
+    assert _descartados(banco, base_votos.senadores) == 0
+    assert [_descartados(banco, c) for c in base_votos.mandatos_senado] == [0, 0]
+
+
+def test_so_a_coleta_sem_carga_tem_descartados_nulo(banco, base_votos):
+    """Das 10 coletas da base, a unica sem carga e a de legislaturas (so lida pela carga de mandato)."""
+    nulos = banco.execute("select recurso from coleta where descartados is null order by 1").fetchall()
+    assert nulos == [("legislaturas",)]
 
 
 def test_descartados_acompanha_a_recarga(banco, base_votos):
@@ -895,7 +895,8 @@ def test_ex_senador_que_votou_passa_a_carregar_depois_da_lista_da_legislatura(ba
     """Antes: `carregar_senado_votos` falhava alto nomeando o codigo. Depois: cadastra e carrega."""
     congelar_data(date(2030, 1, 1))
     itens = json.loads(_ler("senado_votacao_amostra.json"))[:1]
-    voto = dict(itens[0]["votos"][0], codigoParlamentar=5732, nomeParlamentar="Rodrigo Pacheco", siglaVotoParlamentar="Sim")
+    voto = dict(itens[0]["votos"][0], codigoParlamentar=5732, nomeParlamentar="Rodrigo Pacheco", siglaVotoParlamentar="Sim",
+                siglaUFParlamentar="MG")
     itens[0]["votos"].append(voto)
     itens[0]["codigoSessaoVotacao"] = 9999
     cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250305", senado.parse_votacoes(json.dumps(itens).encode()))
@@ -906,6 +907,13 @@ def test_ex_senador_que_votou_passa_a_carregar_depois_da_lista_da_legislatura(ba
     pessoas_antes = banco.execute("select count(*) from pessoa").fetchone()[0]
     assert load.carregar_senado_senadores(banco, lista) == 2     # 5732 e 453; os outros tres ja existiam
     assert banco.execute("select count(*) from pessoa").fetchone()[0] == pessoas_antes + 2
+    # cadastrado, mas sem mandato: a pos-condicao do Ruling 97 recusa o voto e nada fica gravado
+    with pytest.raises(ValueError, match="sem mandato de senador"):
+        load.carregar_senado_votos(banco, cid)
+    assert banco.execute("select count(*) from votacao where id_externo = '9999'").fetchone()[0] == 0
+    cm = _gravar(banco, senado.FONTE, "mandatos_5732", senado.parse_mandatos(_ler("senado_mandatos_5732.json")))
+    load.carregar_senado_mandatos(banco, cm)
+    load.carregar_senado_exercicios(banco, cm)
     assert load.carregar_senado_votos(banco, cid) == 3
     nome = banco.execute("select p.nome_civil from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
                          "where i.sistema = 'senado' and i.id_externo = '5732'").fetchone()[0]
@@ -932,3 +940,179 @@ def test_recarga_atualiza_o_partido_do_mandato(banco, tmp_raw, base_votos, conge
     load.carregar_camara_mandatos(banco, cid, base_votos.legislaturas)
     pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
     assert banco.execute("select partido, coleta_id from mandato where pessoa_id = %s", (pid,)).fetchone() == ("NOVO", cid)
+
+
+# ------------------------------------------------------------------ Rodada de correcao 2
+
+# Os seis pisos e o MENOR valor real medido em 2026-11-05 para cada um. Os numeros entram como DADO, nao
+# derivados da constante que o teste confere (senao seria tautologia): piso entre 40% e 100% do minimo
+# medido (exclusive o topo). O limite de baixo pega piso calibrado na fixture (fixture mais um); o de cima
+# pega piso que recusaria toda coleta real (900000).
+PISOS_E_MINIMO_MEDIDO = [
+    ("MINIMO_VOTOS_PRODUCAO", camara, 12_380),               # menor ano de 2003 a 2026: 2003
+    ("MINIMO_ORIENTACOES_PRODUCAO", camara, 396),            # 2003
+    ("MINIMO_VOTACOES_PRODUCAO", camara, 1_493),             # 2020
+    ("MINIMO_DEPUTADOS_LEGISLATURA_PRODUCAO", camara, 882),  # legislaturas 56 (1073) e 57 (882), as unicas medidas
+    ("MINIMO_LEGISLATURAS_PRODUCAO", camara, 58),            # legislaturas.csv
+    ("MINIMO_SENADORES_LEGISLATURA_PRODUCAO", senado, 245),  # legislaturas 56 e 57, 245 nas duas
+]
+
+
+@pytest.mark.parametrize("nome, modulo, medido", PISOS_E_MINIMO_MEDIDO)
+def test_piso_de_producao_fica_entre_40_por_cento_e_o_minimo_medido(nome, modulo, medido):
+    piso = getattr(modulo, nome)
+    assert 0.4 * medido <= piso < medido, f"{nome}={piso} fora de [{0.4 * medido:.0f}, {medido})"
+
+
+def test_nenhum_piso_e_alcancado_pela_fixture_que_o_exercita():
+    """Se a fixture alcancasse o piso, ele poderia ter sido calibrado nela (forma 4)."""
+    assert camara.parse_csv(_ler("camara_votos_amostra.csv")).height < camara.MINIMO_VOTOS_PRODUCAO
+    assert camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).height < camara.MINIMO_ORIENTACOES_PRODUCAO
+    assert camara.parse_csv(_ler("camara_votacoes_amostra.csv")).height < camara.MINIMO_VOTACOES_PRODUCAO
+
+
+# ---- pos-condicao do voto (Ruling 97)
+
+def test_carregar_votos_recusa_voto_de_deputado_sem_mandato_na_data_e_nao_grava(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    banco.execute("delete from voto")
+    banco.execute("update votacao set nominal = false")
+    banco.execute("delete from mandato where pessoa_id = %s", (pid,))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2025), camara.parse_csv(_ler("camara_votos_amostra.csv")))
+    with pytest.raises(ValueError, match=r"sem mandato de deputado_federal.*pessoa " + str(pid)):
+        load.carregar_votos(banco, cid)
+    assert banco.execute("select count(*) from voto").fetchone()[0] == 0
+    assert banco.execute("select count(*) from votacao where nominal").fetchone()[0] == 0   # a transacao inteira foi desfeita
+
+
+def test_carregar_votos_recusa_voto_cuja_uf_nao_e_a_do_mandato(banco, tmp_raw, base_votos, congelar_data):
+    """Troca entre estados: a pessoa tem mandato ativo, mas na UF errada. E o que o teste so pelo termo nao via."""
+    congelar_data(date(2030, 1, 1))
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    banco.execute("delete from voto")
+    banco.execute("update votacao set nominal = false")
+    banco.execute("update mandato set uf = 'AC' where pessoa_id = %s", (pid,))   # o voto diz RS
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2025), camara.parse_csv(_ler("camara_votos_amostra.csv")))
+    with pytest.raises(ValueError, match=r"uf do voto RS, uf dos mandatos \['AC'\]"):
+        load.carregar_votos(banco, cid)
+    assert banco.execute("select count(*) from voto").fetchone()[0] == 0
+
+
+def test_a_pos_condicao_so_olha_as_linhas_da_propria_transacao(banco, tmp_raw, base_votos, congelar_data):
+    """Voto antigo ja orfao (carregado antes) nao derruba a carga de outra coleta que nao o toca."""
+    congelar_data(date(2030, 1, 1))
+    pid = _pessoa_camara(banco, 156190)    # Marcel van Hattem (NOVO): so vota em 2524984-33
+    banco.execute("delete from mandato where pessoa_id = %s", (pid,))     # agora o voto dele ja gravado e orfao
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv")).filter(pl.col("deputado_id") != "156190")
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2025), df)
+    assert load.carregar_votos(banco, cid) == df.filter(pl.col("voto") != "").height
+
+
+def test_carregar_senado_votos_recusa_senador_fora_do_exercicio_na_data(banco, tmp_raw, base_votos, congelar_data):
+    """6358 e suplente: em 2026-08-15 o termo vale e o exercicio nao (a janela de 2024-02-21 a 2026-07-30 fechou)."""
+    congelar_data(date(2030, 1, 1))
+    itens = json.loads(_ler("senado_votacao_amostra.json"))[:1]
+    itens[0]["dataSessao"] = "2026-08-15"
+    itens[0]["codigoSessaoVotacao"] = 9998
+    cid = _gravar(banco, senado.FONTE, "votacoes_20260801_20260831", senado.parse_votacoes(json.dumps(itens).encode()))
+    with pytest.raises(ValueError, match="e em exercicio"):
+        load.carregar_senado_votos(banco, cid)
+    assert banco.execute("select count(*) from votacao where id_externo = '9998'").fetchone()[0] == 0
+
+
+def test_carregar_senado_votos_recusa_voto_com_uf_diferente_da_do_mandato(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    itens = json.loads(_ler("senado_votacao_amostra.json"))[:1]
+    itens[0]["votos"][0]["siglaUFParlamentar"] = "SP"      # 5672 e do AC
+    itens[0]["codigoSessaoVotacao"] = 9997
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250306", senado.parse_votacoes(json.dumps(itens).encode()))
+    with pytest.raises(ValueError, match="uf do voto SP"):
+        load.carregar_senado_votos(banco, cid)
+
+
+# ---- infidelidade v2
+
+def _define_orientacao(banco, id_votacao, bancada, orientacao):
+    vid = banco.execute("select id from votacao where casa = 'camara' and id_externo = %s", (id_votacao,)).fetchone()[0]
+    banco.execute("insert into orientacao (votacao_id, bancada, orientacao, coleta_id) values (%s, %s, %s, %s) "
+                  "on conflict (votacao_id, bancada) do update set orientacao = excluded.orientacao",
+                  (vid, bancada, orientacao, 1))
+
+
+@pytest.mark.parametrize("apelido, partido", [("Solidaried", "SOLIDARIEDADE"), ("Republican", "REPUBLICANOS"), ("Podemos", "PODE")])
+def test_infidelidade_casa_o_apelido_que_a_fonte_da_ao_partido(banco, base_votos, apelido, partido):
+    """Medido: a fonte escreve "Solidaried", "Republican" e "Podemos" na bancada, e o voto guarda a sigla."""
+    linha = banco.execute(
+        "select v.pessoa_id, vo.id_externo, v.voto from voto v join votacao vo on vo.id = v.votacao_id "
+        "where v.partido = %s and vo.casa = 'camara' and v.voto in ('Sim', 'Não') order by v.id limit 1", (partido,)).fetchone()
+    assert linha, f"a fixture nao tem voto de deputado de {partido}"
+    pessoa, votacao, voto = linha
+    banco.execute("delete from orientacao where votacao_id = (select id from votacao where id_externo = %s and casa = 'camara') "
+                  "and upper(bancada) = any(%s)", (votacao, [partido, apelido.upper()]))
+    _define_orientacao(banco, votacao, apelido, "Não" if voto == "Sim" else "Sim")    # orientacao CONTRA o voto
+    resultado = _infidelidade_pessoa(banco, pessoa)
+    assert (resultado["votos_com_orientacao_definida"], resultado["votos_contra_orientacao"]) == (1, 1)
+
+
+def _infidelidade_pessoa(conn, pessoa_id):
+    with conn.cursor(row_factory=dict_row) as c:
+        c.execute("select * from vw_infidelidade where pessoa_id = %s", (pessoa_id,))
+        return c.fetchone()
+
+
+def test_abstencao_nao_e_voto_contra_e_e_exposta_separada(banco, base_votos):
+    """Julgamento de quem le: a view conta a abstencao a parte, e `contra` fica so com o voto contrario."""
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)       # votou Não contra o Sim do PL
+    assert _infidelidade_pessoa(banco, pid)["votos_contra_orientacao"] == 1
+    banco.execute("update voto set voto = 'Abstenção' where pessoa_id = %s", (pid,))
+    linha = _infidelidade_pessoa(banco, pid)
+    assert (linha["votos_com_orientacao_definida"], linha["votos_contra_orientacao"],
+            linha["votos_abstencao_com_orientacao"]) == (1, 0, 1)
+    banco.execute("update voto set voto = 'Obstrução' where pessoa_id = %s", (pid,))      # Obstrucao segue contando como voto
+    assert _infidelidade_pessoa(banco, pid)["votos_contra_orientacao"] == 1
+
+
+def test_cobertura_da_infidelidade_esta_no_banco(banco, base_votos):
+    linha = banco.execute("select votos_validos, votos_com_orientacao_definida from vw_infidelidade_cobertura").fetchone()
+    assert linha[0] == VOTOS_NA_FIXTURE - 1       # 125 votos menos o unico Artigo 17
+    esperado = banco.execute("select sum(votos_com_orientacao_definida) from vw_infidelidade").fetchone()[0]
+    assert linha[1] == esperado and 0 < linha[1] < linha[0]
+
+
+# ---- mandato: codigo estavel, preenchimento retroativo
+
+def test_preenchimento_retroativo_recusa_o_caso_ambiguo_em_vez_de_abandonar_a_linha(banco, tmp_raw, base_votos):
+    """Banco anterior a 018: linha do 6295 sem codigo; a coleta real traz DOIS mandatos no mesmo inicio."""
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '6295'").fetchone()[0]
+    banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, coleta_id) values (%s, 'senador', 'MT', '2019-02-01', %s)",
+                  (pid, base_votos.senadores))
+    cid = _gravar(banco, senado.FONTE, "mandatos_6295", senado.parse_mandatos(_ler("senado_mandatos_6295.json")))
+    with pytest.raises(ValueError, match=r"senador 6295 inicio 2019-02-01 codigos \['582', '592'\]"):
+        load.carregar_senado_mandatos(banco, cid)
+    assert banco.execute("select count(*) from mandato where pessoa_id = %s", (pid,)).fetchone()[0] == 1   # nada foi gravado
+
+
+def test_codigo_de_mandato_renumerado_pela_fonte_insere_linha_nova_e_deixa_a_antiga(banco, tmp_raw, base_votos, congelar_data):
+    """CUSTO CONHECIDO da 018: a idempotencia agora depende de o CodigoMandato ser ESTAVEL na fonte.
+
+    Antes a chave era (pessoa, cargo, inicio) e troca de codigo era inofensiva. Agora codigo renumerado
+    insere uma linha nova e a antiga fica, porque nenhuma carga apaga. Este teste so FIXA o comportamento
+    medido, para ninguem supor que a recarga "corrige" o codigo: nao foi medido se a fonte renumera.
+    """
+    congelar_data(date(2030, 1, 1))
+    d = json.loads(_ler("senado_mandatos_5672.json"))
+    d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"][0]["CodigoMandato"] = "9596"
+    cid = _gravar(banco, senado.FONTE, "mandatos_5672", senado.parse_mandatos(json.dumps(d).encode()))
+    load.carregar_senado_mandatos(banco, cid)
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '5672'").fetchone()[0]
+    assert banco.execute("select codigo_mandato from mandato where pessoa_id = %s order by 1", (pid,)).fetchall() == [("596",), ("9596",)]
+
+
+def test_toda_funcao_de_carga_escreve_descartados():
+    """Garantia de inventario: `base_votos` so exercita parte das cargas (TSE e detalhe do Senado ficam de fora)."""
+    import inspect
+    cargas = [n for n in dir(load) if n.startswith("carregar_") and callable(getattr(load, n))]
+    assert len(cargas) >= 11
+    sem = [n for n in cargas if "descartados" not in inspect.getsource(getattr(load, n))]
+    assert sem == []
