@@ -21,10 +21,11 @@
 - `pessoa_identificador` com `revisor` preenchido é imutável para o algoritmo. Nenhuma rodada sobrescreve decisão humana.
 - Fonte indisponível não falha a rodada: grava `coleta.status = 'erro'`, atualiza `freshness` e segue.
 - CSV do TSE: encoding `latin-1`, separador `;`. CSV da Câmara: `utf-8-sig`, separador `;`.
-- Limiar de aceite automático de identidade: `>= 0.95`. Rejeição: `< 0.70`. Entre os dois, fila humana.
+- Limiar de identidade: rejeição automática abaixo de `0.70`; entre `0.70` e `0.95`, fila humana. Score `>= 0.95` só vira aceite automático com data de nascimento confirmada (ver a linha seguinte).
 - Mensagens de interface para cargo sem o dado dizem que o dado não existe para aquele cargo. Nunca `0`, nunca vazio.
 - O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
 - Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
+- Aceite automático de identidade exige score maior ou igual a 0,95 **E** data de nascimento confirmada entre as duas bases. Sem data confirmada, vai para a fila humana qualquer que seja o score. Motivo medido: duas pessoas distintas com nome civil idêntico pontuam 1,0 e seriam aceitas automaticamente, que é o cenário de difamação que o processo existe para impedir.
 - Toda data de coleta e toda partição da camada bruta derivam de UTC, nunca da data local da máquina. `coleta.dt_coleta` guarda o instante real, sem ajuste. Medido: com a máquina em UTC-3, derivar a partição da data local e o índice do dia UTC produz `dt_coleta` 24 horas errado entre 21h e meia-noite.
 
 ## Review Focus
