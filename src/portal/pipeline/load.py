@@ -116,6 +116,10 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         situacao_turno=_sentinela_para_nulo("DS_SIT_TOT_TURNO"),
         cpf_hash=_vazio_para_nulo("CPF_HASH"),
         cpf_4=_vazio_para_nulo("CPF_4"),
+        nome_civil=_sentinela_para_nulo("NM_CANDIDATO"),
+        # medido: DD/MM/AAAA em 21014 das 21017 linhas de 2026, as 3 restantes vazias. Estrito: formato
+        # novo falha alto em vez de virar NULL, e NULL aqui fecha o portao da identidade em silencio
+        nascimento=_sentinela_para_nulo("DT_NASCIMENTO").str.to_date("%d/%m/%Y"),
     )
     obrigatorias = ["ano", "cargo", "sq_candidato"]
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
@@ -134,26 +138,29 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         conn.execute(
             "create temp table stage_tse_cand (ano int, turno int, cargo text, uf text, sg_ue text, municipio text, "
             "partido text, coligacao text, sq_candidato text, situacao_cand text, situacao_turno text, "
-            "cpf_hash text, cpf_4 text)"
+            "cpf_hash text, cpf_4 text, nome_civil text, nascimento date)"
         )
         with conn.cursor() as c, c.copy(
             "copy stage_tse_cand (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
-            "situacao_cand, situacao_turno, cpf_hash, cpf_4) from stdin"
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4, nome_civil, nascimento) from stdin"
         ) as copia:
             for registro in df.iter_rows():
                 copia.write_row(registro)
         gravadas = conn.execute(
             "insert into candidatura (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
-            "situacao_cand, situacao_turno, cpf_hash, cpf_4, coleta_id) "
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4, nome_civil, nascimento, coleta_id) "
             "select ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, situacao_cand, "
-            "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, %s from stage_tse_cand "
+            "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, nome_civil, nascimento, %s from stage_tse_cand "
             "on conflict (ano, turno, sg_ue, sq_candidato) do update set cargo = excluded.cargo, "
             "uf = excluded.uf, municipio = excluded.municipio, partido = excluded.partido, "
             "coligacao = excluded.coligacao, situacao_cand = excluded.situacao_cand, "
             "situacao_turno = excluded.situacao_turno, "
             # um CPF ja conhecido nao some se uma recoleta vier sem ele
             "cpf_hash = coalesce(excluded.cpf_hash, candidatura.cpf_hash), "
-            "cpf_4 = coalesce(excluded.cpf_4, candidatura.cpf_4), coleta_id = excluded.coleta_id",
+            "cpf_4 = coalesce(excluded.cpf_4, candidatura.cpf_4), "
+            # idem nome e nascimento: uma recoleta sem o campo nao apaga o que ja se sabe
+            "nome_civil = coalesce(excluded.nome_civil, candidatura.nome_civil), "
+            "nascimento = coalesce(excluded.nascimento, candidatura.nascimento), coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
