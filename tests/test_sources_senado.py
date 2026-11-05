@@ -275,10 +275,11 @@ def test_carga_sem_nome_civil_falha_alto_e_nao_grava_nada(banco, tmp_raw, amostr
 def test_carga_nao_mistura_camara_e_senado_com_o_mesmo_id(banco, tmp_raw, amostra_lista):
     # o mesmo id_externo numa outra fonte nao pode fazer o senador ser tratado como ja carregado
     cid0 = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
-    banco.execute("insert into pessoa (id, nome_civil, coleta_id) values (1, 'Outro', %s)", (cid0,))
+    pid = banco.execute("insert into pessoa (nome_civil, coleta_id) values ('Outro', %s) returning id",
+                        (cid0,)).fetchone()[0]
     banco.execute(
         "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
-        "values (1, 'camara', '5672', 1, 'fonte_direta', %s)", (cid0,))
+        "values (%s, 'camara', '5672', 1, 'fonte_direta', %s)", (pid, cid0))
     cid = _gravar_lista(banco, amostra_lista)
     assert load.carregar_senado_senadores(banco, cid) == EM_EXERCICIO_MEDIDO
 

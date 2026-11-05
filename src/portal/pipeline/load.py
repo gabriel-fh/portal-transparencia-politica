@@ -1,7 +1,7 @@
 """Carga `raw` -> nucleo. Le so do Parquet da coleta pedida: nenhuma chamada de rede aqui."""
 import polars as pl
 
-from portal.sources import tse
+from portal.sources import senado, tse
 from portal.sources.camara import FONTE, RECURSO
 
 
@@ -147,4 +147,146 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
+    return gravadas
+
+
+_SEXO_SENADO = {"Masculino": "M", "Feminino": "F"}
+
+
+def _coleta_do_senado(conn, coleta_id: int, esperado) -> str:
+    """Devolve o caminho do Parquet se a coleta e do recurso esperado do Senado; senao LookupError."""
+    linha = conn.execute(
+        "select caminho_raw, fonte, recurso from coleta where id = %s", (coleta_id,)
+    ).fetchone()
+    if linha is None or linha[1] != senado.FONTE or not esperado(linha[2]):
+        raise LookupError(f"coleta {coleta_id} nao e do recurso esperado do Senado")
+    return linha[0]
+
+
+def carregar_senado_senadores(conn, coleta_id: int) -> int:
+    """Insere pessoa e identificador 'senado' de cada senador ainda desconhecido.
+
+    Idempotente: quem ja tem identificador ('senado', CodigoParlamentar) e ignorado. A lista atual
+    nao traz nascimento nem naturalidade (vivem em /senador/{codigo}), entao ficam nulos. Devolve as
+    pessoas inseridas.
+    """
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r == senado.RECURSO_SENADORES)
+    df = pl.read_parquet(caminho).select(
+        id_externo=_vazio_para_nulo("CodigoParlamentar"),
+        nome_civil=_vazio_para_nulo("NomeCompletoParlamentar"),
+        nome_urna=_vazio_para_nulo("NomeParlamentar"),
+        sexo_fonte=_vazio_para_nulo("SexoParlamentar"),
+    )
+    if df["id_externo"].null_count():
+        raise ValueError("senador sem CodigoParlamentar")
+    # sem fallback para o nome de urna: o identity compara nome_civil com nomes civis do TSE
+    sem_civil = df.filter(pl.col("nome_civil").is_null())["id_externo"].to_list()
+    if sem_civil:
+        raise ValueError(f"senador sem NomeCompletoParlamentar (CodigoParlamentar {', '.join(sem_civil[:10])})")
+    # estrito: valor novo na fonte falha alto em vez de virar sexo nulo em silencio
+    desconhecido = df.filter(
+        pl.col("sexo_fonte").is_not_null() & ~pl.col("sexo_fonte").is_in(list(_SEXO_SENADO))
+    )["id_externo"].to_list()
+    if desconhecido:
+        raise ValueError(f"senador com SexoParlamentar desconhecido (CodigoParlamentar {', '.join(desconhecido[:10])})")
+    df = df.with_columns(sexo=pl.col("sexo_fonte").replace_strict(_SEXO_SENADO, default=None)).drop("sexo_fonte")
+
+    with conn.transaction():
+        conn.execute(
+            "create temp table stage_senado (pessoa_id bigint, id_externo text, nome_civil text, "
+            "nome_urna text, sexo text)"
+        )
+        with conn.cursor() as c, c.copy(
+            "copy stage_senado (id_externo, nome_civil, nome_urna, sexo) from stdin"
+        ) as copia:
+            for registro in df.iter_rows():
+                copia.write_row(registro)
+        conn.execute(
+            "update stage_senado set pessoa_id = nextval(pg_get_serial_sequence('pessoa', 'id')) "
+            "where id_externo not in (select id_externo from pessoa_identificador where sistema = 'senado')"
+        )
+        inseridas = conn.execute(
+            "insert into pessoa (id, nome_civil, nome_urna, sexo, coleta_id) "
+            "select pessoa_id, nome_civil, nome_urna, sexo, %s from stage_senado where pessoa_id is not null",
+            (coleta_id,),
+        ).rowcount
+        conn.execute(
+            "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
+            "select pessoa_id, 'senado', id_externo, 1.0, 'fonte_direta', %s from stage_senado "
+            "where pessoa_id is not null",
+            (coleta_id,),
+        )
+        conn.execute("drop table stage_senado")
+    return inseridas
+
+
+def _condicao_senado(descricao: str | None) -> str | None:
+    """'Titular' vira titular; '1º Suplente' e '2º Suplente' viram suplente; o resto e desconhecido."""
+    texto = (descricao or "").strip().lower()
+    if texto.startswith("titular"):
+        return "titular"
+    if "suplente" in texto:
+        return "suplente"
+    return None
+
+
+def carregar_senado_mandatos(conn, coleta_id: int) -> int:
+    """Upsert dos mandatos de um senador, chave (pessoa_id, cargo, inicio). Devolve as linhas gravadas.
+
+    O senador tem de estar carregado antes (`carregar_senado_senadores`): mandato de codigo sem
+    pessoa falha alto, nunca vira linha orfa nem e pulado em silencio. Inicio ausente tambem falha
+    (`mandato.inicio` e NOT NULL e mandato sem inicio e corpo defeituoso). Nada e gravado parcialmente.
+    """
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith("mandatos_"))
+    df = pl.read_parquet(caminho).select(
+        codigo=_vazio_para_nulo("CodigoParlamentar"),
+        codigo_mandato=_vazio_para_nulo("CodigoMandato"),
+        uf=_vazio_para_nulo("UfParlamentar"),
+        legislatura=_vazio_para_nulo("NumeroLegislatura").cast(pl.Int32),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("DataInicio").str.to_date("%Y-%m-%d"),
+        fim=_vazio_para_nulo("DataFim").str.to_date("%Y-%m-%d"),
+        participacao=_vazio_para_nulo("DescricaoParticipacao"),
+    )
+    sem_inicio = df.filter(pl.col("inicio").is_null())["codigo_mandato"].to_list()
+    if sem_inicio:
+        raise ValueError(f"mandato sem data de inicio (CodigoMandato {', '.join(map(str, sem_inicio[:10]))})")
+    df = df.with_columns(
+        condicao=pl.col("participacao").map_elements(_condicao_senado, return_dtype=pl.String)
+    )
+    sem_condicao = df.filter(pl.col("condicao").is_null())["codigo_mandato"].to_list()
+    if sem_condicao:
+        raise ValueError(
+            f"mandato com participacao desconhecida (CodigoMandato {', '.join(map(str, sem_condicao[:10]))})"
+        )
+    codigos = df["codigo"].unique().to_list()
+    conhecidos = {r[0] for r in conn.execute(
+        "select id_externo from pessoa_identificador where sistema = 'senado' and id_externo = any(%s)",
+        (codigos,),
+    )}
+    sem_pessoa = sorted(set(codigos) - conhecidos)
+    if sem_pessoa:
+        raise ValueError(f"mandato de senador sem pessoa carregada (CodigoParlamentar {', '.join(sem_pessoa[:10])})")
+
+    with conn.transaction():
+        conn.execute(
+            "create temp table stage_senado_mandato (codigo text, uf text, legislatura int, inicio date, "
+            "fim date, condicao text)"
+        )
+        with conn.cursor() as c, c.copy(
+            "copy stage_senado_mandato (codigo, uf, legislatura, inicio, fim, condicao) from stdin"
+        ) as copia:
+            for registro in df.select("codigo", "uf", "legislatura", "inicio", "fim", "condicao").iter_rows():
+                copia.write_row(registro)
+        gravadas = conn.execute(
+            "insert into mandato (pessoa_id, cargo, uf, legislatura, inicio, fim, condicao, coleta_id) "
+            "select i.pessoa_id, 'senador', s.uf, s.legislatura, s.inicio, s.fim, s.condicao, %s "
+            "from stage_senado_mandato s join pessoa_identificador i "
+            "on i.sistema = 'senado' and i.id_externo = s.codigo "
+            "on conflict (pessoa_id, cargo, inicio) do update set uf = excluded.uf, "
+            "legislatura = excluded.legislatura, fim = excluded.fim, condicao = excluded.condicao, "
+            "coleta_id = excluded.coleta_id",
+            (coleta_id,),
+        ).rowcount
+        conn.execute("drop table stage_senado_mandato")
     return gravadas
