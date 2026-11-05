@@ -26,6 +26,9 @@
 - O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
 - Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
 - `test_migrate_aplica_em_ordem_e_é_idempotente` NUNCA lista nomes de arquivo à mão. Ele compara o retorno de `migrate` com `sorted(p.name for p in sql_dir.glob("*.sql"))` e verifica que a segunda execução devolve `[]`. Lista fixa obrigaria as sete tarefas que criam migração a editar o mesmo teste, sem provar ordenação de verdade.
+- `candidatura` tem chave natural `(ano, turno, sq_candidato)`, nunca `(ano, sq_candidato)`. Medido no arquivo do TSE de 2026: 56 `SQ_CANDIDATO` aparecem duas vezes, todos em GOVERNADOR, VICE-GOVERNADOR, PRESIDENTE e VICE-PRESIDENTE, sempre com turnos 1 e 2, ou seja exatamente os cargos de segundo turno.
+- `mandato` e `filiacao` têm chave natural declarada antes de qualquer carga: `unique nulls not distinct (pessoa_id, cargo, inicio)` e `unique nulls not distinct (pessoa_id, partido, inicio)`. O `NULLS NOT DISTINCT` é necessário porque `inicio` é nullable e, no padrão do Postgres, cada NULL seria distinto e a idempotência quebraria em silêncio.
+- `coleta.status = 'ok'` só é gravado depois de validar que o corpo baixado tem as colunas esperadas e uma contagem de linhas plausível. Corpo de erro servido como `application/octet-stream` não pode virar coleta `ok`.
 - Cada migração tem prefixo numérico único. `001_coleta`, `002_coleta_unicidade` já existem; a numeração seguinte foi deslocada para não repetir prefixo.
 - Aceite automático de identidade exige score maior ou igual a 0,95 **E** data de nascimento confirmada entre as duas bases. Sem data confirmada, vai para a fila humana qualquer que seja o score. Motivo medido: duas pessoas distintas com nome civil idêntico pontuam 1,0 e seriam aceitas automaticamente, que é o cenário de difamação que o processo existe para impedir.
 - Toda data de coleta e toda partição da camada bruta derivam de UTC, nunca da data local da máquina. `coleta.dt_coleta` guarda o instante real, sem ajuste. Medido: com a máquina em UTC-3, derivar a partição da data local e o índice do dia UTC produz `dt_coleta` 24 horas errado entre 21h e meia-noite.
@@ -519,12 +522,12 @@ def test_linha_com_campos_extras_nao_derruba_a_carga(zip_com_linha_ragged):
     df = tse.parse_candidatos(zip_com_linha_ragged)
     assert df.height > 0
 
-def test_chave_unica_ano_mais_sq_candidato(conn, tmp_raw, zip_amostra):
+def test_chave_unica_ano_turno_sq_candidato(conn, tmp_raw, zip_amostra):
     cid = raw.gravar(conn, "tse_cdn", "consulta_cand_2026", "u", tse.parse_candidatos(zip_amostra))
     load.carregar_tse_candidatos(conn, cid)
     load.carregar_tse_candidatos(conn, cid)   # idempotente
     with conn.cursor() as c:
-        c.execute("select count(*) from (select ano, sq_candidato from candidatura group by 1,2 having count(*)>1) x")
+        c.execute("select count(*) from (select ano, turno, sq_candidato from candidatura group by 1,2,3 having count(*)>1) x")
         assert c.fetchone()[0] == 0
 ```
 
@@ -546,7 +549,7 @@ Expected: FAIL
 
 - [ ] **Step 4: Implementar `tse.py` e a carga**
 
-`parse_candidatos` itera os membros `.csv` do zip, lê cada um com `pl.read_csv(..., separator=";", encoding="latin-1", infer_schema_length=0, truncate_ragged_lines=True)` e concatena. A carga converte `SENTINELAS` para `NULL`, grava `cpf_hash = sha256(cpf)` e `cpf_4`, e usa `ON CONFLICT (ano, sq_candidato)` para ser idempotente.
+`parse_candidatos` itera os membros `.csv` do zip, lê cada um com `pl.read_csv(..., separator=";", encoding="latin-1", infer_schema_length=0, truncate_ragged_lines=True)` e concatena. A carga converte `SENTINELAS` para `NULL`, grava `cpf_hash = sha256(cpf)` e `cpf_4`, e usa `ON CONFLICT (ano, turno, sq_candidato)` para ser idempotente.
 
 - [ ] **Step 5: Rodar e confirmar que passam**
 
