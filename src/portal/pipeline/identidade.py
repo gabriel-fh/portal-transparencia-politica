@@ -20,8 +20,16 @@ Regras de projeto:
   imutabilidade ao registro inteiro congelava a reavaliacao do Ruling 70 nos demais pares dele, e o
   efeito medido era aceite automatico publicado com data divergente, sem revogacao nem revisao.
 - Decisao algoritmica e REAVALIADA a cada rodada (Ruling 70): o aceite cuja data deixou de
-  confirmar vira `perdida` (a ligacao fica, o par volta para a fila). Nao reatribuir em silencio:
-  uma candidatura que ja pertence a outra pessoa nunca e tomada, o aceite vira fila.
+  confirmar vira `perdida` e o par volta para a fila. A LIGACAO (`candidatura.pessoa_id`) e liberada
+  na mesma transacao (Ruling 78), porque foi a evidencia que a sustentava que morreu; o registro do
+  que houve fica em `identidade_decisao` (quem, quando, por que metodo, com que confianca), que e
+  registro melhor que uma chave estrangeira pendurada. Ligacao de decisao HUMANA nunca e liberada,
+  porque decisao humana nunca e rebaixada. Nao reatribuir em silencio continua valendo: a candidatura
+  liberada nao e tomada por outra pessoa, porque o identificador 'tse' da chave continua sendo de
+  quem o tinha, e `ocupada` barra o aceite.
+- Uma pessoa tem no maximo UMA candidatura por (ano, cargo, turno) (indice unico na migracao 011):
+  duas seriam, necessariamente, de dois seres humanos. O aceite que tomaria vaga ocupada por ligacao
+  que esta rodada nao libera vira fila, para a constraint nunca derrubar a rodada.
 - Escopo (Ruling 66, 68, 74): a poda da fila, as escritas e o `Resumo` respeitam o escopo.
 
 Lacuna conhecida e nomeada: `resolver` NAO funde pessoas. O mesmo ser humano como deputado e como
@@ -57,8 +65,11 @@ class Resumo:
     fila: int
     rejeicoes: int
     sem_candidato: int
-    # registros com decisao humana. Os pares ALGORITMICOS deles sao reavaliados como os de qualquer
-    # registro (a imutabilidade e do par); o balde continua sendo do registro, e e aqui que ele soma
+    # Registro cujos pares desta eleicao estao TODOS decididos por humano, ou seja em que a rodada
+    # nao teve o que fazer. Nao e "registro que tem decisao humana" (Ruling 79): um registro com
+    # decisao humana num par e aceite algoritmico novo em outro conta em `aceites`, porque a
+    # prioridade do balde e do par mais recente. Com a prioridade invertida, cada registro revisado
+    # sairia de `aceites` para sempre e o piso de 70% cairia a cada revisao, sem ninguem errar nada.
     ja_decididos: int = 0
     reprovados: int = 0     # sem par porque o unico candidato do bloqueio foi reprovado por humano
     # FORA da soma dos baldes: ids pedidos em `escopo` que nao casam com nenhum registro do sistema.
@@ -92,6 +103,12 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
 
     Idempotente. Escritas numa transacao: ou grava tudo ou nada.
 
+    ORDEM DE LOCK: aqui e fila, decisao, identificador e por fim candidatura; em `aprovar` e item de
+    fila, pessoa, candidatura e depois decisao, ou seja inversa. Rodada e tela de revisao ao mesmo
+    tempo sobre a mesma candidatura podem levar o Postgres a abortar uma das duas com
+    `deadlock detected`: e falha segura (nada parcial fica publicado) e o chamador deve REPETIR a
+    rodada. Ver a mesma nota em `aprovar`.
+
     `escopo` e uma colecao de `id_externo` (texto) do sistema; o padrao (None) e todos, que e o que um
     backfill quer. Com escopo, so esses registros entram no bloqueio, nas escritas, na poda da fila e
     no `Resumo`; a fila dos demais nao e tocada. Escopo que nao casa com nenhum registro do sistema
@@ -116,10 +133,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
 
     # id do registro -> pessoa, em memoria (o bloqueio e em memoria)
     linhas = conn.execute(
-        "select i.id_externo, p.id, p.nome_civil, p.nascimento, i.coleta_id, "
-        "exists (select 1 from pessoa_identificador h where h.pessoa_id = p.id and h.revisor is not null) "
-        "or exists (select 1 from identidade_decisao d where d.sistema = i.sistema "
-        "and d.id_externo = i.id_externo and d.revisor is not null) "
+        "select i.id_externo, p.id, p.nome_civil, p.nascimento, i.coleta_id "
         "from pessoa_identificador i join pessoa p on p.id = i.pessoa_id "
         "where i.sistema = %s order by p.id, i.id_externo", (sistema,)
     ).fetchall()
@@ -140,26 +154,21 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     pessoa_de: dict[str, int] = {}
     coleta_do_registro: dict[str, int] = {}
     registros: list[Registro] = []
-    # registros com decisao humana: balde `ja_decididos`. NAO saem da reavaliacao (a imutabilidade e
-    # do par, e o par humano e protegido par a par, mais abaixo)
-    com_humano: set[str] = set()
-    for id_externo, pessoa_id, nome, nascimento, coleta_reg, tem_humano in linhas:
-        if tem_humano:
-            com_humano.add(id_externo)
+    for id_externo, pessoa_id, nome, nascimento, coleta_reg in linhas:
         pessoa_de[id_externo] = pessoa_id
         coleta_do_registro[id_externo] = coleta_reg
         registros.append(Registro(sistema, id_externo, nome, nascimento))
     # a poda da fila so pode alcancar registro que ESTA rodada avaliou, e nao todo registro lido
     ids_do_escopo = list(pessoa_de)
 
-    # id da candidatura (texto) -> (id, chave tse, dono atual, coleta)
+    # id da candidatura (texto) -> (id, chave tse, dono atual, coleta, turno)
     candidaturas: dict[str, tuple] = {}
     candidatos: list[Registro] = []
     for cid, turno, sg_ue, sq, nome, nascimento, pessoa_id, coleta_id in conn.execute(
         "select id, turno, sg_ue, sq_candidato, nome_civil, nascimento, pessoa_id, coleta_id from candidatura "
         "where ano = %s and upper(btrim(cargo)) = %s and nome_civil is not null order by id", (ano_tse, cargo)
     ):
-        candidaturas[str(cid)] = (cid, _chave_tse(ano_tse, turno, sg_ue, sq), pessoa_id, coleta_id)
+        candidaturas[str(cid)] = (cid, _chave_tse(ano_tse, turno, sg_ue, sq), pessoa_id, coleta_id, turno)
         candidatos.append(Registro(SISTEMA_TSE, str(cid), nome, nascimento))
 
     # Pares intocaveis para o algoritmo, UM A UM: ficam fora do resultado de `casar`, entao nenhuma
@@ -173,14 +182,15 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             "join candidatura c on c.id = f.candidatura_id "
             "where f.sistema = %s and f.estado <> 'pendente' and c.ano = %s", (sistema, ano_tse))
     }
-    decididos |= {
-        (sistema, id_externo, SISTEMA_TSE, str(cid))
-        for id_externo, cid in conn.execute(
-            "select d.id_externo, d.candidatura_id from identidade_decisao d "
-            "join candidatura c on c.id = d.candidatura_id "
-            "where d.sistema = %s and c.ano = %s and d.revisor is not null", (sistema, ano_tse))
-    }
+    pares_humanos = conn.execute(
+        "select d.id_externo, d.candidatura_id from identidade_decisao d "
+        "join candidatura c on c.id = d.candidatura_id "
+        "where d.sistema = %s and c.ano = %s and d.revisor is not null", (sistema, ano_tse)).fetchall()
+    decididos |= {(sistema, id_externo, SISTEMA_TSE, str(cid)) for id_externo, cid in pares_humanos}
     com_par_decidido = {d[1] for d in decididos}
+    # registros cujo par desta eleicao o humano APROVOU (decisao, nao item): balde `ja_decididos`
+    # quando a rodada nao tem mais nada a avaliar neles
+    com_aprovacao_humana = {id_externo for id_externo, _ in pares_humanos}
     dono_da_chave = dict(conn.execute(
         "select id_externo, pessoa_id from pessoa_identificador where sistema = %s", (SISTEMA_TSE,)).fetchall())
     ids_tse_da_pessoa: dict[int, set[str]] = {}
@@ -191,13 +201,28 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     # que tem um par humano nao e mais saltado, para que os seus outros pares sejam reavaliados.
     # `id_externo in pessoa_de` e o filtro de ESCOPO (Ruling 68): fora do escopo nada e tocado.
     ativas = {
-        (id_externo, cid): (score, coleta_id)
-        for id_externo, cid, score, coleta_id in conn.execute(
-            "select d.id_externo, d.candidatura_id, d.score, d.coleta_id from identidade_decisao d "
+        (id_externo, cid): (score, coleta_id, pessoa_decisao)
+        for id_externo, cid, score, coleta_id, pessoa_decisao in conn.execute(
+            "select d.id_externo, d.candidatura_id, d.score, d.coleta_id, d.pessoa_id from identidade_decisao d "
             "join candidatura c on c.id = d.candidatura_id "
             "where d.sistema = %s and c.ano = %s and d.revisor is null and d.estado = 'ativa'", (sistema, ano_tse))
         if id_externo in pessoa_de
     }
+
+    # Vaga `(pessoa, ano, cargo, turno)` ocupada por ligacao que esta rodada NAO libera. A ligacao de
+    # decisao algoritmica ativa sai sozinha (ou e reconfirmada, e ai o par do registro e ela mesma, ou
+    # e rebaixada, e o Ruling 78 a libera na mesma transacao), entao essas nao bloqueiam. Sobra a de
+    # decisao humana, que nunca e liberada: o aceite que tomaria essa vaga vira fila, porque uma
+    # pessoa com duas candidaturas do mesmo ano, cargo e turno tem uma delas de outro ser humano, e
+    # porque sem isso o indice unico da 011 derrubaria a rodada inteira.
+    cids_reavaliados = {cid for _, cid in ativas}
+    vaga_ocupada: dict[tuple[int, int | None], int] = {}
+    for pessoa_ligada, turno, cid in conn.execute(
+        "select pessoa_id, turno, id from candidatura where pessoa_id is not null "
+        "and ano = %s and upper(btrim(cargo)) = %s", (ano_tse, cargo)
+    ):
+        if cid not in cids_reavaliados:
+            vaga_ocupada[(pessoa_ligada, turno)] = cid
 
     pares = identity.casar(registros, candidatos, decididos_por_humano=decididos)
 
@@ -210,7 +235,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     for par in pares:
         id_externo = par.registro.id_externo
         pessoa_id = pessoa_de[id_externo]
-        cid, chave, dono_candidatura, coleta_cand = candidaturas[par.candidato.id_externo]
+        cid, chave, dono_candidatura, coleta_cand, turno_cand = candidaturas[par.candidato.id_externo]
         decisao, motivo = par.decisao, par.motivo
         if decisao is Decisao.ACEITE:
             ocupada = (dono_candidatura not in (None, pessoa_id)
@@ -218,9 +243,16 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             if ocupada:
                 decisao = Decisao.FILA
                 motivo += "; candidatura ja atribuida a outra pessoa"
+        if decisao is Decisao.ACEITE:
+            na_vaga = vaga_ocupada.get((pessoa_id, turno_cand))
+            if na_vaga not in (None, cid):
+                decisao = Decisao.FILA
+                motivo += (f"; a vaga deste ano, cargo e turno ja esta com a candidatura {na_vaga} "
+                           f"desta pessoa, e uma das duas e de outro ser humano")
         desfecho[id_externo] = decisao
         if decisao is Decisao.ACEITE:
             aceitos_agora.add((id_externo, cid))
+            vaga_ocupada[(pessoa_id, turno_cand)] = cid
             confianca = _confianca(par.score)
             para_decidir.append((sistema, id_externo, cid, pessoa_id, confianca, par.score,
                                  coleta_cand, coleta_do_registro[id_externo]))
@@ -237,32 +269,35 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     # Ruling 70: aceite algoritmico que nao foi reconfirmado nesta rodada e rebaixado, nao apagado
     perdidos = [(ie, cid, dados) for (ie, cid), dados in ativas.items() if (ie, cid) not in aceitos_agora]
     perdidos_sem_par: set[str] = set()
-    for ie, cid, (score, coleta_cand) in perdidos:
+    for ie, cid, (score, coleta_cand, _) in perdidos:
         if (ie, cid) not in para_fila:
             para_fila[(ie, cid)] = (score if score is not None else 0, MOTIVO_PERDIDO, coleta_cand)
         if ie not in com_par:
             perdidos_sem_par.add(ie)
 
-    # A soma dos baldes e por REGISTRO (Ruling 47). Registro com decisao humana conta so em
-    # `ja_decididos`, inclusive quando esta rodada decidiu outro par dele: a imutabilidade e do par,
-    # mas o balde continua sendo do registro. Quantos PARES ficaram esperando humano esta em
-    # `itens_de_fila`, fora da soma, porque par e registro nao sao a mesma unidade.
+    # Todo registro do escopo em exatamente um balde (Ruling 47), e a prioridade e do PAR MAIS
+    # RECENTE (Ruling 79): quem recebeu aceite nesta rodada conta em `aceites`, mesmo tendo decisao
+    # humana em outro par. `ja_decididos` e o registro em que a rodada nao teve o que fazer porque os
+    # pares desta eleicao estao todos decididos por humano. Quantos PARES ficaram esperando humano
+    # esta em `itens_de_fila`, fora da soma, porque par e registro nao sao a mesma unidade.
     aceites = fila = rejeicoes = 0
-    for id_externo, decisao in desfecho.items():
-        if id_externo in com_humano:
-            continue
+    for decisao in desfecho.values():
         if decisao is Decisao.ACEITE:
             aceites += 1
         elif decisao is Decisao.FILA:
             fila += 1
         else:
             rejeicoes += 1
-    fila += len(perdidos_sem_par - com_humano)
+    fila += len(perdidos_sem_par)
 
-    sem_par = [r.id_externo for r in registros if r.id_externo not in com_par
-               and r.id_externo not in perdidos_sem_par and r.id_externo not in com_humano]
-    reprovados = sum(1 for ie in sem_par if ie in com_par_decidido)
-    sem_candidato = len(sem_par) - reprovados
+    sem_par = [r.id_externo for r in registros
+               if r.id_externo not in com_par and r.id_externo not in perdidos_sem_par]
+    # sem par porque o humano JA decidiu (aprovou) o par desta eleicao, ou porque reprovou o unico
+    # candidato do bloqueio. Aprovacao na frente: ela e a evidencia viva do registro
+    ja_decididos = sum(1 for ie in sem_par if ie in com_aprovacao_humana)
+    reprovados = sum(1 for ie in sem_par
+                     if ie not in com_aprovacao_humana and ie in com_par_decidido)
+    sem_candidato = len(sem_par) - ja_decididos - reprovados
 
     with conn.transaction():
         # a fila pendente dos registros DO ESCOPO passa a ser exatamente o que esta rodada achou; o id dos
@@ -303,6 +338,15 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 "and revisor is null and metodo = %s",
                 [(METODO_PERDIDO, cid, METODO_AUTOMATICO) for _, cid, _ in perdidos],
             )
+            # Ruling 78: a ligacao publicada vive da evidencia, e sai na MESMA transacao em que a
+            # evidencia morre. Antes do update de `para_ligar`, de proposito: a pessoa que ganha
+            # candidatura nova na mesma vaga precisa encontra-la livre. O `and pessoa_id = %s` so
+            # libera a ligacao de quem perdeu a evidencia, nunca a de outra pessoa; decisao humana
+            # nunca chega aqui, porque `ativas` exclui linha com revisor.
+            c.executemany(
+                "update candidatura set pessoa_id = null where id = %s and pessoa_id = %s",
+                [(cid, dados[2]) for _, cid, dados in perdidos],
+            )
             # so atualiza a propria linha algoritmica da mesma pessoa: linha com revisor nunca muda
             c.executemany(
                 "insert into pessoa_identificador "
@@ -318,7 +362,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 "update candidatura set pessoa_id = %s where id = %s and (pessoa_id is null or pessoa_id = %s)",
                 [(p, cid, p) for p, cid in para_ligar],
             )
-    return Resumo(aceites, fila, rejeicoes, sem_candidato, len(com_humano), reprovados, nao_casados,
+    return Resumo(aceites, fila, rejeicoes, sem_candidato, ja_decididos, reprovados, nao_casados,
                   len(para_fila))
 
 
@@ -352,6 +396,14 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
     `identity.REJEICAO_ABAIXO` e recusado, porque o algoritmo rejeita essa faixa e nunca a propoe, logo
     o item nao saiu de `resolver`. Nao ha teto: score alto SEM data confirmada vai para a fila
     legitimamente, e e justamente o caso que o portao da data produz.
+
+    ORDEM DE LOCK, e isto importa para quem orquestrar: aqui e item de fila, pessoa, candidatura, e so
+    depois as escritas de decisao e identificador. `resolver` grava a decisao ANTES de ligar a
+    candidatura, logo a ordem dos dois caminhos e inversa. Se uma rodada e a tela de revisao correrem
+    ao mesmo tempo sobre a mesma candidatura, o Postgres pode abortar uma das duas transacoes com
+    `deadlock detected`. E falha segura (nada parcial fica publicado, porque as duas escrevem em uma
+    transacao), e o chamador deve REPETIR. A Tarefa 11 decide se rodada e revisao podem se sobrepor;
+    se puderem, quem chama precisa de retentativa.
     """
     revisor = _exigir_revisor(revisor)
     with conn.transaction():
@@ -388,6 +440,17 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
             raise ValueError(f"candidatura {candidatura_id} e de {cargo_cand!r}, nao de {_cargo(sistema)!r}")
         if dono not in (None, pessoa_id):
             raise ValueError(f"candidatura {candidatura_id} ja pertence a outra pessoa ({dono})")
+        # uma pessoa, uma candidatura por (ano, cargo, turno): o indice da 011 tambem recusaria, mas
+        # quem esta na tela de revisao precisa de erro de identidade, nao de violacao de constraint
+        na_vaga = conn.execute(
+            "select id from candidatura where pessoa_id = %s and ano = %s and upper(btrim(cargo)) = %s "
+            "and turno is not distinct from %s and id <> %s",
+            (pessoa_id, ano, _cargo(sistema), turno, candidatura_id)).fetchone()
+        if na_vaga is not None:
+            raise ValueError(
+                f"a pessoa {pessoa_id} ja tem a candidatura {na_vaga[0]} de {ano}, {cargo_cand!r}, turno "
+                f"{turno}: aprovar a {candidatura_id} poria duas candidaturas da mesma vaga na mesma "
+                f"pessoa, e uma das duas e de outro ser humano")
         chave = _chave_tse(ano, turno, sg_ue, sq)
         dono_chave = conn.execute(
             "select pessoa_id from pessoa_identificador where sistema = %s and id_externo = %s",
@@ -453,15 +516,17 @@ LIGACAO_SEM_DECISAO_ATIVA = (
 
 
 def ligacoes_sem_decisao_ativa(conn) -> list[tuple[int, int]]:
-    """Candidaturas com `pessoa_id` publicado e NENHUMA decisao ativa que prove essa ligacao.
+    """INVARIANTE: tem de devolver lista vazia, sempre.
 
-    Residuo do Ruling 70, que manda nao apagar a ligacao quando o aceite e rebaixado: sobra
-    candidatura publicada cuja decisao esta `perdida`, e nenhuma ativa no lugar. A auditoria de
-    divergencia nao enxerga esse caso, porque filtra `estado = 'ativa'` e a linha perdida sai do
-    filtro; nenhuma outra consulta do repositorio olhava para ele.
+    Candidatura com `pessoa_id` publicado e nenhuma decisao ativa daquela pessoa para aquela
+    candidatura e atribuicao que o portal mostra sem prova. Era residuo do Ruling 70 (a ligacao
+    sobrevivia ao rebaixamento) e um numero a monitorar; com o Ruling 78 o rebaixamento libera a
+    ligacao na mesma transacao, e isto passou a ser invariante estrutural, inclusive depois de um
+    rebaixamento. A auditoria de divergencia nao substitui esta: ela filtra `estado = 'ativa'` e a
+    linha perdida sai do filtro.
 
-    E uma atribuicao que o portal mostra sem evidencia viva, entao a Tarefa 12 precisa dela para
-    decidir entre esconder a ligacao e marca-la como nao confirmada. Devolve (candidatura_id,
-    pessoa_id) em ordem de candidatura; zero depois de uma rodada limpa.
+    Nao e cosmetico que seja zero: enquanto um numero e monitorado, alguem decide o que fazer com
+    ele; invariante estrutural nao precisa de decisao. Devolve (candidatura_id, pessoa_id) em ordem de
+    candidatura, para que a Tarefa 12 possa checar e para que a falha, se houver, nomeie as linhas.
     """
     return conn.execute(LIGACAO_SEM_DECISAO_ATIVA).fetchall()
