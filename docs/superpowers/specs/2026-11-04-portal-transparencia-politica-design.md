@@ -572,6 +572,10 @@ O semáforo só acende com fonte oficial e status jurídico definido:
 | Amarelo | Contas irregulares sem trânsito em julgado | TCU `responsaveis-contas-irregulares` |
 | Amarelo | Sanção já expirada | mesmas bases, `data_final` no passado |
 | Verde | Nenhum registro | todas as acima |
+| Cinza | **Não foi possível consultar**: a pessoa não tem CPF conhecido, então as bases que exigem CPF nunca foram perguntadas | ausência de CPF |
+
+O quarto estado não é detalhe de interface: sem CPF não houve consulta, e pintar isso de
+verde afirmaria ausência de condenação sem nunca ter perguntado.
 
 **O verde não diz "ficha limpa".** Diz "nenhum registro nas bases X, Y e Z em DD/MM/AAAA".
 Ausência nessas bases não é prova de ficha limpa, e afirmar que é seria falso e

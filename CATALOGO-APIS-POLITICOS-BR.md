@@ -693,7 +693,7 @@ O dataset `candidatos-2026`, verificado, contém:
 
 | Recurso | Entrega |
 |---|---|
-| Candidatos | Cadastro completo, incluindo **CPF do candidato** e **situação da candidatura** (deferido, indeferido, inelegível) |
+| Candidatos | Cadastro completo, com **situação da candidatura** e, nos anos em que o TSE o publica, o **CPF do candidato**. Medido em 04/11/2026: 2026 traz CPF (3 ausentes em 21.017); **2024 suprime o CPF em 100% das 463.914 linhas**, com `-4` no lugar |
 | Candidatos, informações complementares | Dados adicionais |
 | **Bens de candidatos** | Declaração de bens item a item. Comparando anos, dá evolução patrimonial |
 | Coligações | Alianças |
@@ -711,6 +711,14 @@ Por exemplo: `consulta_cand/consulta_cand_2026.zip`, `bem_candidato/bem_candidat
 `historico_candidatura/historico_candidatura_2026.zip`.
 
 Arquivos em CSV, encoding Latin-1, separador ponto e vírgula.
+
+**Duas armadilhas medidas, que custam erro de contagem e de identidade:**
+
+1. O zip contém um arquivo `consulta_cand_{ano}_BRASIL.csv` que **repete todas as UFs**. Somar
+   todos os `.csv` do zip conta cada candidatura duas vezes. Em 2026: 28 arquivos por UF com
+   21.017 linhas, mais o BRASIL com as mesmas 21.017.
+2. As sentinelas reais são `-4` (CPF suprimido) e `#NE` (campo não existente na eleição), sem
+   o `#` final que a documentação sugere.
 
 ### 4.2 DivulgaCandContas — API não documentada
 

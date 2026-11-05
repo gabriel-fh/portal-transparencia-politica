@@ -487,7 +487,7 @@ git commit -m "feat: schema do nucleo e carga do cadastro de deputados"
   - `tse.coletar_candidatos(conn, cliente, ano: int) -> int`
   - `tse.parse_candidatos(zip_bytes: bytes) -> polars.DataFrame`
   - `load.carregar_tse_candidatos(conn, coleta_id: int) -> int`
-  - `tse.SENTINELAS = {"#NULO#", "-1", "-3", "#NE#"}`
+  - `tse.SENTINELAS` com as formas reais medidas: `-4` (CPF suprimido), `#NE` (campo inexistente na eleição), `#NULO`, `-1`, `-3`
 
 **Formato real, verificado em 4 de novembro de 2026:** o zip contém **um CSV por UF** (`consulta_cand_{ano}_{UF}.csv`) mais um `leiame.pdf`. Encoding `latin-1`, separador `;`, 50 colunas. `consulta_cand_2026.zip` tem 3.286.724 bytes.
 
