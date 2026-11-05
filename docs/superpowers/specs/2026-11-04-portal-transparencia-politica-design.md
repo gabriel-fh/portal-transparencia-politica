@@ -412,8 +412,9 @@ Leitura dos resultados:
   recandidataram, ou são suplentes que nunca constaram como candidatos naquele ano. Eles
   casam nas eras anteriores, e é por isso que a ordem de backfill da seção 7.1 percorre
   2026, 2022, 2018 e assim por diante.
-- A fila humana de 8,8% em 648 registros é cerca de 57 decisões, trabalho de algumas horas.
-  Confirma que a revisão de 100% da camada 1 é viável.
+- A fila humana de 4,8% em 648 registros são 31 decisões, trabalho de algumas horas. Confirma
+  que a revisão de 100% da camada 1 é viável. O número 57 que esta linha trazia somava fila e
+  rejeição; os rejeitados (25) não vão para a fila, porque o score abaixo de 0,70 já os descarta.
 
 Camadas 2 a 4: automático, com auditoria por amostragem aleatória de pelo menos 1% por era,
 registrada.
