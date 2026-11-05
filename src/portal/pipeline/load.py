@@ -661,6 +661,77 @@ def carregar_votos(conn, coleta_id: int) -> int:
     return gravadas
 
 
+def carregar_bloco(conn, coleta_id: int) -> int:
+    """Upsert da composicao de um bloco (`/blocos/{id}` e `/partidos`), chave (bloco_id, sigla).
+
+    So existe composicao para o que `camara.BLOCOS_COM_RECURSO` cura. O bloco e a legislatura dele vem do corpo.
+    """
+    caminho = _caminho_da_coleta(conn, coleta_id, camara.FONTE_API, lambda r: r.startswith("bloco_"),
+                                 "a composicao de um bloco da Camara")
+    df = pl.read_parquet(caminho).select(
+        bloco_id=_vazio_para_nulo("bloco_id"), legislatura=_vazio_para_nulo("idLegislatura").cast(pl.Int32),
+        bloco_nome=_vazio_para_nulo("bloco_nome"), sigla=_vazio_para_nulo("sigla"), origem=_vazio_para_nulo("origem"))
+    if any(df[c].null_count() for c in df.columns):
+        raise ValueError("bloco sem id, legislatura, nome ou sigla de partido")
+    with conn.transaction():
+        conn.execute("create temp table stage_bloco (bloco_id text, legislatura int, bloco_nome text, sigla text, origem text)")
+        with conn.cursor() as c, c.copy(
+            "copy stage_bloco (bloco_id, legislatura, bloco_nome, sigla, origem) from stdin"
+        ) as copia:
+            for registro in df.iter_rows():
+                copia.write_row(registro)
+        gravadas = conn.execute(
+            "insert into bloco_partido (bloco_id, legislatura, bloco_nome, sigla, origem, coleta_id) "
+            "select bloco_id, legislatura, bloco_nome, sigla, origem, %s from stage_bloco "
+            "on conflict (bloco_id, sigla) do update set legislatura = excluded.legislatura, "
+            "bloco_nome = excluded.bloco_nome, origem = excluded.origem, coleta_id = excluded.coleta_id", (coleta_id,)).rowcount
+        conn.execute("drop table stage_bloco")
+    _registrar_descartados(conn, coleta_id, 0)
+    return gravadas
+
+
+def _ligar_bancadas_de_bloco(conn, bancadas: list[str], coleta_id: int) -> None:
+    """Conclui, para cada bancada de bloco, se ha composicao publicada (Ruling 99).
+
+    - o nome casa com UM bloco com recurso: ligada a ele;
+    - o nome casa com MAIS DE UM: falha alto, nao escolhe;
+    - nao casa com nenhum e esta em `BANCADAS_DE_BLOCO_SEM_COMPOSICAO`: registrada como sem composicao;
+    - nao casa com nenhum e nao esta na tabela: falha alto (string nova, sem deriva silenciosa).
+    Casar e contradizer a tabela fechada tambem falha alto.
+    """
+    blocos = conn.execute("select distinct bloco_id, bloco_nome from bloco_partido order by bloco_id").fetchall()
+    for bancada in bancadas:
+        casam = [b for b, nome in blocos if camara.abreviacao_casa_com_bloco(bancada, nome)]
+        conhecida = camara.BANCADAS_DE_BLOCO_SEM_COMPOSICAO.get(bancada)
+        if len(casam) > 1:
+            raise ValueError(f"a bancada {bancada!r} casa com mais de um bloco com recurso ({casam}): nao escolho")
+        if casam and conhecida:
+            raise ValueError(f"a bancada {bancada!r} esta em BANCADAS_DE_BLOCO_SEM_COMPOSICAO mas casa com o bloco {casam[0]}")
+        if not casam and not conhecida:
+            raise ValueError(
+                f"bancada de bloco {bancada!r} sem recurso na API e fora de BANCADAS_DE_BLOCO_SEM_COMPOSICAO: "
+                f"string nova da fonte, ou o bloco ainda nao foi carregado (carregar_bloco antes de carregar_orientacoes)")
+        conn.execute(
+            "insert into bancada_bloco (bancada, bloco_id, motivo, coleta_id) values (%s, %s, %s, %s) "
+            "on conflict (bancada) do update set bloco_id = excluded.bloco_id, motivo = excluded.motivo, "
+            "coleta_id = excluded.coleta_id",
+            (bancada, casam[0] if casam else None, None if casam else conhecida, coleta_id))
+
+
+BLOCO_COM_MEMBRO_DE_LINHA_PROPRIA = """
+select vo.id_externo, ob.bancada, bp.sigla, op.bancada
+from orientacao ob
+join bancada_bloco bb on bb.bancada = ob.bancada and bb.bloco_id is not null
+join bloco_partido bp on bp.bloco_id = bb.bloco_id
+join votacao vo on vo.id = ob.votacao_id
+join orientacao op on op.votacao_id = ob.votacao_id and op.bancada <> ob.bancada
+ and (coalesce((select a.sigla from partido_apelido a where a.nome = upper(op.bancada)), upper(op.bancada)) = upper(bp.sigla)
+      or (op.bancada like 'Fdr %%' and upper(bp.sigla) = any (string_to_array(upper(substr(op.bancada, 5)), '-'))))
+where ob.votacao_id = any(%s)
+order by 1, 2, 3
+"""
+
+
 def carregar_orientacoes(conn, coleta_id: int) -> int:
     """Upsert da orientacao de bancada de um ano da Camara, chave (votacao_id, bancada).
 
@@ -683,6 +754,8 @@ def carregar_orientacoes(conn, coleta_id: int) -> int:
 
     with conn.transaction():
         conn.execute("update coleta set descartados = %s where id = %s", (vazias, coleta_id))
+        _ligar_bancadas_de_bloco(conn, sorted(b for b in df["bancada"].unique().to_list() if camara.eh_bancada_de_bloco(b)),
+                                 coleta_id)
         conn.execute("create temp table stage_orientacao (votacao_id bigint, bancada text, orientacao text)")
         with conn.cursor() as c, c.copy(
             "copy stage_orientacao (votacao_id, bancada, orientacao) from stdin"
@@ -696,6 +769,15 @@ def carregar_orientacoes(conn, coleta_id: int) -> int:
             "coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
+        # Guarda da composicao: a API publica a composicao de HOJE, e a orientacao e de uma data. Se um membro do
+        # bloco tem linha PROPRIA (ou da federacao) na mesma votacao em que o bloco orientou, ele nao estava no
+        # bloco naquele dia, e a composicao nao vale para aquela votacao. Falha alto, nomeando.
+        conflitos = conn.execute(BLOCO_COM_MEMBRO_DE_LINHA_PROPRIA, (list(votacoes.values()),)).fetchall()
+        if conflitos:
+            raise ValueError(
+                f"{len(conflitos)} caso(s) de membro do bloco com linha propria na mesma votacao, o que contradiz a "
+                "composicao publicada: " + "; ".join(f"votacao {v} bloco {b} membro {s} bancada {o}"
+                                                     for v, b, s, o in conflitos[:10]))
         conn.execute("drop table stage_orientacao")
     return gravadas
 

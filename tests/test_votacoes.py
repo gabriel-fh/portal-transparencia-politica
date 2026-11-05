@@ -70,6 +70,12 @@ def base_votos(banco, tmp_raw):
     load.carregar_camara_votacoes(c, ids.votacoes)
     ids.votos = _gravar(c, camara.FONTE, camara.recurso_votos(2025), camara.parse_csv(_ler("camara_votos_amostra.csv")))
     load.carregar_votos(c, ids.votos)
+    ids.blocos = []
+    for bloco in (589, 590):
+        cid = _gravar(c, camara.FONTE_API, camara.recurso_bloco(bloco), camara.parse_bloco(
+            _ler(f"camara_bloco_{bloco}.json"), _ler(f"camara_bloco_{bloco}_partidos.json")))
+        load.carregar_bloco(c, cid)
+        ids.blocos.append(cid)
     ids.orientacoes = _gravar(c, camara.FONTE, camara.recurso_orientacoes(2025),
                               camara.parse_csv(_ler("camara_orientacoes_amostra.csv")))
     load.carregar_orientacoes(c, ids.orientacoes)
@@ -1116,3 +1122,178 @@ def test_toda_funcao_de_carga_escreve_descartados():
     assert len(cargas) >= 11
     sem = [n for n in cargas if "descartados" not in inspect.getsource(getattr(load, n))]
     assert sem == []
+
+
+# ------------------------------------------------------------------ Rodada de correcao 3 (Ruling 99)
+
+BLOCO_589 = "UNIÃO, PP, PSD, REPUBLICANOS, MDB, Federação PSDB CIDADANIA, PODE"
+BLOCO_590 = "AVANTE, SOLIDARIEDADE, PRD"
+# As nove bancadas de bloco MEDIDAS (2019, 2023 a 2026) e com qual dos dois blocos com recurso cada uma casa.
+BANCADAS_E_BLOCO = [
+    ("Bl UniPpPsd...", "589"), ("Bl AvanSolidPrd...", "590"),
+    ("Bl PlFdrPtUniPp...", None), ("Bl PlFdrPTUniPp...", None), ("Bl PlUniPpPsd...", None),
+    ("Bl MdbPsdRepPode", None), ("Bl MdbPsdRepPodePsc", None), ("Bl UniPpFdrPsdbCid...", None), ("Bloco Parlamentar", None),
+]
+
+
+@pytest.mark.parametrize("bancada, esperado", BANCADAS_E_BLOCO)
+def test_abreviacao_casa_com_no_maximo_um_dos_blocos_com_recurso(bancada, esperado):
+    casam = [b for b, nome in (("589", BLOCO_589), ("590", BLOCO_590)) if camara.abreviacao_casa_com_bloco(bancada, nome)]
+    assert casam == ([esperado] if esperado else [])
+
+
+def test_so_as_duas_bancadas_com_recurso_estao_fora_da_tabela_de_sem_composicao():
+    sem = set(camara.BANCADAS_DE_BLOCO_SEM_COMPOSICAO)
+    assert sem == {b for b, bloco in BANCADAS_E_BLOCO if bloco is None}
+
+
+def test_parse_do_bloco_589_usa_a_lista_de_partidos_e_confere_com_o_nome():
+    df = camara.parse_bloco(_ler("camara_bloco_589.json"), _ler("camara_bloco_589_partidos.json"))
+    assert set(df["origem"]) == {"partidos"} and df.height == 8
+    assert set(df["sigla"]) == {"UNIÃO", "PP", "PSD", "REPUBLICANOS", "MDB", "PSDB", "CIDADANIA", "PODE"}
+    camara.validar_bloco(df, 589)
+
+
+def test_parse_do_bloco_590_cai_para_o_nome_porque_a_lista_vem_vazia():
+    """Medido: /blocos/590/partidos devolve `dados: []` de forma estavel; so o nome traz os membros."""
+    assert json.loads(_ler("camara_bloco_590_partidos.json"))["dados"] == []
+    df = camara.parse_bloco(_ler("camara_bloco_590.json"), _ler("camara_bloco_590_partidos.json"))
+    assert set(df["origem"]) == {"nome"} and set(df["sigla"]) == {"AVANTE", "SOLIDARIEDADE", "PRD"}
+    camara.validar_bloco(df, 590)
+
+
+def test_bloco_cujo_nome_e_lista_divergem_e_recusado():
+    partidos = json.loads(_ler("camara_bloco_589_partidos.json"))
+    partidos["dados"] = partidos["dados"][:-1]
+    with pytest.raises(ValueError, match="divergem"):
+        camara.parse_bloco(_ler("camara_bloco_589.json"), json.dumps(partidos).encode())
+
+
+def test_bloco_com_menos_de_dois_partidos_ou_de_outro_id_e_recusado():
+    um = {"dados": {"id": "589", "nome": "PP", "idLegislatura": "57", "federacao": False}}
+    df = camara.parse_bloco(json.dumps(um).encode(), b'{"dados": []}')
+    with pytest.raises(ValueError, match="implausivel"):
+        camara.validar_bloco(df, 589)
+    df = camara.parse_bloco(_ler("camara_bloco_590.json"), _ler("camara_bloco_590_partidos.json"))
+    with pytest.raises(ValueError, match="nao e o bloco 589"):
+        camara.validar_bloco(df, 589)
+    with pytest.raises(ValueError, match="envelope"):
+        camara.parse_bloco(b'{"x": 1}', b'{"dados": []}')
+
+
+def test_coletar_bloco_grava_o_bruto_e_so_aceita_id_curado(banco, tmp_raw, servidor_falso, monkeypatch):
+    servidor_falso.responder("/blocos/589", corpo=_ler("camara_bloco_589.json"))
+    servidor_falso.responder("/blocos/589/partidos", corpo=_ler("camara_bloco_589_partidos.json"))
+    monkeypatch.setattr(camara, "URL_BLOCOS", servidor_falso.url("/blocos"))
+    with Cliente("camara_api") as cliente:
+        cid = camara.coletar_bloco(banco, cliente, 589)
+        with pytest.raises(ValueError, match="BLOCOS_COM_RECURSO"):
+            camara.coletar_bloco(banco, cliente, 591)
+    assert banco.execute("select fonte, recurso, registros, status from coleta where id = %s", (cid,)).fetchone() == (
+        "camara_api", "bloco_589", 8, "ok")
+    assert servidor_falso.chamadas("/blocos/591") == 0
+    assert set(camara.BLOCOS_COM_RECURSO) == {589, 590}
+
+
+def test_orientacao_de_bloco_so_se_aplica_ao_membro_com_recurso(banco, base_votos):
+    assert banco.execute("select bancada, bloco_id, motivo from bancada_bloco").fetchall() == [("Bl UniPpPsd...", "589", None)]
+    origens = dict(banco.execute("select origem, count(*) from vw_voto_orientacao group by 1").fetchall())
+    assert origens["bloco"] == 26
+    # todos os votos de origem bloco sao de partido MEMBRO do 589, e 6 contrariam a orientacao Sim do bloco
+    membros = {r[0] for r in banco.execute("select sigla from bloco_partido where bloco_id = '589'")}
+    partidos = {r[0] for r in banco.execute(
+        "select v.partido from vw_voto_orientacao o join voto v on v.id = o.voto_id where o.origem = 'bloco'")}
+    assert partidos <= membros
+    assert banco.execute("select count(*) from vw_voto_orientacao where origem = 'bloco' and voto <> orientacao").fetchone()[0] == 6
+
+
+def test_cobertura_com_bloco_sobe_e_o_que_falta_aparece_com_nome_e_motivo(banco, base_votos):
+    votos_validos, com_orientacao = banco.execute("select votos_validos, votos_com_orientacao_definida from vw_infidelidade_cobertura").fetchone()
+    assert (votos_validos, com_orientacao) == (124, 99)
+    # uma bancada de bloco SEM recurso (medida em 2025) numa votacao nominal: fica de fora, com nome e motivo
+    _define_orientacao(banco, "2494565-41", "Bl PlUniPpPsd...", "Sim")
+    banco.execute("insert into bancada_bloco (bancada, bloco_id, motivo, coleta_id) values "
+                  "('Bl PlUniPpPsd...', null, %s, %s)", (camara.BANCADAS_DE_BLOCO_SEM_COMPOSICAO["Bl PlUniPpPsd..."], base_votos.orientacoes))
+    linhas = banco.execute("select bancada, motivo, votacoes, votos_sem_orientacao_nessas_votacoes "
+                           "from vw_infidelidade_bloco_sem_composicao").fetchall()
+    assert len(linhas) == 1      # so a sem composicao: "Bl UniPpPsd..." tem bloco e NAO aparece aqui
+    linha = linhas[0]
+    assert linha[0] == "Bl PlUniPpPsd..." and "sem recurso" in linha[1] and linha[2] == 1
+    assert linha[3] > 0     # votos da votacao que nenhuma orientacao aplicada alcanca: o limite superior do que o bloco esconde
+
+
+def test_bancada_de_bloco_nova_sem_recurso_e_fora_da_tabela_falha_alto(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).with_columns(
+        siglaBancada=pl.when(pl.col("siglaBancada") == "Bl UniPpPsd...").then(pl.lit("Bl OutraCoisa...")).otherwise(pl.col("siglaBancada")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), df)
+    with pytest.raises(ValueError, match="Bl OutraCoisa"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_bancada_que_casa_com_dois_blocos_falha_em_vez_de_escolher(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    banco.execute("insert into bloco_partido (bloco_id, legislatura, bloco_nome, sigla, origem, coleta_id) values "
+                  "('999', 57, 'UNIÃO, PP, PSD, MDB', 'MDB', 'nome', %s), ('999', 57, 'UNIÃO, PP, PSD, MDB', 'PP', 'nome', %s)",
+                  (base_votos.blocos[0], base_votos.blocos[0]))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), camara.parse_csv(_ler("camara_orientacoes_amostra.csv")))
+    with pytest.raises(ValueError, match=r"mais de um bloco.*589.*999"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_bancada_da_tabela_de_sem_composicao_que_passa_a_casar_com_recurso_falha(banco, tmp_raw, base_votos, congelar_data, monkeypatch):
+    congelar_data(date(2030, 1, 1))
+    monkeypatch.setitem(camara.BANCADAS_DE_BLOCO_SEM_COMPOSICAO, "Bl UniPpPsd...", "teste")
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), camara.parse_csv(_ler("camara_orientacoes_amostra.csv")))
+    with pytest.raises(ValueError, match="esta em BANCADAS_DE_BLOCO_SEM_COMPOSICAO"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_membro_do_bloco_com_linha_propria_na_mesma_votacao_contradiz_a_composicao(banco, tmp_raw, base_votos, congelar_data):
+    """A API publica a composicao de HOJE; se o PP tem linha propria na votacao em que o bloco orientou, ele nao estava nele."""
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv"))
+    linha = df.filter(pl.col("siglaBancada") == "Bl UniPpPsd...").with_columns(siglaBancada=pl.lit("PP"), orientacao=pl.lit("Não"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), pl.concat([df, linha]))
+    with pytest.raises(ValueError, match=r"votacao 2524984-33 bloco Bl UniPpPsd... membro PP"):
+        load.carregar_orientacoes(banco, cid)
+    assert banco.execute("select count(*) from orientacao where bancada = 'PP' and votacao_id = "
+                         "(select id from votacao where id_externo = '2524984-33')").fetchone()[0] == 0
+
+
+def test_membro_do_bloco_em_federacao_na_mesma_votacao_tambem_contradiz(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv"))
+    linha = df.filter(pl.col("siglaBancada") == "Bl UniPpPsd...").with_columns(siglaBancada=pl.lit("Fdr PSDB-CIDADANIA"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), pl.concat([df, linha]))
+    with pytest.raises(ValueError, match="membro PSDB"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_carregar_bloco_e_idempotente_e_registra_a_origem(banco, base_votos):
+    assert load.carregar_bloco(banco, base_votos.blocos[1]) == 3
+    assert banco.execute("select count(*) from bloco_partido").fetchone()[0] == 11
+    assert banco.execute("select origem, count(*) from bloco_partido group by 1 order by 1").fetchall() == [("nome", 3), ("partidos", 8)]
+    assert _descartados(banco, base_votos.blocos[0]) == 0
+
+
+@pytest.mark.parametrize("bancada, casa", [
+    ("Bl UniPp...", True),          # truncada: menos membros que o bloco
+    ("Bl UniPpPsdRep...", True),
+    ("Bl UPpPsd...", False),        # prefixo de uma letra nao identifica o membro
+    ("Bl UniPsd...", False),        # pular o PP: o nome e uma sequencia, nao um subconjunto
+    ("Bl PpUniPsd...", False),      # fora da ordem do nome
+    ("Bl UnxPpPsd...", False),      # nao e prefixo de UNIÃO
+    ("Bl UniPpPsdRepMdbFedPsdbCidPodeXyz", False),   # sobra texto depois do ultimo membro
+])
+def test_o_casamento_da_abreviacao_e_sequencia_de_prefixos_na_ordem_do_nome(bancada, casa):
+    assert camara.abreviacao_casa_com_bloco(bancada, BLOCO_589) is casa
+
+
+def test_a_view_prefere_a_orientacao_do_proprio_partido_a_do_bloco_mesmo_se_as_duas_existirem(banco, base_votos):
+    """A guarda da carga impede as duas na mesma votacao; a view nao pode depender so disso (linha inserida por fora)."""
+    _define_orientacao(banco, "2524984-33", "PP", "Não")           # direto no banco, sem a carga
+    linha = banco.execute(
+        "select o.origem, o.orientacao from vw_voto_orientacao o join voto v on v.id = o.voto_id join votacao vo on vo.id = v.votacao_id "
+        "where vo.id_externo = '2524984-33' and v.partido = 'PP' order by v.id limit 1").fetchone()
+    assert linha == ("partido", "Não")

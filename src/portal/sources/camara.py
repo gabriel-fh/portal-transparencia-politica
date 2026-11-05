@@ -6,6 +6,7 @@ valido) e o CSV mostrou-se estavel. A coluna `cpf` existe mas vem vazia nos 7889
 """
 import io
 import json
+import unicodedata
 from urllib.parse import urlsplit
 
 import polars as pl
@@ -230,3 +231,145 @@ def coletar_deputados_legislatura(conn, cliente: Cliente, legislatura: int, *,
     _validar_csv(df, COLUNAS_DEPUTADOS_LEGISLATURA_ESPERADAS, "deputados da legislatura", minimo_linhas)
     return raw.gravar(conn, FONTE_API, recurso_deputados_legislatura(legislatura),
                       f"{URL_DEPUTADOS_API}?idLegislatura={legislatura}", df)
+
+
+# ---------------------------------------------------------------------------------------------
+# Rodada 3 (Ruling 99): composicao de bloco partidario, SO dos blocos que a API publica por id.
+#
+# Medido em 2026-11-05: `/blocos/{id}` traz {id, nome, idLegislatura, federacao} e `/blocos/{id}/partidos`
+# traz a lista de partidos ({sigla, nome}); o `nome` do bloco lista os membros na ordem em que a Camara os
+# abrevia na orientacao ("UNIÃO, PP, PSD, ..." vira "Bl UniPpPsd..."), e a lista de partidos vem em OUTRA
+# ordem. A LISTA `/blocos` e incompleta (4 blocos da legislatura 57, sem o 590) e o 504 e frequente. Nao ha
+# chave que ligue `siglaBancada` ao bloco (`uriBancada` vem vazio), entao quais ids coletar e CURADO, e
+# cada entrada cita o recurso que a confirma. Entrada sem recurso nao entra.
+# ---------------------------------------------------------------------------------------------
+URL_BLOCOS = "https://dadosabertos.camara.leg.br/api/v2/blocos"
+# id do recurso, o que o confirma (medido em 2026-11-05).
+BLOCOS_COM_RECURSO = {
+    589: "GET /blocos/589: 'UNIÃO, PP, PSD, REPUBLICANOS, MDB, Federação PSDB CIDADANIA, PODE', legislatura 57",
+    590: "GET /blocos/590: 'AVANTE, SOLIDARIEDADE, PRD', legislatura 57 (ausente da lista /blocos)",
+}
+COLUNAS_BLOCO_ESPERADAS = frozenset({"bloco_id", "bloco_nome", "idLegislatura", "sigla", "origem"})
+
+
+def recurso_bloco(id_bloco: int) -> str:
+    return f"bloco_{id_bloco}"
+
+
+def parse_bloco(nome_payload: bytes, partidos_payload: bytes) -> pl.DataFrame:
+    """Uma linha por partido do bloco, com o nome e a legislatura do bloco repetidos; tudo texto."""
+    bloco = json.loads(nome_payload)
+    if not isinstance(bloco, dict) or not isinstance(bloco.get("dados"), dict):
+        raise ValueError("envelope inesperado: /blocos/{id} sem dados")
+    partidos = json.loads(partidos_payload)
+    if not isinstance(partidos, dict) or not isinstance(partidos.get("dados"), list):
+        raise ValueError("envelope inesperado: /blocos/{id}/partidos sem dados")
+    b = bloco["dados"]
+    siglas = [p.get("sigla") for p in partidos["dados"]]
+    origem = "partidos"
+    derivadas = _siglas_do_nome(b.get("nome") or "")
+    if siglas:
+        # a propria fonte diz o membro de dois jeitos: o nome do bloco e a lista. Se divergem, o corpo e suspeito
+        if sorted(derivadas) != sorted(siglas):
+            raise ValueError(f"bloco {b.get('id')}: o nome ({sorted(derivadas)}) e /partidos ({sorted(siglas)}) divergem")
+    else:
+        # MEDIDO: /blocos/590/partidos devolve `dados: []` de forma estavel (8 tentativas), e so o `nome` do bloco
+        # traz os membros. O nome e CAMPO DA FONTE (nao uma abreviacao truncada lida por mim) e, no 589, coincide
+        # com /partidos; a origem fica registrada para o leitor ver de onde cada composicao vem.
+        siglas, origem = derivadas, "nome"
+    linhas = [{"bloco_id": str(b.get("id")), "bloco_nome": b.get("nome"), "idLegislatura": str(b.get("idLegislatura")),
+               "federacao": str(b.get("federacao")), "sigla": s, "origem": origem} for s in siglas]
+    if not linhas:
+        return pl.DataFrame(schema={c: pl.String for c in sorted(COLUNAS_BLOCO_ESPERADAS)})
+    return pl.from_dicts(linhas, infer_schema_length=None).cast(pl.String)
+
+
+def _siglas_do_nome(nome: str) -> list[str]:
+    """"UNIÃO, PP, Federação PSDB CIDADANIA" vira UNIÃO, PP, PSDB, CIDADANIA (a federacao lista os seus partidos)."""
+    siglas = []
+    for item in (i.strip() for i in nome.split(",") if i.strip()):
+        siglas += item.split()[1:] if item.startswith("Federação ") else [item]
+    return siglas
+
+
+def validar_bloco(df: pl.DataFrame, id_bloco: int) -> None:
+    faltando = sorted(COLUNAS_BLOCO_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a composicao de bloco: faltam colunas {faltando}")
+    # um bloco tem ao menos dois partidos (medido: 8 no 589 e 3 no 590); um so e corpo vazio ou truncado
+    if df.height < 2:
+        raise ValueError(f"composicao do bloco {id_bloco} implausivel: {df.height} partidos (minimo 2)")
+    if set(df["bloco_id"].to_list()) != {str(id_bloco)}:
+        raise ValueError(f"corpo nao e o bloco {id_bloco}: {df['bloco_id'].unique().to_list()}")
+    if df["sigla"].is_null().any() or df["bloco_nome"].is_null().any() or df["idLegislatura"].is_null().any():
+        raise ValueError(f"bloco {id_bloco} sem sigla de partido, nome ou legislatura")
+    repetidas = df.filter(pl.col("sigla").is_duplicated())["sigla"].unique().to_list()
+    if repetidas:
+        raise ValueError(f"bloco {id_bloco} com partido repetido: {sorted(repetidas)}")
+
+
+def coletar_bloco(conn, cliente: Cliente, id_bloco: int) -> int:
+    """Baixa `/blocos/{id}` e `/blocos/{id}/partidos`, valida, grava o bruto e devolve o `coleta.id`.
+
+    So aceita id de `BLOCOS_COM_RECURSO`: a curadoria e o que impede coletar bloco que nao se consegue
+    ligar a nenhuma bancada.
+    """
+    if id_bloco not in BLOCOS_COM_RECURSO:
+        raise ValueError(f"bloco {id_bloco} nao esta em BLOCOS_COM_RECURSO: entrada sem recurso confirmado nao entra")
+    url = f"{URL_BLOCOS}/{id_bloco}"
+    df = parse_bloco(cliente.obter(url), cliente.obter(f"{url}/partidos"))
+    validar_bloco(df, id_bloco)
+    return raw.gravar(conn, FONTE_API, recurso_bloco(id_bloco), url, df)
+
+
+def coletar_blocos(conn, cliente: Cliente) -> list[int]:
+    """Coleta todos os blocos curados; devolve os `coleta.id`."""
+    return [coletar_bloco(conn, cliente, i) for i in BLOCOS_COM_RECURSO]
+
+
+# ---- ligacao entre a abreviacao da orientacao e o bloco (so para blocos com recurso)
+
+# Bancadas de bloco que a fonte nomeia e que NAO tem recurso na API (medido em 2026-11-05: so os ids 584 a 590
+# existem na legislatura 57, e nenhum tem esta composicao). Entram na tabela como "sem composicao publicada" e
+# o leitor as ve em vw_infidelidade_bloco_sem_composicao. Fechada: bancada de bloco que nao esta aqui nem casa
+# com um recurso FALHA ALTO na carga de orientacoes.
+BANCADAS_DE_BLOCO_SEM_COMPOSICAO = {
+    "Bl PlFdrPtUniPp...": "2025: sem recurso na API",
+    "Bl PlFdrPTUniPp...": "2025: sem recurso na API",
+    "Bl PlUniPpPsd...": "2025: sem recurso na API",
+    "Bl MdbPsdRepPode": "2023 e 2024: sem recurso na API",
+    "Bl MdbPsdRepPodePsc": "2023: sem recurso na API",
+    "Bl UniPpFdrPsdbCid...": "2023 e 2024: sem recurso na API",
+    "Bloco Parlamentar": "2023: nome generico, sem recurso na API",
+}
+
+
+def eh_bancada_de_bloco(bancada: str) -> bool:
+    return bancada.startswith("Bl ") or bancada.startswith("Bloco")
+
+
+def _normaliza(texto: str) -> str:
+    sem_acento = unicodedata.normalize("NFD", texto)
+    return "".join(c for c in sem_acento if unicodedata.category(c) != "Mn").lower()
+
+
+def _unidades_do_nome(nome_do_bloco: str) -> list[str]:
+    """"UNIÃO, PP, Federação PSDB CIDADANIA" vira UNIÃO, PP, Federação, PSDB, CIDADANIA (a ordem do nome)."""
+    return [p for item in nome_do_bloco.split(",") for p in item.split()]
+
+
+def abreviacao_casa_com_bloco(bancada: str, nome_do_bloco: str) -> bool:
+    """A abreviacao ("Bl UniPpPsd...") e uma sequencia de PREFIXOS (2 letras ou mais) dos primeiros membros do
+    nome do bloco, na ordem. Conferivel: casa ou nao casa, sem escolher por aproximacao."""
+    s = _normaliza(bancada.removeprefix("Bl ").removesuffix("..."))
+    unidades = [_normaliza(u) for u in _unidades_do_nome(nome_do_bloco)]
+
+    def consome(resto: str, i: int) -> bool:
+        if not resto:
+            return i > 0
+        if i >= len(unidades):
+            return False
+        u = unidades[i]
+        return any(resto.startswith(u[:n]) and consome(resto[n:], i + 1) for n in range(min(len(u), len(resto)), 1, -1))
+
+    return consome(s, 0)
