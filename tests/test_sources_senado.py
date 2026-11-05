@@ -511,3 +511,220 @@ def test_mandato_so_vai_para_a_pessoa_do_sistema_senado_quando_o_id_colide(banco
     cid = _gravar_mandatos(banco, amostra_mandatos)
     assert load.carregar_senado_mandatos(banco, cid) == 1
     assert banco.execute("select pessoa_id from mandato").fetchall() == [(senador,)]
+
+
+# ---------------------------------------------------------------- camada bruta e copia inteira (Ruling 54)
+
+def test_mandatos_bruto_preserva_exercicios_como_json(amostra_mandatos_suplente):
+    df = senado.parse_mandatos(amostra_mandatos_suplente)
+    exercicios = json.loads(df["Exercicios"][0])
+    # 6358 serviu em tres exercicios: e isso que apertaria a janela de 8 anos na Tarefa 9
+    assert [e["DataInicio"] for e in exercicios] == ["2026-10-06", "2024-02-21", "2023-02-02"]
+    assert json.loads(df["Titular"][0])["CodigoParlamentar"] == "4605"
+    assert json.loads(df["Partidos"][0])["Partido"][0]["Sigla"] == "PSB"
+    # escalares continuam como texto simples, nao como JSON
+    assert df["UfParlamentar"][0] == "MA"
+
+
+def test_mandatos_campo_novo_da_fonte_passa_para_o_bruto_e_nao_derruba(amostra_mandatos):
+    d = json.loads(amostra_mandatos)
+    d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"][0]["CampoNovoDaFonte"] = "x"
+    df = senado.parse_mandatos(json.dumps(d).encode())
+    assert df["CampoNovoDaFonte"].to_list() == ["x"]
+    senado.validar_mandatos(df, "5672")
+
+
+def test_validar_mandatos_exige_so_o_subconjunto_da_carga(amostra_mandatos):
+    df = senado.parse_mandatos(amostra_mandatos)
+    senado.validar_mandatos(df.drop("Exercicios", "Partidos"), "5672")
+    with pytest.raises(ValueError, match="DataInicio"):
+        senado.validar_mandatos(df.drop("DataInicio"), "5672")
+
+
+def test_carga_de_mandatos_aceita_parquet_com_colunas_extras(banco, tmp_raw, amostra_mandatos):
+    d = json.loads(amostra_mandatos)
+    d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"][0]["CampoNovoDaFonte"] = "x"
+    _pessoa_senado(banco, "5672")
+    cid = _gravar_mandatos(banco, json.dumps(d).encode())
+    assert load.carregar_senado_mandatos(banco, cid) == 1
+
+
+def test_lista_bruta_preserva_blocos_aninhados_como_json(amostra_lista):
+    df = senado.parse_lista_atual(amostra_lista)
+    linha = df.filter(pl.col("CodigoParlamentar") == "5672").row(0, named=True)
+    assert json.loads(linha["Telefones"])["Telefone"][0]["NumeroTelefone"] == "33036333"
+    assert json.loads(linha["Mandato"])["CodigoMandato"] == "596"
+    assert json.loads(linha["Bloco"])["CodigoBloco"] == "346"
+
+
+# ---------------------------------------------------------------- detalhe: parse e validacao (Ruling 53)
+
+@pytest.fixture
+def amostra_detalhe() -> bytes:
+    return (FIXTURES / "senado_detalhe_5672.json").read_bytes()
+
+
+@pytest.fixture
+def amostra_detalhe_sem_naturalidade() -> bytes:
+    """Resposta real de 6336: DadosBasicosParlamentar sem Naturalidade nem UfNaturalidade (8 de 81)."""
+    return (FIXTURES / "senado_detalhe_6336.json").read_bytes()
+
+
+def test_detalhe_desce_o_envelope_real(amostra_detalhe):
+    df = senado.parse_detalhe(amostra_detalhe)
+    assert df.height == 1
+    linha = df.row(0, named=True)
+    assert linha["CodigoParlamentar"] == "5672"
+    assert linha["NomeCompletoParlamentar"] == "Alan Rick Miranda"
+    assert linha["DataNascimento"] == "1976-10-23"
+    assert linha["UfNaturalidade"] == "AC"
+    assert linha["Naturalidade"] == "Rio Branco"
+    assert json.loads(linha["Telefones"])["Telefone"][0]["NumeroTelefone"] == "33036333"
+    assert not any("CPF" in c.upper() for c in df.columns)
+
+
+def test_detalhe_sem_naturalidade_tem_as_colunas_nulas(amostra_detalhe_sem_naturalidade):
+    # medido: 8 dos 81 senadores vem sem Naturalidade/UfNaturalidade; a coluna existe, com nulo
+    linha = senado.parse_detalhe(amostra_detalhe_sem_naturalidade).row(0, named=True)
+    assert linha["DataNascimento"] == "1968-06-03"
+    assert linha["UfNaturalidade"] is None and linha["Naturalidade"] is None
+
+
+def test_detalhe_envelope_de_erro_levanta_valueerror():
+    erro = json.dumps({"detail": "Recurso de dados indisponivel.", "status": 503}).encode()
+    with pytest.raises(ValueError, match="envelope"):
+        senado.parse_detalhe(erro)
+
+
+def test_validar_detalhe_recusa_corpo_de_outro_parlamentar(amostra_detalhe):
+    df = senado.parse_detalhe(amostra_detalhe)
+    senado.validar_detalhe(df, "5672")
+    with pytest.raises(ValueError, match="6358"):
+        senado.validar_detalhe(df, "6358")
+
+
+# ---------------------------------------------------------------- detalhe: coleta
+
+def test_coletar_detalhe_grava_com_a_url_do_detalhe(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
+    servidor_falso.responder("/senador/5672", corpo=amostra_detalhe)
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado") as cliente:
+        cid = senado.coletar_detalhe(banco, cliente, "5672")
+    linha = banco.execute(
+        "select fonte, recurso, status, registros, url from coleta where id = %s", (cid,)
+    ).fetchone()
+    # a url e a do detalhe: e a fonte da data de nascimento, a lista nao tem esse dado
+    assert linha == ("senado_api", "detalhe_5672", "ok", 1, servidor_falso.url("/senador/5672"))
+    assert servidor_falso.ultimo_accept == "application/json"
+    assert raw.ler("senado_api", "detalhe_5672").height == 1
+
+
+def test_coletar_detalhe_de_outro_parlamentar_nao_deixa_coleta_ok(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
+    servidor_falso.responder("/senador/6358", corpo=amostra_detalhe)
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado") as cliente:
+        with pytest.raises(ValueError, match="6358"):
+            senado.coletar_detalhe(banco, cliente, "6358")
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+def test_fonte_fora_do_ar_grava_erro_e_a_rodada_segue(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
+    servidor_falso.responder("/senador/6358", status=503, tipo="application/problem+json",
+                             corpo=b'{"detail":"Recurso de dados indisponivel.","status":503}')
+    servidor_falso.responder("/senador/5672", corpo=amostra_detalhe)
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado", tentativas=1, espera_base=0) as cliente:
+        ids = {c: senado.coletar_detalhe(banco, cliente, c) for c in ("6358", "5672")}  # nao levanta
+    linhas = dict(banco.execute("select recurso, status from coleta").fetchall())
+    assert linhas == {"detalhe_6358": "erro", "detalhe_5672": "ok"}
+    assert ids["6358"] != ids["5672"]
+    assert banco.execute("select url, registros from coleta where id = %s", (ids["6358"],)).fetchone() == (
+        servidor_falso.url("/senador/6358"), 0)
+    # uma coleta `erro` nao pode ser carregada como se fosse dado
+    with pytest.raises(LookupError):
+        load.carregar_senado_detalhe(banco, ids["6358"])
+
+
+def test_erro_do_dia_nao_apaga_a_copia_boa_do_mesmo_dia(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
+    servidor_falso.responder("/senador/5672", corpo=amostra_detalhe)
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado", tentativas=1, espera_base=0) as cliente:
+        bom = senado.coletar_detalhe(banco, cliente, "5672")
+        servidor_falso.responder("/senador/5672", status=503, tipo="application/problem+json", corpo=b"{}")
+        senado.coletar_detalhe(banco, cliente, "5672")
+    assert banco.execute("select id, status from coleta").fetchall() == [(bom, "ok")]
+
+
+# ---------------------------------------------------------------- detalhe: carga
+
+def _gravar_detalhe(conn, payload, codigo="5672", df=None):
+    df = senado.parse_detalhe(payload) if df is None else df
+    return raw.gravar(conn, senado.FONTE, f"detalhe_{codigo}", f"{senado.BASE}/senador/{codigo}", df)
+
+
+def test_carga_do_detalhe_preenche_a_pessoa_da_lista(banco, tmp_raw, amostra_lista, amostra_detalhe):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    antes = banco.execute("select count(*) from pessoa").fetchone()[0]
+    cid = _gravar_detalhe(banco, amostra_detalhe)
+    assert load.carregar_senado_detalhe(banco, cid) == 1
+    assert banco.execute(
+        "select p.nome_civil, p.nascimento, p.uf_nascimento, p.municipio_nasc from pessoa p "
+        "join pessoa_identificador i on i.pessoa_id = p.id where i.sistema = 'senado' and i.id_externo = '5672'"
+    ).fetchone() == ("Alan Rick Miranda", date(1976, 10, 23), "AC", "Rio Branco")
+    # so o senador 5672 foi tocado, e nenhuma pessoa nova nasceu
+    assert banco.execute("select count(*) from pessoa where nascimento is not null").fetchone()[0] == 1
+    assert banco.execute("select count(*) from pessoa").fetchone()[0] == antes
+
+
+def test_carga_do_detalhe_e_idempotente(banco, tmp_raw, amostra_lista, amostra_detalhe):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    cid = _gravar_detalhe(banco, amostra_detalhe)
+    load.carregar_senado_detalhe(banco, cid)
+    load.carregar_senado_detalhe(banco, cid)
+    assert banco.execute("select count(*) from pessoa").fetchone()[0] == EM_EXERCICIO_MEDIDO
+    assert banco.execute("select count(*) from pessoa where nascimento = '1976-10-23'").fetchone()[0] == 1
+
+
+def test_carga_do_detalhe_sem_naturalidade_nao_apaga_valor_existente(banco, tmp_raw, amostra_lista,
+                                                                     amostra_detalhe_sem_naturalidade):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    banco.execute(
+        "update pessoa set uf_nascimento = 'SP' from pessoa_identificador i "
+        "where i.pessoa_id = pessoa.id and i.sistema = 'senado' and i.id_externo = '6336'")
+    cid = _gravar_detalhe(banco, amostra_detalhe_sem_naturalidade, "6336")
+    load.carregar_senado_detalhe(banco, cid)
+    assert banco.execute(
+        "select p.nascimento, p.uf_nascimento from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
+        "where i.sistema = 'senado' and i.id_externo = '6336'").fetchone() == (date(1968, 6, 3), "SP")
+
+
+def test_carga_do_detalhe_sem_pessoa_falha_alto(banco, tmp_raw, amostra_detalhe):
+    cid = _gravar_detalhe(banco, amostra_detalhe)
+    with pytest.raises(ValueError, match="5672"):
+        load.carregar_senado_detalhe(banco, cid)
+    assert banco.execute("select count(*) from pessoa").fetchone()[0] == 0
+
+
+def test_carga_do_detalhe_so_atualiza_a_pessoa_do_sistema_senado(banco, tmp_raw, amostra_lista, amostra_detalhe):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    cid0 = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
+    outro = banco.execute("insert into pessoa (nome_civil, coleta_id) values ('Deputado', %s) returning id",
+                          (cid0,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
+        "values (%s, 'camara', '5672', 1, 'fonte_direta', %s)", (outro, cid0))
+    load.carregar_senado_detalhe(banco, _gravar_detalhe(banco, amostra_detalhe))
+    assert banco.execute("select nascimento from pessoa where id = %s", (outro,)).fetchone() == (None,)
+
+
+def test_carga_do_detalhe_nao_faz_chamada_de_rede(banco, tmp_raw, amostra_lista, amostra_detalhe, bloquear_rede):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    assert load.carregar_senado_detalhe(banco, _gravar_detalhe(banco, amostra_detalhe)) == 1
+
+
+def test_carga_do_detalhe_rejeita_coleta_de_outro_recurso(banco, tmp_raw, amostra_lista):
+    cid = _gravar_lista(banco, amostra_lista)
+    with pytest.raises(LookupError):
+        load.carregar_senado_detalhe(banco, cid)
+    with pytest.raises(LookupError):
+        load.carregar_senado_detalhe(banco, 999_999)
