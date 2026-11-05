@@ -4,7 +4,7 @@ Tudo entra como texto: a tipagem e da camada `stage`, para que mudanca de tipo n
 rejeite a coleta. `ler` so le do disco (a transformacao deve rodar sem rede).
 """
 import os
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -29,7 +29,8 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
 
     Ordem importa: uma linha em `coleta` afirma que a copia bruta existe.
     """
-    pasta = caminho(fonte, recurso, hoje())
+    dia = hoje()
+    pasta = caminho(fonte, recurso, dia)
     pasta.mkdir(parents=True, exist_ok=True)
     destino = pasta / ARQUIVO
     temporario = pasta / (ARQUIVO + ".tmp")
@@ -38,8 +39,10 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
         os.replace(temporario, destino)  # troca atomica: nunca fica Parquet pela metade
     finally:
         temporario.unlink(missing_ok=True)
+    # dt_coleta carrega o dia da particao (em UTC), para a unicidade em `coleta` casar com o arquivo
+    dt_coleta = datetime.combine(dia, datetime.now(UTC).timetz())
     return registrar_coleta(
-        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato
+        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato, dt_coleta
     )
 
 

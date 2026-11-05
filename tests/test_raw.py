@@ -1,4 +1,5 @@
 from datetime import date
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -26,7 +27,8 @@ def test_gravar_registra_coleta_e_ler_devolve_o_mesmo(conn, tmp_raw):
         "select fonte, recurso, url, status, registros, caminho_raw from coleta where id = %s", (cid,)
     ).fetchone()
     assert (fonte, recurso, url, status, registros) == ("teste", "rec", "https://exemplo/r", "ok", 2)
-    assert (tmp_raw / "teste" / "rec").as_posix() in caminho
+    assert Path(caminho).is_file()
+    assert Path(caminho).parent.parent == tmp_raw / "teste" / "rec"
 
 
 def test_gravar_duas_vezes_no_mesmo_dia_nao_duplica(conn, tmp_raw):
@@ -35,6 +37,29 @@ def test_gravar_duas_vezes_no_mesmo_dia_nao_duplica(conn, tmp_raw):
     raw.gravar(conn, "teste", "rec", "https://exemplo/r", df)
     assert raw.ler("teste", "rec").height == 1
     assert len(list(tmp_raw.rglob("*.parquet"))) == 1
+
+
+def test_recoletar_no_mesmo_dia_mantem_uma_linha_e_o_mesmo_id(conn, tmp_raw):
+    primeiro = raw.gravar(conn, "teste", "rec", "https://exemplo/antiga", pl.DataFrame({"a": ["x"]}))
+    segundo = raw.gravar(
+        conn, "teste", "rec", "https://exemplo/nova", pl.DataFrame({"a": ["x", "y", "z"]}), date(2026, 1, 2)
+    )
+    assert segundo == primeiro
+    linhas = conn.execute(
+        "select url, registros, dt_fato from coleta where fonte = 'teste' and recurso = 'rec'"
+    ).fetchall()
+    assert linhas == [("https://exemplo/nova", 3, date(2026, 1, 2))]
+    assert raw.ler("teste", "rec")["a"].to_list() == ["x", "y", "z"]
+
+
+def test_coletas_de_dias_diferentes_tem_linhas_e_ids_diferentes(conn, tmp_raw, congelar_data):
+    congelar_data(date(2026, 11, 3)); a = raw.gravar(conn, "t", "r", "u", pl.DataFrame({"v": ["1"]}))
+    congelar_data(date(2026, 11, 4)); b = raw.gravar(conn, "t", "r", "u", pl.DataFrame({"v": ["2"]}))
+    assert a != b
+    dias = conn.execute(
+        "select (dt_coleta at time zone 'UTC')::date from coleta where fonte = 't' order by 1"
+    ).fetchall()
+    assert dias == [(date(2026, 11, 3),), (date(2026, 11, 4),)]
 
 
 def test_ler_sem_data_pega_a_coleta_mais_recente(conn, tmp_raw, congelar_data):
@@ -57,6 +82,7 @@ def test_falha_na_escrita_nao_registra_coleta(conn, tmp_raw):
     with pytest.raises(Exception):
         raw.gravar(conn, "t", "r", "u", pl.DataFrame({"v": [object()]}, strict=False))
     assert conn.execute("select count(*) from coleta").fetchone()[0] == antes
+    assert not list(tmp_raw.rglob("*.parquet*"))  # nem Parquet nem temporario sobra
 
 
 def test_ler_sem_coleta_levanta_erro_claro(tmp_raw):
