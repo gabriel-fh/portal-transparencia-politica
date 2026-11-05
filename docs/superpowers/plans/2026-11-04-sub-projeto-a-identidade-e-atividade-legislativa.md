@@ -25,6 +25,7 @@
 - Mensagens de interface para cargo sem o dado dizem que o dado não existe para aquele cargo. Nunca `0`, nunca vazio.
 - O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
 - Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
+- Toda data de coleta e toda partição da camada bruta derivam de UTC, nunca da data local da máquina. `coleta.dt_coleta` guarda o instante real, sem ajuste. Medido: com a máquina em UTC-3, derivar a partição da data local e o índice do dia UTC produz `dt_coleta` 24 horas errado entre 21h e meia-noite.
 
 ## Review Focus
 
