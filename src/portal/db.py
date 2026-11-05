@@ -1,5 +1,5 @@
 """Acesso ao Postgres: conexao, migracoes e registro de proveniencia."""
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import psycopg
@@ -42,12 +42,26 @@ def registrar_coleta(
     status: str,
     registros: int | None,
     dt_fato: date | None,
+    dt_coleta: datetime | None = None,
 ) -> int:
-    """Insere uma linha em coleta (dt_coleta = agora) e devolve o id."""
+    """Registra a coleta e devolve o id (dt_coleta padrao = agora).
+
+    `dt_coleta`, quando dado, deve ser um datetime com fuso (UTC): um naive seria interpretado no
+    fuso da sessao e deslocaria o dia da coleta, quebrando a proveniencia.
+
+    Uma linha por (fonte, recurso, dia UTC de dt_coleta): recoletar no mesmo dia atualiza a linha
+    existente e devolve o mesmo id, porque a particao Parquet do dia e substituida.
+    """
+    if dt_coleta is not None and dt_coleta.tzinfo is None:
+        raise ValueError("dt_coleta precisa ter fuso (UTC); datetime sem fuso e ambiguo")
     with conn.transaction():
         linha = conn.execute(
-            "insert into coleta (fonte, recurso, url, caminho_raw, status, registros, dt_fato) "
-            "values (%s, %s, %s, %s, %s, %s, %s) returning id",
-            (fonte, recurso, url, caminho_raw, status, registros, dt_fato),
+            "insert into coleta (fonte, recurso, url, caminho_raw, status, registros, dt_fato, dt_coleta) "
+            "values (%s, %s, %s, %s, %s, %s, %s, coalesce(%s, now())) "
+            "on conflict (fonte, recurso, ((dt_coleta at time zone 'UTC')::date)) do update set "
+            "url = excluded.url, dt_coleta = excluded.dt_coleta, caminho_raw = excluded.caminho_raw, "
+            "status = excluded.status, registros = excluded.registros, dt_fato = excluded.dt_fato "
+            "returning id",
+            (fonte, recurso, url, caminho_raw, status, registros, dt_fato, dt_coleta),
         ).fetchone()
     return linha[0]
