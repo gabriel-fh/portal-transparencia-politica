@@ -169,3 +169,17 @@ def test_candidatura_tem_chave_natural_ano_e_sq_candidato(banco):
     with pytest.raises(psycopg.errors.UniqueViolation):
         with banco.transaction():
             banco.execute(sql, (cid,))
+
+
+def test_nome_civil_ausente_falha_alto_e_nao_grava_nada(banco, tmp_raw, amostra_camara):
+    # sem fallback para o nome de urna: o identity compara nome_civil com nomes civis do TSE
+    df = camara.parse_deputados(amostra_camara)
+    id_alvo = df["uri"][7].rsplit("/", 1)[1]
+    df = df.with_columns(
+        pl.when(pl.int_range(pl.len()) == 7).then(pl.lit("  ")).otherwise(pl.col("nomeCivil")).alias("nomeCivil")
+    )
+    cid = raw.gravar(banco, "camara_arquivos", "deputados", camara.URL_DEPUTADOS, df)
+    with pytest.raises(ValueError, match=id_alvo):
+        load.carregar_camara_deputados(banco, cid)
+    assert banco.execute("select count(*) from pessoa").fetchone()[0] == 0
+    assert banco.execute("select count(*) from pessoa_identificador").fetchone()[0] == 0

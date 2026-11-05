@@ -31,8 +31,11 @@ def carregar_camara_deputados(conn, coleta_id: int) -> int:
     )
     if df["id_externo"].null_count():
         raise ValueError("deputado sem id numerico no campo uri")
-    # `nome_civil` e obrigatorio no nucleo; na falta, o nome parlamentar e o melhor que a fonte da
-    df = df.with_columns(pl.col("nome_civil").fill_null(pl.col("nome_urna")))
+    # sem fallback para o nome de urna: o identity compara nome_civil com nomes civis do TSE, e
+    # um nome substituido sem marca poderia casar com outra pessoa
+    sem_civil = df.filter(pl.col("nome_civil").is_null())["id_externo"].to_list()
+    if sem_civil:
+        raise ValueError(f"deputado sem nomeCivil (id_externo {', '.join(sem_civil[:10])})")
 
     with conn.transaction():
         conn.execute(
