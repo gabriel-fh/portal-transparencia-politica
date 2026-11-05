@@ -10,17 +10,30 @@ def _vazio_para_nulo(coluna: str) -> pl.Expr:
     return pl.when(texto == "").then(None).otherwise(texto)
 
 
+def _caminho_da_coleta(conn, coleta_id: int, fonte: str, aceita_recurso, descricao: str) -> str:
+    """Caminho do Parquet da coleta pedida; unico ponto que confere fonte, recurso e status.
+
+    LookupError claro quando a coleta nao existe, nao e do (fonte, recurso) esperado, ou tem status
+    `erro` (nenhum corpo chegou e `caminho_raw` e nulo: ler isso estouraria dentro do polars).
+    """
+    linha = conn.execute(
+        "select caminho_raw, fonte, recurso, status from coleta where id = %s", (coleta_id,)
+    ).fetchone()
+    if linha is None or linha[1] != fonte or not aceita_recurso(linha[2]):
+        raise LookupError(f"coleta {coleta_id} nao e {descricao}")
+    if linha[3] == "erro" or linha[0] is None:
+        raise LookupError(f"coleta {coleta_id} tem status 'erro': nenhum corpo chegou ({descricao})")
+    return linha[0]
+
+
 def carregar_camara_deputados(conn, coleta_id: int) -> int:
     """Insere pessoa e identificador 'camara' de cada deputado ainda desconhecido.
 
     Idempotente: quem ja tem identificador ('camara', id) e ignorado. Devolve as pessoas inseridas.
     """
-    linha = conn.execute(
-        "select caminho_raw, fonte, recurso from coleta where id = %s", (coleta_id,)
-    ).fetchone()
-    if linha is None or (linha[1], linha[2]) != (FONTE, RECURSO):
-        raise LookupError(f"coleta {coleta_id} nao e um cadastro de deputados da Camara")
-    df = pl.read_parquet(linha[0]).select(
+    caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r == RECURSO,
+                                 "um cadastro de deputados da Camara")
+    df = pl.read_parquet(caminho).select(
         id_externo=pl.col("uri").str.extract(r"/(\d+)/?$"),
         nome_civil=_vazio_para_nulo("nomeCivil"),
         nome_urna=_vazio_para_nulo("nome"),
@@ -84,12 +97,9 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     fica nulo (a resolucao de identidade e outra etapa) e nunca e tocado aqui. Devolve as linhas
     gravadas.
     """
-    linha = conn.execute(
-        "select caminho_raw, fonte, recurso from coleta where id = %s", (coleta_id,)
-    ).fetchone()
-    if linha is None or linha[1] != tse.FONTE or not linha[2].startswith("consulta_cand_"):
-        raise LookupError(f"coleta {coleta_id} nao e um arquivo de candidatos do TSE")
-    df = pl.read_parquet(linha[0]).select(
+    caminho = _caminho_da_coleta(conn, coleta_id, tse.FONTE, lambda r: r.startswith("consulta_cand_"),
+                                 "um arquivo de candidatos do TSE")
+    df = pl.read_parquet(caminho).select(
         # estrito: valor que nao e inteiro falha alto em vez de virar NULL
         ano=_sentinela_para_nulo("ANO_ELEICAO").cast(pl.Int32),
         turno=_sentinela_para_nulo("NR_TURNO").cast(pl.Int32),
@@ -150,18 +160,8 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     return gravadas
 
 
-_SEXO_SENADO = {"Masculino": "M", "Feminino": "F"}
-
-
-def _coleta_do_senado(conn, coleta_id: int, esperado) -> str:
-    """Devolve o caminho do Parquet se a coleta e do recurso esperado do Senado; senao LookupError."""
-    linha = conn.execute(
-        "select caminho_raw, fonte, recurso, status from coleta where id = %s", (coleta_id,)
-    ).fetchone()
-    # coleta `erro` nao tem Parquet: nunca e carregada como se fosse dado
-    if linha is None or linha[1] != senado.FONTE or not esperado(linha[2]) or linha[3] == "erro":
-        raise LookupError(f"coleta {coleta_id} nao e do recurso esperado do Senado")
-    return linha[0]
+def _coleta_do_senado(conn, coleta_id: int, aceita_recurso) -> str:
+    return _caminho_da_coleta(conn, coleta_id, senado.FONTE, aceita_recurso, "do recurso esperado do Senado")
 
 
 def carregar_senado_senadores(conn, coleta_id: int) -> int:
@@ -186,11 +186,11 @@ def carregar_senado_senadores(conn, coleta_id: int) -> int:
         raise ValueError(f"senador sem NomeCompletoParlamentar (CodigoParlamentar {', '.join(sem_civil[:10])})")
     # estrito: valor novo na fonte falha alto em vez de virar sexo nulo em silencio
     desconhecido = df.filter(
-        pl.col("sexo_fonte").is_not_null() & ~pl.col("sexo_fonte").is_in(list(_SEXO_SENADO))
+        pl.col("sexo_fonte").is_not_null() & ~pl.col("sexo_fonte").is_in(list(senado.SEXO_PARA_SIGLA))
     )["id_externo"].to_list()
     if desconhecido:
         raise ValueError(f"senador com SexoParlamentar desconhecido (CodigoParlamentar {', '.join(desconhecido[:10])})")
-    df = df.with_columns(sexo=pl.col("sexo_fonte").replace_strict(_SEXO_SENADO, default=None)).drop("sexo_fonte")
+    df = df.with_columns(sexo=pl.col("sexo_fonte").replace_strict(senado.SEXO_PARA_SIGLA, default=None)).drop("sexo_fonte")
 
     with conn.transaction():
         conn.execute(
@@ -221,16 +221,6 @@ def carregar_senado_senadores(conn, coleta_id: int) -> int:
     return inseridas
 
 
-def _condicao_senado(descricao: str | None) -> str | None:
-    """'Titular' vira titular; '1º Suplente' e '2º Suplente' viram suplente; o resto e desconhecido."""
-    texto = (descricao or "").strip().lower()
-    if texto.startswith("titular"):
-        return "titular"
-    if "suplente" in texto:
-        return "suplente"
-    return None
-
-
 def carregar_senado_mandatos(conn, coleta_id: int) -> int:
     """Upsert dos mandatos de um senador, chave (pessoa_id, cargo, inicio). Devolve as linhas gravadas.
 
@@ -253,7 +243,7 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
     if sem_inicio:
         raise ValueError(f"mandato sem data de inicio (CodigoMandato {', '.join(map(str, sem_inicio[:10]))})")
     df = df.with_columns(
-        condicao=pl.col("participacao").map_elements(_condicao_senado, return_dtype=pl.String)
+        condicao=pl.col("participacao").map_elements(senado.condicao_do_mandato, return_dtype=pl.String)
     )
     sem_condicao = df.filter(pl.col("condicao").is_null())["codigo_mandato"].to_list()
     if sem_condicao:
@@ -296,13 +286,19 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
 def carregar_senado_detalhe(conn, coleta_id: int) -> int:
     """Preenche nascimento, uf_nascimento e municipio_nasc da pessoa ja criada pela lista de senadores.
 
-    Nao cria pessoa: senador sem identificador ('senado', codigo) falha alto. Idempotente. Um campo
-    que a fonte omite (8 de 81 sem naturalidade) nunca apaga valor ja gravado. Devolve as linhas
-    atualizadas. A proveniencia vai em `pessoa.nascimento_coleta_id` (a `coleta` do detalhe, com a `url`
-    de /senador/{codigo}); vale para nascimento, uf_nascimento e municipio_nasc, que vem do mesmo corpo.
+    Nao cria pessoa: senador sem identificador ('senado', codigo) falha alto. Idempotente.
+    `DataNascimento` e obrigatoria (medida em 81 de 81); `Naturalidade` e `UfNaturalidade` sao
+    opcionais (ausentes em 8 de 81) e nunca apagam valor ja gravado. `pessoa.nascimento_coleta_id`
+    recebe esta coleta sempre que o corpo e carregado (ver a migracao 007). Devolve as linhas
+    atualizadas.
     """
     caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith("detalhe_"))
-    df = pl.read_parquet(caminho).select(
+    bruto = pl.read_parquet(caminho)
+    # o bruto e copia exata (sem coluna injetada); o default nulo das opcionais e desta carga
+    for opcional in ("UfNaturalidade", "Naturalidade"):
+        if opcional not in bruto.columns:
+            bruto = bruto.with_columns(pl.lit(None, dtype=pl.String).alias(opcional))
+    df = bruto.select(
         codigo=_vazio_para_nulo("CodigoParlamentar"),
         # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
         nascimento=_vazio_para_nulo("DataNascimento").str.to_date("%Y-%m-%d"),
@@ -311,6 +307,9 @@ def carregar_senado_detalhe(conn, coleta_id: int) -> int:
     )
     if df["codigo"].null_count():
         raise ValueError("detalhe de senador sem CodigoParlamentar")
+    sem_data = df.filter(pl.col("nascimento").is_null())["codigo"].to_list()
+    if sem_data:
+        raise ValueError(f"detalhe de senador sem DataNascimento (CodigoParlamentar {', '.join(sem_data)})")
     codigos = df["codigo"].to_list()
     conhecidos = {r[0] for r in conn.execute(
         "select id_externo from pessoa_identificador where sistema = 'senado' and id_externo = any(%s)",
@@ -323,13 +322,10 @@ def carregar_senado_detalhe(conn, coleta_id: int) -> int:
     with conn.transaction():
         for codigo, nascimento, uf, municipio in df.iter_rows():
             atualizadas += conn.execute(
-                "update pessoa set nascimento = coalesce(%s, nascimento), "
-                "uf_nascimento = coalesce(%s, uf_nascimento), municipio_nasc = coalesce(%s, municipio_nasc), "
-                # proveniencia por campo: so muda quando este detalhe de fato trouxe algum dos tres
-                "nascimento_coleta_id = case when %s::date is not null or %s::text is not null "
-                "or %s::text is not null then %s else nascimento_coleta_id end "
+                "update pessoa set nascimento = %s, uf_nascimento = coalesce(%s, uf_nascimento), "
+                "municipio_nasc = coalesce(%s, municipio_nasc), nascimento_coleta_id = %s "
                 "from pessoa_identificador i where i.pessoa_id = pessoa.id and i.sistema = 'senado' "
                 "and i.id_externo = %s",
-                (nascimento, uf, municipio, nascimento, uf, municipio, coleta_id, codigo),
+                (nascimento, uf, municipio, coleta_id, codigo),
             ).rowcount
     return atualizadas

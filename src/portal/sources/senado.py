@@ -29,11 +29,26 @@ COLUNAS_ESPERADAS = frozenset({"CodigoParlamentar", "NomeParlamentar", "NomeComp
 MINIMO_SENADORES_PRODUCAO = 70
 
 # Subconjunto que a carga de mandatos le. O Parquet bruto guarda TODO campo da fonte; so isto e exigido.
-COLUNAS_MANDATOS_ESPERADAS = ("CodigoParlamentar", "NomeParlamentar", "CodigoMandato", "UfParlamentar",
+COLUNAS_MANDATOS_ESPERADAS = ("CodigoParlamentar", "CodigoMandato", "UfParlamentar",
                               "NumeroLegislatura", "DataInicio", "DataFim", "DescricaoParticipacao")
+# Obrigatorias, com valor, em toda linha de mandato: sem elas a carga nao tem como gravar a linha.
+CAMPOS_MANDATO_COM_VALOR = ("CodigoMandato", "NumeroLegislatura", "DataInicio")
+# `DataNascimento` medida em 81 de 81 detalhes (2026-11-05), por isso exigida com valor.
+# `Naturalidade` e `UfNaturalidade` ficam opcionais: ausentes em 8 de 81.
 COLUNAS_DETALHE_ESPERADAS = frozenset({"CodigoParlamentar", "DataNascimento"})
-# Presentes sempre no bruto do detalhe (nulas quando a fonte omite: 8 de 81 sem naturalidade em 2026-11-05).
-COLUNAS_DETALHE_BASE = ("DataNascimento", "Naturalidade", "UfNaturalidade")
+
+# Vocabulario do Senado, traduzido aqui (como tse.SENTINELAS); o `load` so consome.
+SEXO_PARA_SIGLA = {"Masculino": "M", "Feminino": "F"}
+
+
+def condicao_do_mandato(descricao: str | None) -> str | None:
+    """'Titular' vira titular; '1º Suplente' e '2º Suplente' viram suplente; o resto e desconhecido."""
+    texto = (descricao or "").strip().lower()
+    if texto.startswith("titular"):
+        return "titular"
+    if "suplente" in texto:
+        return "suplente"
+    return None
 
 
 def _recurso_mandatos(codigo: str) -> str:
@@ -75,6 +90,9 @@ def _desce(payload: bytes, *caminho: str):
 def parse_lista_atual(payload: bytes) -> pl.DataFrame:
     """Um registro por parlamentar, com os campos escalares de `IdentificacaoParlamentar`."""
     itens = _como_lista(_desce(payload, "ListaParlamentarEmExercicio", "Parlamentares", "Parlamentar"))
+    for item in itens:
+        if not isinstance(item, dict) or not isinstance(item.get("IdentificacaoParlamentar"), dict):
+            raise ValueError("envelope inesperado: item sem IdentificacaoParlamentar")
     registros = [
         _plano(item["IdentificacaoParlamentar"])
         | _plano({k: v for k, v in item.items() if k != "IdentificacaoParlamentar"})
@@ -125,13 +143,16 @@ def parse_mandatos(payload: bytes) -> pl.DataFrame:
             continue
         primeira = m.get("PrimeiraLegislaturaDoMandato") or {}
         ultima = m.get("SegundaLegislaturaDoMandato") or primeira
-        linhas.append({
+        derivadas = {
             "CodigoParlamentar": parlamentar.get("Codigo"),
             "NomeParlamentar": parlamentar.get("Nome"),
             "NumeroLegislatura": primeira.get("NumeroLegislatura"),
             "DataInicio": primeira.get("DataInicio"),
             "DataFim": ultima.get("DataFim"),
-        } | _plano(m))  # todo campo do Mandato (Exercicios, Partidos, Suplentes...) segue no bruto
+        }
+        # so o que a fonte mandou: coluna ausente na fonte nao pode existir no bruto, ou a validacao
+        # por presenca de coluna nunca poderia recusar. Todo campo do Mandato segue no bruto.
+        linhas.append({k: v for k, v in derivadas.items() if v is not None} | _plano(m))
     if not linhas:
         return pl.DataFrame(schema={c: pl.String for c in COLUNAS_MANDATOS_ESPERADAS})
     return pl.from_dicts(linhas, infer_schema_length=None).cast(pl.String)
@@ -139,11 +160,20 @@ def parse_mandatos(payload: bytes) -> pl.DataFrame:
 
 def validar_mandatos(df: pl.DataFrame, codigo: str) -> None:
     """Recusa corpo vazio ou de outro parlamentar: a copia `ok` tem de ser a pedida."""
+    if df.height == 0:
+        raise ValueError(f"nenhum mandato para o senador {codigo}")
     faltando = sorted(set(COLUNAS_MANDATOS_ESPERADAS) - set(df.columns))
     if faltando:
         raise ValueError(f"corpo nao e a lista de mandatos: faltam colunas {faltando}")
-    if df.height == 0:
-        raise ValueError(f"nenhum mandato para o senador {codigo}")
+    for campo in CAMPOS_MANDATO_COM_VALOR:
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"mandato sem {campo} (senador {codigo})")
+    repetidos = df.filter(pl.struct("CodigoParlamentar", "DataInicio").is_duplicated())
+    if repetidos.height:
+        ofensores = "; ".join(
+            f"{r['CodigoParlamentar']} inicio {r['DataInicio']} mandato {r['CodigoMandato']}"
+            for r in repetidos.iter_rows(named=True))
+        raise ValueError(f"mandatos com o mesmo inicio para o mesmo senador: {ofensores}")
     if set(df["CodigoParlamentar"].to_list()) != {codigo}:
         raise ValueError(f"corpo de mandatos nao e do senador {codigo}: {df['CodigoParlamentar'].unique().to_list()}")
 
@@ -165,9 +195,9 @@ def parse_detalhe(payload: bytes) -> pl.DataFrame:
     parlamentar = _desce(payload, "DetalheParlamentar", "Parlamentar")
     if not isinstance(parlamentar.get("IdentificacaoParlamentar"), dict):
         raise ValueError("envelope inesperado: falta DetalheParlamentar.Parlamentar.IdentificacaoParlamentar")
+    # copia exata: nenhuma coluna e injetada, para validar_detalhe poder recusar corpo sem DataNascimento
     registro = (
-        {c: None for c in COLUNAS_DETALHE_BASE}
-        | _plano(parlamentar["IdentificacaoParlamentar"])
+        _plano(parlamentar["IdentificacaoParlamentar"])
         | _plano(parlamentar.get("DadosBasicosParlamentar") or {})
         | _plano({k: v for k, v in parlamentar.items()
                   if k not in ("IdentificacaoParlamentar", "DadosBasicosParlamentar")})
@@ -182,6 +212,9 @@ def validar_detalhe(df: pl.DataFrame, codigo: str) -> None:
         raise ValueError(f"corpo nao e o detalhe de senador: faltam colunas {faltando}")
     if df.height != 1 or df["CodigoParlamentar"][0] != codigo:
         raise ValueError(f"corpo do detalhe nao e do senador {codigo}: {df['CodigoParlamentar'].to_list()}")
+    nascimento = df["DataNascimento"][0]
+    if nascimento is None or not nascimento.strip():
+        raise ValueError(f"detalhe do senador {codigo} sem DataNascimento (medida em 81 de 81)")
 
 
 def coletar_detalhe(conn, cliente: Cliente, codigo: str) -> int:
