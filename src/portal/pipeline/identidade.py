@@ -37,13 +37,19 @@ Regras de projeto:
   que esta rodada nao libera vira fila, para a constraint nunca derrubar a rodada.
 - Escopo (Ruling 66, 68, 74): a poda da fila, as escritas e o `Resumo` respeitam o escopo.
 
-Lacuna conhecida e nomeada: `resolver` NAO funde pessoas. O mesmo ser humano como deputado e como
-senador continua sendo duas linhas `pessoa`. O elo para isso e o CPF, que so o TSE publica, e hoje
+Lacuna que era deste modulo e agora tem dono: `resolver` NAO funde pessoas, e continua nao fundindo.
+O mesmo ser humano como deputado e como senador sai daqui como duas linhas `pessoa`, e quem as junta
+e `portal.pipeline.fusao` (Tarefa 8b), numa operacao propria e destrutiva (reatribui chaves
+estrangeiras) que nao cabe no meio de uma rodada de resolucao. O elo e o CPF, que so o TSE publica, e
 ele existe de um lado so: `candidatura.cpf_hash` vem preenchido e `pessoa.cpf_hash` NAO, porque
 nenhum carregador a preenche (a coluna `cpf` do CSV da Camara vem vazia nas 7889 linhas, medido; o
-Senado nao publica CPF). Logo o elo disponivel hoje corre de candidatura para candidatura
-(`identity.casar_por_cpf` sobre `candidatura.cpf_hash`), e fundir pessoas por ele e trabalho de uma
-tarefa propria, destrutiva (reatribui chaves estrangeiras), que nao esta aqui.
+Senado nao publica CPF). Logo o elo corre de candidatura para candidatura, sobre
+`candidatura.cpf_hash`, e so por decisao ATIVA.
+
+O que a fusao assume deste modulo, e que portanto nao pode mudar sem olhar para la: a decisao e a
+guarda de atribuicao (Ruling 81), o identificador e proveniencia, e o identificador com metodo
+`nome_nascimento_perdida` nao e resto descartavel. A fusao reaproveita a pos-condicao
+`_exigir_invariante` no fim da transacao dela, porque reatribui os dois lados da invariante.
 """
 from collections.abc import Collection
 from dataclasses import dataclass
