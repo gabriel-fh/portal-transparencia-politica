@@ -542,7 +542,7 @@ sócio, e daí para contratos, licitações, CEIS e CNEP dessas empresas.
 
 ## 3. Controle externo e Judiciário
 
-### 3.1 TCU , OK, e é aqui que mora o "ficha limpa"
+### 3.1 TCU: OK, e é aqui que mora o "ficha limpa"
 
 Webservices verificados em `sites.tcu.gov.br/dados-abertos/webservices-tcu/`.
 
@@ -589,7 +589,7 @@ o ponto de ancoragem de identidade mais confiável do lado do controle.
 
 Aviso do próprio TCU: alguns serviços podem ficar indisponíveis entre 20h e 21h.
 
-### 3.2 CNJ, API Pública do DataJud , CHAVE, e com limitação séria
+### 3.2 CNJ, API Pública do DataJud: CHAVE, e com limitação séria
 
 - Base: `https://api-publica.datajud.cnj.jus.br/{alias}/_search`
 - É uma API **Elasticsearch**: você manda query DSL no corpo do POST.
