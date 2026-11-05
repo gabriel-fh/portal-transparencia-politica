@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import zipfile
 
@@ -9,6 +10,12 @@ from portal import db, raw
 from portal.http import Cliente
 from portal.pipeline import load
 from portal.sources import tse
+
+PEPPER = "pepper-somente-de-teste"   # igual ao autouse do conftest
+
+
+def _hmac(cpf: bytes, pepper: str = PEPPER) -> str:
+    return hmac.new(pepper.encode(), cpf, hashlib.sha256).hexdigest()
 
 # Linhas por ano medidas em 2026-11-04 nos zips reais (sem o CSV agregado BRASIL).
 MEDIDO = {2010: 22577, 2012: 483741, 2014: 26263, 2016: 498391, 2018: 29287,
@@ -64,9 +71,26 @@ def test_cpf_vem_preenchido(zip_amostra):
 def test_proteger_cpf_hash_e_ultimos_quatro_digitos():
     df = pl.DataFrame({"NR_CPF_CANDIDATO": ["12345678909", "123.456.789-09", "-4", "#NULO", "", "123"]})
     saida = tse.proteger_cpf(df)
-    esperado = hashlib.sha256(b"12345678909").hexdigest()
+    esperado = _hmac(b"12345678909")
     assert saida["CPF_HASH"].to_list() == [esperado, esperado, None, None, None, None]
+    # nao e sha256 puro: sem o pepper o hash de um dump nao se reverte por forca bruta
+    assert esperado != hashlib.sha256(b"12345678909").hexdigest()
     assert saida["CPF_4"].to_list() == ["8909", "8909", None, None, None, None]
+
+
+def test_pepper_diferente_gera_hash_diferente():
+    df = pl.DataFrame({"NR_CPF_CANDIDATO": ["12345678909"]})
+    a = tse.proteger_cpf(df, pepper="um")["CPF_HASH"][0]
+    b = tse.proteger_cpf(df, pepper="outro")["CPF_HASH"][0]
+    assert a == _hmac(b"12345678909", "um")
+    assert b == _hmac(b"12345678909", "outro")
+    assert a != b
+
+
+def test_sem_pepper_recusa_gerar_hash(monkeypatch):
+    monkeypatch.delenv("PORTAL_CPF_PEPPER")
+    with pytest.raises(RuntimeError, match="PORTAL_CPF_PEPPER"):
+        tse.proteger_cpf(pl.DataFrame({"NR_CPF_CANDIDATO": ["12345678909"]}))
 
 
 def test_cpf_completo_nao_chega_ao_parse_nem_ao_parquet_bruto(banco, tmp_raw, zip_amostra):
@@ -182,10 +206,48 @@ def test_carga_grava_campos_e_hash_do_cpf(banco, tmp_raw, zip_amostra):
     assert linha[3] == r["SG_UF"]
     assert linha[4] is None   # eleicao estadual: NM_UE e o estado, nao um municipio
     assert linha[5] == r["SG_PARTIDO"]
-    assert linha[7] is None   # medido: no 2026 a situacao da candidatura e '#NE' em 100% das linhas
     assert linha[8] == r["DS_SIT_TOT_TURNO"]
-    assert bytes(linha[9]) == hashlib.sha256(b"12345678909").digest()
+    assert bytes(linha[9]) == bytes.fromhex(_hmac(b"12345678909"))
     assert linha[10:] == ("8909", cid, None)
+
+
+def test_situacao_cand_nula_em_2026_e_valor_real_quando_publicado(banco, tmp_raw, zip_amostra):
+    # medido: DS_SITUACAO_CANDIDATURA e '#NE' em 21017 de 21017 linhas de 2026 (400 de 400 na amostra).
+    # NULL significa "nao publicado", nunca "deferida"; o semaforo nao pode ler NULL como limpo.
+    df = tse.parse_candidatos(zip_amostra)
+    assert df.filter(pl.col("DS_SITUACAO_CANDIDATURA") == "#NE").height == 400
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    assert banco.execute("select count(*) from candidatura where situacao_cand is null").fetchone()[0] == 400
+    # com valor publicado (como em 2022) a coluna tem de ser gravada: sem isto o teste acima e vazio
+    publicado = df.with_columns(DS_SITUACAO_CANDIDATURA=pl.when(pl.int_range(pl.len()) < 3)
+                                .then(pl.lit("INAPTO")).otherwise(pl.lit("APTO")))
+    load.carregar_tse_candidatos(banco, _gravar(banco, publicado))
+    contagem = dict(banco.execute("select situacao_cand, count(*) from candidatura group by 1").fetchall())
+    assert contagem == {"INAPTO": 3, "APTO": 397}
+
+
+def test_coligacao_e_gravada_como_a_fonte_publica(banco, tmp_raw, zip_amostra):
+    df = tse.parse_candidatos(zip_amostra)
+    esperado = {sq: (None if c in tse.SENTINELAS else c)
+                for sq, c in zip(df["SQ_CANDIDATO"], df["NM_COLIGACAO"])}
+    assert any(v is not None for v in esperado.values())   # a amostra tem coligacao real
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    gravado = dict(banco.execute("select sq_candidato, coligacao from candidatura").fetchall())
+    assert gravado == esperado
+
+
+def test_recarga_sem_cpf_preserva_o_hash_ja_conhecido(banco, tmp_raw, zip_amostra):
+    # o caso comum: em 2024 o TSE traz '-4' no CPF de 100% das linhas
+    df = tse.parse_candidatos(zip_amostra)
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    antes = dict(banco.execute("select sq_candidato, cpf_hash from candidatura").fetchall())
+    assert all(v is not None for v in antes.values())
+    sem_cpf = df.with_columns(CPF_HASH=pl.lit(None, dtype=pl.String), CPF_4=pl.lit(None, dtype=pl.String))
+    cid2 = _gravar(banco, sem_cpf)
+    load.carregar_tse_candidatos(banco, cid2)
+    depois = banco.execute("select sq_candidato, cpf_hash, cpf_4, coleta_id from candidatura").fetchall()
+    assert {sq: h for sq, h, _, _ in depois} == antes
+    assert all(c4 is not None and cid == cid2 for _, _, c4, cid in depois)   # a coleta avanca, o CPF fica
 
 
 def test_municipio_so_em_eleicao_municipal(banco, tmp_raw, zip_amostra):
@@ -256,10 +318,52 @@ def test_piso_municipal_e_maior_que_o_geral():
     assert tse.minimo_linhas_producao(2020) == tse.minimo_linhas_producao(2024)
 
 
-@pytest.mark.parametrize("ano", [2009, 2025, 1998, 2027])
-def test_ano_sem_eleicao_ou_nao_medido_e_recusado(ano):
-    with pytest.raises(ValueError, match="ano"):
+@pytest.mark.parametrize("ano", [2009, 2025, 2027, 1991, 1932, 1900])
+def test_ano_sem_eleicao_e_recusado(ano):
+    with pytest.raises(ValueError, match="sem eleicao"):
         tse.minimo_linhas_producao(ano)
+
+
+@pytest.mark.parametrize("ano", [2006, 2002, 1998, 2008, 2004, 2000, 1994, 1989, 1945])
+def test_era_antiga_nao_e_recusada_e_nao_tem_piso(ano):
+    # eras que o plano enumera: a coleta tem de poder chegar a elas (1989 foi eleicao em ano impar)
+    assert tse.minimo_linhas_producao(ano) is None
+
+
+def test_1982_usa_o_piso_municipal():
+    assert tse.minimo_linhas_producao(1982) == tse.MINIMO_LINHAS_MUNICIPAL
+
+
+def _zip_de_ano(zip_amostra: bytes, ano: int) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        membros = {n: z.read(n).replace(b'"2026";', f'"{ano}";'.encode()) for n in z.namelist()}
+    return _zip_com(membros)
+
+
+def test_ano_sem_piso_grava_coleta_parcial(banco, tmp_raw, servidor_falso, zip_amostra, monkeypatch):
+    corpo = _zip_de_ano(zip_amostra, 1998)
+    assert set(tse.parse_candidatos(corpo)["ANO_ELEICAO"]) == {"1998"}   # a troca atingiu a coluna certa
+    _servir(servidor_falso, monkeypatch, corpo)
+    with Cliente("tse_cdn") as cliente:
+        cid = tse.coletar_candidatos(banco, cliente, 1998)
+    assert banco.execute("select status, registros, recurso from coleta where id = %s", (cid,)).fetchone() == (
+        "parcial", 400, "consulta_cand_1998")
+
+
+def test_ano_com_piso_grava_coleta_ok(banco, tmp_raw, servidor_falso, zip_amostra, monkeypatch):
+    _servir(servidor_falso, monkeypatch, zip_amostra)
+    with Cliente("tse_cdn") as cliente:
+        cid = tse.coletar_candidatos(banco, cliente, 2026, minimo_linhas=400)
+    assert banco.execute("select status from coleta where id = %s", (cid,)).fetchone() == ("ok",)
+
+
+def test_validacao_parcial_ainda_confere_colunas_e_ano(zip_amostra):
+    df = tse.parse_candidatos(_zip_de_ano(zip_amostra, 1998))
+    assert tse.validar_candidatos(df, 1998) == "parcial"
+    with pytest.raises(ValueError, match="2002"):
+        tse.validar_candidatos(df, 2002)
+    with pytest.raises(ValueError, match="SQ_CANDIDATO"):
+        tse.validar_candidatos(df.drop("SQ_CANDIDATO"), 1998)
 
 
 def test_validar_recusa_corpo_sem_as_colunas_da_carga(zip_amostra):

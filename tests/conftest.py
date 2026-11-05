@@ -182,6 +182,16 @@ def amostra_camara() -> bytes:
     return (Path(__file__).resolve().parent / "fixtures" / "camara_deputados_amostra.csv").read_bytes()
 
 
+PEPPER_TESTE = "pepper-somente-de-teste"
+
+
+@pytest.fixture(autouse=True)
+def pepper_do_cpf(monkeypatch):
+    """Todo teste roda com um pepper conhecido; o real nunca entra no repositorio."""
+    monkeypatch.setenv("PORTAL_CPF_PEPPER", PEPPER_TESTE)
+    return PEPPER_TESTE
+
+
 @pytest.fixture
 def zip_amostra() -> bytes:
     """Zip no formato do TSE: leiame.pdf vazio e um CSV por UF (SP e RJ, 200 linhas cada), latin-1.

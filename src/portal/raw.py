@@ -30,7 +30,8 @@ def caminho(fonte: str, recurso: str, dt_coleta: date) -> Path:
     return Settings().raw_dir / fonte / recurso / f"dt_coleta={dt_coleta.isoformat()}"
 
 
-def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: date | None = None) -> int:
+def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: date | None = None,
+           status: str = "ok") -> int:
     """Grava o Parquet da particao do dia (substituindo o anterior) e so entao registra em `coleta`.
 
     Ordem importa: uma linha em `coleta` afirma que a copia bruta existe.
@@ -50,7 +51,7 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
         temporario.unlink(missing_ok=True)
     # dt_coleta e o instante real; o dia UTC dele e o da particao e o do indice unico
     return registrar_coleta(
-        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato, instante
+        conn, fonte, recurso, url, destino.as_posix(), status, df.height, dt_fato, instante
     )
 
 

@@ -15,3 +15,6 @@ class Settings:
     user_agent: str = field(
         default_factory=lambda: os.environ.get("PORTAL_USER_AGENT", USER_AGENT_PADRAO)
     )
+    # Pepper do HMAC do cpf_hash. Segredo: so no ambiente, nunca no repositorio nem no banco. Vazio
+    # (nao definido) faz a coleta do TSE falhar em vez de gravar um hash sem protecao.
+    cpf_pepper: str = field(default_factory=lambda: os.environ.get("PORTAL_CPF_PEPPER", ""), repr=False)
