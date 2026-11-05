@@ -755,9 +755,9 @@ def test_mensagem_da_colisao_de_vaga_nomeia_as_duas_candidaturas_e_a_vaga(banco,
 def test_mandato_na_mesma_chave_impede_a_fusao(banco, base_deputado_e_senador):
     """`mandato` tem unique (pessoa_id, cargo, inicio): duas linhas iguais colidiriam.
 
-    NAO alcancavel por carregador nenhum hoje (medido: so `carregar_senado_mandatos` escreve
-    mandato, e duas pessoas com identificador 'senado' ja sao recusadas antes), entao a base e
-    forjada de proposito. Esta aqui porque "nao alcancavel hoje" ja deixou de ser verdade duas vezes
+    NAO alcancavel por carregador nenhum hoje (so `carregar_senado_mandatos` e
+    `carregar_camara_mandatos` escrevem mandato, cada um com o seu cargo, e duas pessoas com
+    identificador do mesmo sistema ja sao recusadas antes), entao a base e forjada de proposito. Esta aqui porque "nao alcancavel hoje" ja deixou de ser verdade duas vezes
     neste projeto, e porque sem a guarda o caso sai como `UniqueViolation` crua.
     """
     b = base_deputado_e_senador
@@ -969,3 +969,79 @@ def test_pessoa_inexistente_falha_alto(banco, base_deputado_e_senador):
     b = base_deputado_e_senador
     with pytest.raises(LookupError, match="pessoa"):
         fusao.executar(banco, b.manter, 10_000_000, "cpf_hash")
+
+
+# --------------------------------------------------------------------------------------------
+# Tarefa 9: `voto` tem chave estrangeira para pessoa, entao a fusao tem de move-lo
+# --------------------------------------------------------------------------------------------
+
+def _votacao(conn, id_externo="v-1") -> int:
+    return conn.execute(
+        "insert into votacao (casa, id_externo, data, nominal, coleta_id) values "
+        "('camara', %s, '2025-03-01', true, %s) returning id", (id_externo, _coleta(conn, "camara_teste"))).fetchone()[0]
+
+
+def _voto(conn, pessoa_id, votacao_id, voto="Sim"):
+    conn.execute("insert into voto (votacao_id, pessoa_id, voto, coleta_id) values (%s, %s, %s, %s)",
+                 (votacao_id, pessoa_id, voto, _coleta(conn, "camara_teste")))
+
+
+def test_toda_tabela_com_chave_para_pessoa_esta_na_fusao_ou_e_excecao_declarada(banco):
+    """Tabela esquecida e o defeito tipico da fusao: este teste le o CATALOGO, nao a lista escrita a mao."""
+    com_chave = {t for (t,) in banco.execute(
+        "select distinct c.conrelid::regclass::text from pg_constraint c "
+        "where c.contype = 'f' and c.confrelid = 'pessoa'::regclass")}
+    # `pessoa` (fundida_em) e `pessoa_fusao` (o registro da operacao) sao da propria fusao
+    assert com_chave - {"pessoa", "pessoa_fusao"} == set(fusao.TABELAS)
+
+
+def test_fusao_move_o_voto_da_absorvida(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    v1, v2 = _votacao(banco, "v-1"), _votacao(banco, "v-2")
+    _voto(banco, b.absorver, v1)
+    _voto(banco, b.absorver, v2, "Não")
+    _voto(banco, b.manter, _votacao(banco, "v-3"))
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from voto where pessoa_id = %s", (b.absorver,)).fetchone()[0] == 0
+    assert banco.execute("select count(*) from voto where pessoa_id = %s", (b.manter,)).fetchone()[0] == 3
+    movidos = banco.execute("select movidos from pessoa_fusao where absorvida = %s", (b.absorver,)).fetchone()[0]
+    assert movidos["voto"] == 2 and len(movidos["linhas"]["voto"]) == 2
+
+
+def test_dois_votos_na_mesma_votacao_impedem_a_fusao(banco, base_deputado_e_senador):
+    """Mesmo ser humano nao vota duas vezes na mesma votacao: uma das duas atribuicoes esta errada."""
+    b = base_deputado_e_senador
+    v = _votacao(banco)
+    _voto(banco, b.manter, v)
+    _voto(banco, b.absorver, v, "Não")
+    with pytest.raises(ValueError, match="votacao"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+    assert banco.execute("select count(*) from voto where pessoa_id = %s", (b.absorver,)).fetchone()[0] == 1
+
+
+def test_voto_na_absorvida_e_visivel_de_fora(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    _voto(banco, b.absorver, _votacao(banco))   # escrita por fora do modulo
+    assert (b.manter, b.absorver, "voto", 1) in fusao.fusoes_com_fato_na_absorvida(banco)
+
+
+def test_pos_condicao_de_residuo_pega_voto_esquecido(banco, base_deputado_e_senador, monkeypatch):
+    b = base_deputado_e_senador
+    _voto(banco, b.absorver, _votacao(banco))
+    monkeypatch.setitem(fusao.MOVER, "voto", "select 1 where %(manter)s::bigint is null and %(absorver)s::bigint is null")
+    with pytest.raises(fusao.ResiduoDeFusao, match="voto com 1 linha"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+
+
+def test_mandatos_de_mesmo_inicio_e_codigos_diferentes_nao_impedem_a_fusao(banco, base_deputado_e_senador):
+    """Ruling 96: a chave de `mandato` inclui o codigo da fonte, entao a guarda de colisao tambem."""
+    b = base_deputado_e_senador
+    banco.execute("update mandato set codigo_mandato = 'A' where pessoa_id = %s and inicio = %s", (b.absorver, date(2019, 2, 1)))
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, uf, inicio, codigo_mandato, coleta_id) values (%s, 'senador', 'SP', %s, 'B', %s)",
+        (b.manter, date(2019, 2, 1), _coleta(banco, "senado_teste")))
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from mandato where pessoa_id = %s and inicio = %s",
+                         (b.manter, date(2019, 2, 1))).fetchone()[0] == 2

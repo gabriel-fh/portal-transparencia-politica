@@ -582,27 +582,30 @@ def test_validar_mandatos_recusa_payload_sem_campo_que_a_carga_le(amostra_mandat
         senado.validar_mandatos(senado.parse_mandatos(payload), "5672")
 
 
-def test_validar_mandatos_recusa_dois_mandatos_com_o_mesmo_inicio(amostra_mandatos):
-    # a chave natural (pessoa, cargo, inicio) nao distingue os dois: erro nomeando senador, mandatos e data
+def test_validar_mandatos_aceita_dois_mandatos_com_o_mesmo_inicio_e_codigos_diferentes():
+    """Ruling 96. Resposta REAL do 6295: dois Titulares (582 e 592), mesmo inicio, UF e legislaturas."""
+    df = senado.parse_mandatos((FIXTURES / "senado_mandatos_6295.json").read_bytes())
+    assert sorted(df["CodigoMandato"].to_list()) == ["582", "592"]
+    assert df["DataInicio"].n_unique() == 1
+    senado.validar_mandatos(df, "6295")
+
+
+def test_validar_mandatos_recusa_o_mesmo_codigo_de_mandato_duas_vezes(amostra_mandatos):
+    # o que e defeito e o MESMO CodigoMandato repetido: erro nomeando senador, data e mandato
     d = json.loads(amostra_mandatos)
     lista = d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"]
-    lista.append({**lista[0], "CodigoMandato": "999"})
+    lista.append(dict(lista[0]))
     df = senado.parse_mandatos(json.dumps(d).encode())
-    with pytest.raises(ValueError, match=r"5672.*2023-02-01.*(596.*999|999.*596)"):
+    with pytest.raises(ValueError, match=r"5672.*2023-02-01.*596"):
         senado.validar_mandatos(df, "5672")
 
 
-def test_coletar_mandatos_com_inicio_repetido_nao_deixa_coleta_ok(banco, tmp_raw, servidor_falso, amostra_mandatos,
-                                                                  monkeypatch):
-    d = json.loads(amostra_mandatos)
-    lista = d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"]
-    lista.append({**lista[0], "CodigoMandato": "999"})
-    servidor_falso.responder("/senador/5672/mandatos", corpo=json.dumps(d).encode())
+def test_coletar_mandatos_do_6295_deixa_a_coleta_ok_com_os_dois_mandatos(banco, tmp_raw, servidor_falso, monkeypatch):
+    servidor_falso.responder("/senador/6295/mandatos", corpo=(FIXTURES / "senado_mandatos_6295.json").read_bytes())
     monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
     with Cliente("senado") as cliente:
-        with pytest.raises(ValueError, match="2023-02-01"):
-            senado.coletar_mandatos(banco, cliente, "5672")
-    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+        cid = senado.coletar_mandatos(banco, cliente, "6295")
+    assert banco.execute("select status, registros from coleta where id = %s", (cid,)).fetchone() == ("ok", 2)
 
 
 def test_carga_de_mandatos_aceita_parquet_com_colunas_extras(banco, tmp_raw, amostra_mandatos):
