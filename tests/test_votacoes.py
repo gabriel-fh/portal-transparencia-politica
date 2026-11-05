@@ -374,7 +374,7 @@ def test_mandato_do_deputado_tem_o_termo_da_legislatura(banco, base_votos):
     assert len(m) == 1
     assert (m[0]["inicio"], m[0]["fim"], m[0]["legislatura"], m[0]["uf"]) == (date(2023, 2, 1), date(2027, 1, 31), 57, "RS")
     assert m[0]["condicao"] is None   # so `/deputados/{id}/historico` traz titular ou suplente (Tarefa 13)
-    assert m[0]["partido"] is None    # a listagem repete o deputado por partido: o partido do voto vive em voto.partido
+    assert m[0]["partido"] == "PL"
     assert m[0]["coleta_id"] == base_votos.lista_leg57
 
 
@@ -774,3 +774,161 @@ def test_senado_votacao_sem_lista_de_votos_e_aceita_como_secreta_ou_vazia(tmp_ra
     itens[3]["votos"] = None
     df = senado.parse_votacoes(json.dumps(itens).encode())
     assert df.height == 4
+
+
+# ------------------------------------------------------------------ Rodada de correcao 1
+
+def test_mandato_do_deputado_guarda_o_partido_mais_recente_da_listagem(banco, base_votos):
+    """A listagem repete o deputado por partido em ordem cronologica; o ultimo item e o partido de agora.
+
+    Medido: dos 177 deputados da legislatura 57 que trocaram e votaram em 2026, o ULTIMO item da listagem e o
+    partido do ultimo voto em 175 e o primeiro em 4. Adail Filho (220714) aparece REPUBLICANOS e depois MDB.
+    """
+    itens = json.loads(_ler("camara_deputados_leg57.json"))["dados"]
+    assert [i["siglaPartido"] for i in itens if i["id"] == 220714] == ["REPUBLICANOS", "MDB"]
+    assert banco.execute("select partido from mandato where pessoa_id = %s", (_pessoa_camara(banco, 220714),)).fetchone() == ("MDB",)
+
+
+def test_recarga_do_mandato_nao_apaga_a_condicao_nem_duplica(banco, base_votos):
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    banco.execute("update mandato set condicao = 'titular' where pessoa_id = %s", (pid,))
+    load.carregar_camara_mandatos(banco, base_votos.lista_leg57, base_votos.legislaturas)
+    assert banco.execute("select condicao, count(*) over () from mandato where pessoa_id = %s", (pid,)).fetchone() == ("titular", 1)
+
+
+def _descartados(banco, cid):
+    return banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone()[0]
+
+
+def test_contagem_de_descartados_fica_na_coleta_e_nao_so_no_log(banco, base_votos):
+    # 5 votos de campo vazio (votacao 2576389-4) e 4 orientacoes vazias, medidos na fixture
+    assert _descartados(banco, base_votos.votos) == VOTOS_VAZIOS_NA_FIXTURE
+    assert _descartados(banco, base_votos.orientacoes) == 4
+    # Senado: P-NRV e AP na 6926 e LP na 6935, em votacao nominal. A secreta (6930) nao conta: e presenca por desenho
+    assert _descartados(banco, base_votos.votacoes_senado) == 3
+    # quem nao rodou carga de votos nao tem numero: nulo e "nao sei", zero e "nada foi descartado"
+    assert _descartados(banco, base_votos.votacoes) is None
+
+
+def test_descartados_acompanha_a_recarga(banco, base_votos):
+    banco.execute("update coleta set descartados = 0 where id = %s", (base_votos.votos,))
+    load.carregar_votos(banco, base_votos.votos)
+    assert _descartados(banco, base_votos.votos) == VOTOS_VAZIOS_NA_FIXTURE
+
+
+def test_senado_6295_dois_mandatos_com_o_mesmo_inicio_carregam_os_dois_e_os_exercicios(banco, tmp_raw, base_votos):
+    """Ruling 96, ponta a ponta com a resposta real: antes a coleta era recusada inteira."""
+    # 6295 esta na lista em exercicio da fixture, entao ja tem pessoa
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '6295'").fetchone()[0]
+    cid = _gravar(banco, senado.FONTE, "mandatos_6295", senado.parse_mandatos(_ler("senado_mandatos_6295.json")))
+    assert load.carregar_senado_mandatos(banco, cid) == 2
+    assert load.carregar_senado_exercicios(banco, cid) == 12
+    linhas = banco.execute(
+        "select m.codigo_mandato, count(e.id) from mandato m left join mandato_exercicio e on e.mandato_id = m.id "
+        "where m.pessoa_id = %s group by 1 order by 1", (pid,)).fetchall()
+    assert linhas == [("582", 1), ("592", 11)]
+    # recarga: nenhuma linha nova
+    assert load.carregar_senado_mandatos(banco, cid) == 2
+    assert load.carregar_senado_exercicios(banco, cid) == 12
+    assert banco.execute("select count(*) from mandato where pessoa_id = %s", (pid,)).fetchone()[0] == 2
+
+
+def test_mandato_antigo_sem_codigo_recebe_o_codigo_em_vez_de_duplicar(banco, base_votos):
+    """Linha carregada antes da migracao 018 tem codigo nulo: a recarga a completa, nao cria a segunda."""
+    banco.execute("update mandato set codigo_mandato = null where cargo = 'senador'")
+    antes = banco.execute("select count(*) from mandato where cargo = 'senador'").fetchone()[0]
+    for cid in base_votos.mandatos_senado:
+        load.carregar_senado_mandatos(banco, cid)
+    assert banco.execute("select count(*) from mandato where cargo = 'senador'").fetchone()[0] == antes
+    assert banco.execute("select count(*) from mandato where cargo = 'senador' and codigo_mandato is null").fetchone()[0] == 0
+
+
+def test_a_chave_de_mandato_ainda_recusa_a_mesma_vaga_da_camara(banco, base_votos):
+    """Camara nao tem codigo de mandato: nulo, e `nulls not distinct` mantem a unicidade de antes."""
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute("insert into mandato (pessoa_id, cargo, inicio, coleta_id) values (%s, 'deputado_federal', '2023-02-01', %s)",
+                          (pid, base_votos.deputados))
+
+
+# ------------------------------------------------------------------ ex-senador (Ruling 95)
+
+def test_coletar_senadores_da_legislatura_grava_o_bruto_e_registra(banco, tmp_raw, servidor_falso, monkeypatch):
+    servidor_falso.responder("/senador/lista/legislatura/57", corpo=_ler("senado_lista_legislatura57_amostra.json"))
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente:
+        cid = senado.coletar_senadores_legislatura(banco, cliente, 57, minimo_linhas=5)
+    assert banco.execute("select fonte, recurso, registros, status from coleta where id = %s", (cid,)).fetchone() == (
+        "senado_api", "senadores_legislatura_57", 5, "ok")
+    assert json.loads(raw.ler("senado_api", "senadores_legislatura_57").filter(pl.col("CodigoParlamentar") == "5732")["Mandatos"][0])
+
+
+def test_senadores_da_legislatura_recusam_volume_envelope_colunas_e_repeticao(banco, tmp_raw, servidor_falso, monkeypatch):
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    caminho = "/senador/lista/legislatura/57"
+    with Cliente("senado_api") as cliente:
+        servidor_falso.responder(caminho, corpo=_ler("senado_lista_legislatura57_amostra.json"))
+        with pytest.raises(ValueError, match="implausivel"):
+            senado.coletar_senadores_legislatura(banco, cliente, 57)   # 5 linhas < piso de 100
+        servidor_falso.responder(caminho, corpo=b'{"detail": "x", "status": 400}')
+        with pytest.raises(ValueError, match="envelope"):
+            senado.coletar_senadores_legislatura(banco, cliente, 57)
+        d = json.loads(_ler("senado_lista_legislatura57_amostra.json"))
+        for item in d["ListaParlamentarLegislatura"]["Parlamentares"]["Parlamentar"]:
+            del item["IdentificacaoParlamentar"]["NomeCompletoParlamentar"]
+        servidor_falso.responder(caminho, corpo=json.dumps(d).encode())
+        with pytest.raises(ValueError, match="faltam colunas"):
+            senado.coletar_senadores_legislatura(banco, cliente, 57, minimo_linhas=1)
+        d = json.loads(_ler("senado_lista_legislatura57_amostra.json"))
+        lista = d["ListaParlamentarLegislatura"]["Parlamentares"]["Parlamentar"]
+        corpo = {"ListaParlamentarLegislatura": {"Parlamentares": {"Parlamentar": lista + lista[:1]}}}
+        servidor_falso.responder(caminho, corpo=json.dumps(corpo).encode())
+        with pytest.raises(ValueError, match="repetido"):
+            senado.coletar_senadores_legislatura(banco, cliente, 57, minimo_linhas=1)
+        with pytest.raises(ValueError, match="legislatura invalida"):
+            senado.coletar_senadores_legislatura(banco, cliente, 0)
+    assert banco.execute("select count(*) from coleta where recurso like 'senadores_legislatura_%'").fetchone()[0] == 0
+
+
+def test_ex_senador_que_votou_passa_a_carregar_depois_da_lista_da_legislatura(banco, tmp_raw, base_votos, congelar_data):
+    """Antes: `carregar_senado_votos` falhava alto nomeando o codigo. Depois: cadastra e carrega."""
+    congelar_data(date(2030, 1, 1))
+    itens = json.loads(_ler("senado_votacao_amostra.json"))[:1]
+    voto = dict(itens[0]["votos"][0], codigoParlamentar=5732, nomeParlamentar="Rodrigo Pacheco", siglaVotoParlamentar="Sim")
+    itens[0]["votos"].append(voto)
+    itens[0]["codigoSessaoVotacao"] = 9999
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250305", senado.parse_votacoes(json.dumps(itens).encode()))
+    with pytest.raises(ValueError, match="5732"):
+        load.carregar_senado_votos(banco, cid)
+    lista = _gravar(banco, senado.FONTE, senado.recurso_senadores_legislatura(57),
+                    senado.parse_lista_legislatura(_ler("senado_lista_legislatura57_amostra.json")))
+    pessoas_antes = banco.execute("select count(*) from pessoa").fetchone()[0]
+    assert load.carregar_senado_senadores(banco, lista) == 2     # 5732 e 453; os outros tres ja existiam
+    assert banco.execute("select count(*) from pessoa").fetchone()[0] == pessoas_antes + 2
+    assert load.carregar_senado_votos(banco, cid) == 3
+    nome = banco.execute("select p.nome_civil from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
+                         "where i.sistema = 'senado' and i.id_externo = '5732'").fetchone()[0]
+    assert nome.startswith("Rodrigo") and "Pacheco" in nome
+    # idempotente: de novo nao cria ninguem
+    assert load.carregar_senado_senadores(banco, lista) == 0
+
+
+def test_lista_da_legislatura_nao_duplica_quem_a_lista_em_exercicio_ja_cadastrou(banco, base_votos, tmp_raw, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '5672'").fetchone()[0]
+    lista = _gravar(banco, senado.FONTE, senado.recurso_senadores_legislatura(57),
+                    senado.parse_lista_legislatura(_ler("senado_lista_legislatura57_amostra.json")))
+    load.carregar_senado_senadores(banco, lista)
+    assert banco.execute("select count(*) from pessoa_identificador where sistema = 'senado' and id_externo = '5672'").fetchone()[0] == 1
+    assert banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '5672'").fetchone()[0] == pid
+
+
+def test_recarga_atualiza_o_partido_do_mandato(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_deputados_legislatura(_ler("camara_deputados_leg57.json")).with_columns(
+        siglaPartido=pl.when(pl.col("id") == str(DEPUTADO_PL_CONTRA)).then(pl.lit("NOVO")).otherwise(pl.col("siglaPartido")))
+    cid = _gravar(banco, camara.FONTE_API, camara.recurso_deputados_legislatura(57), df)
+    load.carregar_camara_mandatos(banco, cid, base_votos.legislaturas)
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    assert banco.execute("select partido, coleta_id from mandato where pessoa_id = %s", (pid,)).fetchone() == ("NOVO", cid)

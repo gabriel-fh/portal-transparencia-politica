@@ -387,7 +387,7 @@ def _exigir_sem_colisao_de_vaga(conn, manter: int, absorver: int) -> None:
 
 
 def _exigir_sem_colisao_de_mandato(conn, manter: int, absorver: int) -> None:
-    """`mandato` tem unique (pessoa_id, cargo, inicio): duas linhas na mesma chave colidiriam.
+    """`mandato` tem unique (pessoa_id, cargo, inicio, codigo_mandato) desde a 018: duas linhas na mesma chave colidiriam.
 
     Fundi-las pediria deduplicar, e deduplicar e apagar: fora do desenho desta tarefa. NAO alcancavel
     por carregador nenhum hoje (so os carregadores de mandato do Senado e da Camara escrevem mandato, o
@@ -398,7 +398,7 @@ def _exigir_sem_colisao_de_mandato(conn, manter: int, absorver: int) -> None:
     conflito = conn.execute(
         "select a.id, b.id, a.cargo, a.inicio from mandato a "
         "join mandato b on b.pessoa_id = %(manter)s and b.cargo = a.cargo "
-        "and b.inicio is not distinct from a.inicio "
+        "and b.inicio is not distinct from a.inicio and b.codigo_mandato is not distinct from a.codigo_mandato "
         "where a.pessoa_id = %(absorver)s order by a.id limit 1",
         {"manter": manter, "absorver": absorver}).fetchone()
     if conflito is not None:

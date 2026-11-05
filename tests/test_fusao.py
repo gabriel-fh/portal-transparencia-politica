@@ -1033,3 +1033,15 @@ def test_pos_condicao_de_residuo_pega_voto_esquecido(banco, base_deputado_e_sena
     monkeypatch.setitem(fusao.MOVER, "voto", "select 1 where %(manter)s::bigint is null and %(absorver)s::bigint is null")
     with pytest.raises(fusao.ResiduoDeFusao, match="voto com 1 linha"):
         fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+
+
+def test_mandatos_de_mesmo_inicio_e_codigos_diferentes_nao_impedem_a_fusao(banco, base_deputado_e_senador):
+    """Ruling 96: a chave de `mandato` inclui o codigo da fonte, entao a guarda de colisao tambem."""
+    b = base_deputado_e_senador
+    banco.execute("update mandato set codigo_mandato = 'A' where pessoa_id = %s and inicio = %s", (b.absorver, date(2019, 2, 1)))
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, uf, inicio, codigo_mandato, coleta_id) values (%s, 'senador', 'SP', %s, 'B', %s)",
+        (b.manter, date(2019, 2, 1), _coleta(banco, "senado_teste")))
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from mandato where pessoa_id = %s and inicio = %s",
+                         (b.manter, date(2019, 2, 1))).fetchone()[0] == 2

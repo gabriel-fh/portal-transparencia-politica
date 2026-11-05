@@ -201,7 +201,9 @@ def carregar_senado_senadores(conn, coleta_id: int) -> int:
     nao traz nascimento nem naturalidade (vivem em /senador/{codigo}), entao ficam nulos. Devolve as
     pessoas inseridas.
     """
-    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r == senado.RECURSO_SENADORES)
+    # a lista em exercicio e a lista por legislatura (Ruling 95: ex-senador que votou) tem as mesmas colunas lidas aqui
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r == senado.RECURSO_SENADORES
+                                or r.startswith(senado.RECURSO_LEGISLATURA_PREFIXO))
     df = pl.read_parquet(caminho).select(
         id_externo=_vazio_para_nulo("CodigoParlamentar"),
         nome_civil=_vazio_para_nulo("NomeCompletoParlamentar"),
@@ -252,7 +254,11 @@ def carregar_senado_senadores(conn, coleta_id: int) -> int:
 
 
 def carregar_senado_mandatos(conn, coleta_id: int) -> int:
-    """Upsert dos mandatos de um senador, chave (pessoa_id, cargo, inicio). Devolve as linhas gravadas.
+    """Upsert dos mandatos de um senador, chave (pessoa_id, cargo, inicio, codigo_mandato). Devolve as linhas gravadas.
+
+    A chave inclui o `CodigoMandato` da fonte (migracao 018): o senador 6295 tem dois mandatos com o
+    mesmo inicio, e os dois sao gravados. Linha antiga sem codigo (carregada antes da 018) recebe o codigo
+    quando ha UM so mandato na coleta com aquele inicio, em vez de duplicar.
 
     O senador tem de estar carregado antes (`carregar_senado_senadores`): mandato de codigo sem
     pessoa falha alto, nunca vira linha orfa nem e pulado em silencio. Inicio ausente tambem falha
@@ -269,6 +275,8 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
         fim=_vazio_para_nulo("DataFim").str.to_date("%Y-%m-%d"),
         participacao=_vazio_para_nulo("DescricaoParticipacao"),
     )
+    if df["codigo_mandato"].null_count():
+        raise ValueError("mandato sem CodigoMandato")
     sem_inicio = df.filter(pl.col("inicio").is_null())["codigo_mandato"].to_list()
     if sem_inicio:
         raise ValueError(f"mandato sem data de inicio (CodigoMandato {', '.join(map(str, sem_inicio[:10]))})")
@@ -291,20 +299,27 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
 
     with conn.transaction():
         conn.execute(
-            "create temp table stage_senado_mandato (codigo text, uf text, legislatura int, inicio date, "
-            "fim date, condicao text)"
+            "create temp table stage_senado_mandato (codigo text, codigo_mandato text, uf text, "
+            "legislatura int, inicio date, fim date, condicao text)"
         )
         with conn.cursor() as c, c.copy(
-            "copy stage_senado_mandato (codigo, uf, legislatura, inicio, fim, condicao) from stdin"
+            "copy stage_senado_mandato (codigo, codigo_mandato, uf, legislatura, inicio, fim, condicao) from stdin"
         ) as copia:
-            for registro in df.select("codigo", "uf", "legislatura", "inicio", "fim", "condicao").iter_rows():
+            for registro in df.select("codigo", "codigo_mandato", "uf", "legislatura", "inicio", "fim",
+                                      "condicao").iter_rows():
                 copia.write_row(registro)
+        conn.execute(
+            "update mandato m set codigo_mandato = s.codigo_mandato from stage_senado_mandato s "
+            "join pessoa_identificador i on i.sistema = 'senado' and i.id_externo = s.codigo "
+            "where m.pessoa_id = i.pessoa_id and m.cargo = 'senador' and m.inicio = s.inicio "
+            "and m.codigo_mandato is null and (select count(*) from stage_senado_mandato x "
+            "where x.codigo = s.codigo and x.inicio = s.inicio) = 1")
         gravadas = conn.execute(
-            "insert into mandato (pessoa_id, cargo, uf, legislatura, inicio, fim, condicao, coleta_id) "
-            "select i.pessoa_id, 'senador', s.uf, s.legislatura, s.inicio, s.fim, s.condicao, %s "
+            "insert into mandato (pessoa_id, cargo, uf, legislatura, inicio, fim, condicao, codigo_mandato, coleta_id) "
+            "select i.pessoa_id, 'senador', s.uf, s.legislatura, s.inicio, s.fim, s.condicao, s.codigo_mandato, %s "
             "from stage_senado_mandato s join pessoa_identificador i "
             "on i.sistema = 'senado' and i.id_externo = s.codigo "
-            "on conflict (pessoa_id, cargo, inicio) do update set uf = excluded.uf, "
+            "on conflict (pessoa_id, cargo, inicio, codigo_mandato) do update set uf = excluded.uf, "
             "legislatura = excluded.legislatura, fim = excluded.fim, condicao = excluded.condicao, "
             "coleta_id = excluded.coleta_id",
             (coleta_id,),
@@ -408,8 +423,8 @@ def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) 
     Duas coletas, porque a fonte e dividida: a listagem `/deputados?idLegislatura=N` da QUEM (sem datas)
     e `legislaturas.csv` da as datas. O mandato guarda o TERMO (a legislatura inteira), o mesmo nivel do
     Senado: titular e suplente da mesma cadeira ficam com a mesma janela, e `condicao` fica nulo (so
-    `/deputados/{id}/historico` traz titular ou suplente, e a Tarefa 13 o coleta). `partido` tambem
-    fica nulo: a listagem repete o deputado uma vez por partido, e o partido do voto vive em voto.partido.
+    `/deputados/{id}/historico` traz titular ou suplente, e a Tarefa 13 o coleta). `partido` e o mais
+    recente da listagem (ver o comentario na agregacao); o partido de CADA voto vive em voto.partido.
 
     O deputado tem de estar carregado antes (`carregar_camara_deputados`): id sem pessoa falha alto.
     Legislatura sem data de inicio falha alto (`mandato.inicio` e NOT NULL). Nada e gravado parcialmente.
@@ -418,9 +433,13 @@ def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) 
                                  "uma listagem de deputados por legislatura")
     caminho_legs = _caminho_da_coleta(conn, coleta_legislaturas_id, FONTE, lambda r: r == camara.RECURSO_LEGISLATURAS,
                                       "o arquivo de legislaturas da Camara")
-    lista = pl.read_parquet(caminho).select(
+    bruto = pl.read_parquet(caminho)
+    if "siglaPartido" not in bruto.columns:
+        bruto = bruto.with_columns(pl.lit(None, dtype=pl.String).alias("siglaPartido"))
+    lista = bruto.select(
         id_externo=_vazio_para_nulo("id"),
         uf=_vazio_para_nulo("siglaUf"),
+        partido=_vazio_para_nulo("siglaPartido"),
         legislatura=_vazio_para_nulo("idLegislatura").cast(pl.Int32),
     )
     if lista["id_externo"].null_count() or lista["legislatura"].null_count():
@@ -429,7 +448,12 @@ def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) 
     com_varias = ufs.filter(pl.col("n") > 1)["id_externo"].to_list()
     if com_varias:
         raise ValueError(f"deputado com mais de uma UF na listagem (id {', '.join(com_varias[:10])})")
-    lista = lista.group_by("id_externo", "legislatura").agg(pl.col("uf").drop_nulls().first())
+    # A listagem repete o deputado por partido, em ordem CRONOLOGICA (medido na legislatura 57: dos 177
+    # deputados que trocaram e votaram em 2026, o ULTIMO item e o partido do ultimo voto em 175, e o primeiro
+    # so em 4; e o primeiro e o partido do primeiro voto de 2023 em 155). `partido` e entao o mais recente da
+    # listagem, o do FIM do termo, e nao "o partido do mandato", que quem troca de partido nao tem.
+    lista = lista.group_by("id_externo", "legislatura", maintain_order=True).agg(
+        pl.col("uf").drop_nulls().first(), pl.col("partido").drop_nulls().last())
 
     legs = pl.read_parquet(caminho_legs).select(
         legislatura=_vazio_para_nulo("idLegislatura").cast(pl.Int32),
@@ -447,19 +471,22 @@ def carregar_camara_mandatos(conn, coleta_id: int, coleta_legislaturas_id: int) 
 
     with conn.transaction():
         conn.execute(
-            "create temp table stage_camara_mandato (pessoa_id bigint, uf text, legislatura int, inicio date, fim date)")
+            "create temp table stage_camara_mandato (pessoa_id bigint, uf text, partido text, legislatura int, "
+            "inicio date, fim date)")
         with conn.cursor() as c, c.copy(
-            "copy stage_camara_mandato (pessoa_id, uf, legislatura, inicio, fim) from stdin"
+            "copy stage_camara_mandato (pessoa_id, uf, partido, legislatura, inicio, fim) from stdin"
         ) as copia:
-            for id_externo, legislatura, uf in lista.select("id_externo", "legislatura", "uf").iter_rows():
-                copia.write_row((pessoas[id_externo], uf, legislatura, datas[legislatura]["inicio"],
+            for id_externo, legislatura, uf, partido in lista.select(
+                    "id_externo", "legislatura", "uf", "partido").iter_rows():
+                copia.write_row((pessoas[id_externo], uf, partido, legislatura, datas[legislatura]["inicio"],
                                  datas[legislatura]["fim"]))
-        # `condicao` e `partido` ficam fora do conflito: a Tarefa 13 preenche a condicao, e nao se apaga
+        # `condicao` fica fora do conflito: a Tarefa 13 a preenche, e uma recarga nao a apaga
         gravadas = conn.execute(
-            "insert into mandato (pessoa_id, cargo, uf, legislatura, inicio, fim, coleta_id) "
-            "select pessoa_id, 'deputado_federal', uf, legislatura, inicio, fim, %s from stage_camara_mandato "
-            "on conflict (pessoa_id, cargo, inicio) do update set uf = excluded.uf, "
-            "legislatura = excluded.legislatura, fim = excluded.fim, coleta_id = excluded.coleta_id",
+            "insert into mandato (pessoa_id, cargo, uf, partido, legislatura, inicio, fim, coleta_id) "
+            "select pessoa_id, 'deputado_federal', uf, partido, legislatura, inicio, fim, %s from stage_camara_mandato "
+            "on conflict (pessoa_id, cargo, inicio, codigo_mandato) do update set uf = excluded.uf, "
+            "partido = excluded.partido, legislatura = excluded.legislatura, fim = excluded.fim, "
+            "coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_camara_mandato")
@@ -515,8 +542,9 @@ def carregar_votos(conn, coleta_id: int) -> int:
     """Upsert dos votos individuais de um ano da Camara, chave (votacao_id, pessoa_id). Devolve as linhas gravadas.
 
     Tres falhas altas, todas antes de gravar: votacao que nao foi carregada, deputado sem pessoa e voto
-    fora do vocabulario. Voto com campo vazio nao e voto: e descartado e CONTADO no log (medido: 421 linhas
-    da votacao 2576389-4, de 2025-10-29, vem inteiras sem o campo). A votacao so vira `nominal` se
+    fora do vocabulario. Voto com campo vazio nao e voto: e descartado e CONTADO em `coleta.descartados` (e no
+    log), que sobrevive ao processo (medido: 421 linhas da votacao 2576389-4, de 2025-10-29, vem inteiras
+    sem o campo). A votacao so vira `nominal` se
     sobrar voto com conteudo: o banco impede voto em votacao nao nominal (migracao 017).
     """
     caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r.startswith("votos_"),
@@ -550,6 +578,7 @@ def carregar_votos(conn, coleta_id: int) -> int:
             for id_votacao, deputado, voto, partido, uf, data_hora in df.iter_rows():
                 copia.write_row((votacoes[id_votacao], pessoas[deputado], voto, partido, uf, data_hora))
         # ANTES do insert: a chave estrangeira composta de `voto` so aceita votacao ja nominal
+        conn.execute("update coleta set descartados = %s where id = %s", (vazios.height, coleta_id))
         conn.execute("update votacao set nominal = true where id in (select votacao_id from stage_voto) and not nominal")
         gravadas = conn.execute(
             "insert into voto (votacao_id, pessoa_id, voto, partido, uf, data_hora, coleta_id) "
@@ -578,10 +607,12 @@ def carregar_orientacoes(conn, coleta_id: int) -> int:
     if df["id_votacao"].null_count() or df["bancada"].null_count():
         raise ValueError("orientacao sem idVotacao ou sem siglaBancada")
     _fora_do_vocabulario(df, "orientacao", ORIENTACOES_DA_CAMARA, "orientacao")
+    vazias = df["orientacao"].null_count()
     df = df.filter(pl.col("orientacao").is_not_null())
     votacoes = _votacoes_por_casa(conn, "camara", df["id_votacao"].unique().to_list())
 
     with conn.transaction():
+        conn.execute("update coleta set descartados = %s where id = %s", (vazias, coleta_id))
         conn.execute("create temp table stage_orientacao (votacao_id bigint, bancada text, orientacao text)")
         with conn.cursor() as c, c.copy(
             "copy stage_orientacao (votacao_id, bancada, orientacao) from stdin"
@@ -630,6 +661,7 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
 
     votacoes: list[tuple] = []
     votos: list[tuple] = []     # (id_externo, codigo, voto, partido, uf)
+    ausencias = 0               # presenca e ausencia de votacao nominal: descartadas, e contadas em coleta.descartados
     for r in df.iter_rows(named=True):
         informe = json.loads(r["informe"]) if r["informe"] else {}
         nominal = r["secreta"] == "N"
@@ -640,6 +672,7 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
         for v in (json.loads(r["votos"]) if r["votos"] else []):
             sigla = v.get("siglaVotoParlamentar")
             if sigla in senado.VOTO_SEM_VOTO:
+                ausencias += 1
                 continue
             if sigla not in senado.VOTOS_DO_SENADO:
                 raise ValueError(f"voto do Senado fora do vocabulario conhecido: {sigla!r} "
@@ -649,6 +682,7 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
     pessoas = _pessoas_por_sistema(conn, "senado", sorted({v[1] for v in votos}), "voto de senador")
 
     with conn.transaction():
+        conn.execute("update coleta set descartados = %s where id = %s", (ausencias, coleta_id))
         conn.execute(
             "create temp table stage_votacao_senado (id_externo text, data date, orgao text, descricao text, "
             "aprovacao boolean, nominal boolean)")
@@ -702,34 +736,34 @@ def carregar_senado_exercicios(conn, coleta_id: int) -> int:
         bruto = bruto.with_columns(pl.lit(None, dtype=pl.String).alias("Exercicios"))
     linhas = []
     for r in bruto.select(codigo=_vazio_para_nulo("CodigoParlamentar"),
-                          inicio=_vazio_para_nulo("DataInicio").str.to_date("%Y-%m-%d"),
+                          codigo_mandato=_vazio_para_nulo("CodigoMandato"),
                           exercicios=pl.col("Exercicios")).iter_rows(named=True):
         for e in senado.exercicios_do_mandato(r["exercicios"]):
-            linhas.append((r["codigo"], r["inicio"], str(e["CodigoExercicio"]), _data_estrita(e["DataInicio"]),
+            linhas.append((r["codigo"], r["codigo_mandato"], str(e["CodigoExercicio"]), _data_estrita(e["DataInicio"]),
                            _data_estrita(e["DataFim"]) if e.get("DataFim") else None,
                            e.get("SiglaCausaAfastamento")))
     if not linhas:
         return 0
     with conn.transaction():
         conn.execute(
-            "create temp table stage_exercicio (codigo text, mandato_inicio date, codigo_exercicio text, "
+            "create temp table stage_exercicio (codigo text, codigo_mandato text, codigo_exercicio text, "
             "inicio date, fim date, causa text)")
         with conn.cursor() as c, c.copy(
-            "copy stage_exercicio (codigo, mandato_inicio, codigo_exercicio, inicio, fim, causa) from stdin"
+            "copy stage_exercicio (codigo, codigo_mandato, codigo_exercicio, inicio, fim, causa) from stdin"
         ) as copia:
             for registro in linhas:
                 copia.write_row(registro)
         sem_mandato = [r[0] for r in conn.execute(
             "select distinct s.codigo from stage_exercicio s left join pessoa_identificador i "
             "on i.sistema = 'senado' and i.id_externo = s.codigo left join mandato m on m.pessoa_id = i.pessoa_id "
-            "and m.cargo = 'senador' and m.inicio = s.mandato_inicio where m.id is null order by 1")]
+            "and m.cargo = 'senador' and m.codigo_mandato = s.codigo_mandato where m.id is null order by 1")]
         if sem_mandato:
             raise ValueError(f"exercicio de senador sem mandato carregado (CodigoParlamentar {', '.join(sem_mandato[:10])})")
         gravadas = conn.execute(
             "insert into mandato_exercicio (mandato_id, codigo_exercicio, inicio, fim, causa_afastamento, coleta_id) "
             "select m.id, s.codigo_exercicio, s.inicio, s.fim, s.causa, %s from stage_exercicio s "
             "join pessoa_identificador i on i.sistema = 'senado' and i.id_externo = s.codigo "
-            "join mandato m on m.pessoa_id = i.pessoa_id and m.cargo = 'senador' and m.inicio = s.mandato_inicio "
+            "join mandato m on m.pessoa_id = i.pessoa_id and m.cargo = 'senador' and m.codigo_mandato = s.codigo_mandato "
             "on conflict (mandato_id, codigo_exercicio) do update set inicio = excluded.inicio, fim = excluded.fim, "
             "causa_afastamento = excluded.causa_afastamento, coleta_id = excluded.coleta_id",
             (coleta_id,),

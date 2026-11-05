@@ -20,6 +20,7 @@ from portal.http import Cliente
 
 FONTE = "senado_api"
 RECURSO_SENADORES = "senadores_em_exercicio"
+RECURSO_LEGISLATURA_PREFIXO = "senadores_legislatura_"
 BASE = "https://legis.senado.leg.br/dadosabertos"
 # Colunas lidas pela carga; sem elas o corpo nao e a lista de senadores em exercicio.
 COLUNAS_ESPERADAS = frozenset({"CodigoParlamentar", "NomeParlamentar", "NomeCompletoParlamentar",
@@ -168,12 +169,15 @@ def validar_mandatos(df: pl.DataFrame, codigo: str) -> None:
     for campo in CAMPOS_MANDATO_COM_VALOR:
         if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
             raise ValueError(f"mandato sem {campo} (senador {codigo})")
-    repetidos = df.filter(pl.struct("CodigoParlamentar", "DataInicio").is_duplicated())
+    # Ruling 96: o MESMO inicio em dois mandatos nao e defeito. Medido: o senador 6295 tem dois mandatos de
+    # Titular (582 e 592) com o mesmo inicio, UF e legislaturas, e a chave de `mandato` inclui o codigo. O
+    # que e defeito e o MESMO CodigoMandato duas vezes.
+    repetidos = df.filter(pl.col("CodigoMandato").is_duplicated())
     if repetidos.height:
         ofensores = "; ".join(
             f"{r['CodigoParlamentar']} inicio {r['DataInicio']} mandato {r['CodigoMandato']}"
             for r in repetidos.iter_rows(named=True))
-        raise ValueError(f"mandatos com o mesmo inicio para o mesmo senador: {ofensores}")
+        raise ValueError(f"mandatos com o mesmo CodigoMandato para o mesmo senador: {ofensores}")
     if set(df["CodigoParlamentar"].to_list()) != {codigo}:
         raise ValueError(f"corpo de mandatos nao e do senador {codigo}: {df['CodigoParlamentar'].unique().to_list()}")
 
@@ -322,3 +326,64 @@ def exercicios_do_mandato(texto: str | None) -> list[dict]:
         if not item.get("CodigoExercicio") or not item.get("DataInicio"):
             raise ValueError(f"exercicio sem CodigoExercicio ou DataInicio: {item}")
     return itens
+
+
+# ---------------------------------------------------------------------------------------------
+# Ruling 95: quem votou e nao esta mais em exercicio. Medido em 2026-11-05:
+# `GET /senador/lista/legislatura/{n}` (200, JSON) traz `ListaParlamentarLegislatura.Parlamentares.Parlamentar[]`
+# com `IdentificacaoParlamentar` e `Mandatos`: 245 senadores nas legislaturas 56 e 57 (codigos distintos),
+# sempre com NomeCompletoParlamentar e SexoParlamentar, mas SEM UfParlamentar e, na 57, sem partido. A 57
+# contem os 10 codigos que votaram em 2025 e nao estao na lista em exercicio (453, 5732, 5976, 5979, 6027,
+# 6304, 6305, 6345, 6350, 6372); a 56 contem 7 deles.
+# ---------------------------------------------------------------------------------------------
+COLUNAS_LEGISLATURA_ESPERADAS = frozenset({"CodigoParlamentar", "NomeParlamentar", "NomeCompletoParlamentar",
+                                           "SexoParlamentar"})
+# 81 cadeiras, e a lista traz titulares e suplentes: 245 medidos nas legislaturas 56 e 57. 100 fica acima das
+# cadeiras e bem abaixo do medido. Legislaturas anteriores nao foram medidas.
+MINIMO_SENADORES_LEGISLATURA_PRODUCAO = 100
+
+
+def recurso_senadores_legislatura(legislatura: int) -> str:
+    return f"{RECURSO_LEGISLATURA_PREFIXO}{legislatura}"
+
+
+def parse_lista_legislatura(payload: bytes) -> pl.DataFrame:
+    """Um registro por senador: `IdentificacaoParlamentar` achatada, `Mandatos` como texto JSON."""
+    itens = _como_lista(_desce(payload, "ListaParlamentarLegislatura", "Parlamentares", "Parlamentar"))
+    for item in itens:
+        if not isinstance(item, dict) or not isinstance(item.get("IdentificacaoParlamentar"), dict):
+            raise ValueError("envelope inesperado: item sem IdentificacaoParlamentar")
+    if not itens:
+        return pl.DataFrame()
+    registros = [
+        _plano(item["IdentificacaoParlamentar"])
+        | _plano({k: v for k, v in item.items() if k != "IdentificacaoParlamentar"})
+        for item in itens
+    ]
+    return pl.from_dicts(registros, infer_schema_length=None).cast(pl.String)
+
+
+def validar_senadores_legislatura(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_SENADORES_LEGISLATURA_PRODUCAO) -> None:
+    faltando = sorted(COLUNAS_LEGISLATURA_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a lista de senadores da legislatura: faltam colunas {faltando}")
+    if df.height < minimo_linhas:
+        raise ValueError(f"lista de senadores da legislatura implausivel: {df.height} linhas (minimo {minimo_linhas})")
+    repetidos = df.filter(pl.col("CodigoParlamentar").is_duplicated())["CodigoParlamentar"].unique().to_list()
+    if repetidos:
+        raise ValueError(f"lista de senadores da legislatura com CodigoParlamentar repetido: {sorted(repetidos)[:10]}")
+
+
+def coletar_senadores_legislatura(conn, cliente: Cliente, legislatura: int, *,
+                                  minimo_linhas: int = MINIMO_SENADORES_LEGISLATURA_PRODUCAO) -> int:
+    """Baixa `/senador/lista/legislatura/{n}` (quem teve mandato na legislatura, em exercicio ou nao).
+
+    E o que cadastra o ex-senador que votou: `carregar_senado_senadores` aceita esta coleta e so cria
+    pessoa para codigo que ainda nao tem identificador 'senado'.
+    """
+    if isinstance(legislatura, bool) or not isinstance(legislatura, int) or legislatura < 1:
+        raise ValueError(f"legislatura invalida: {legislatura!r}")
+    url = f"{BASE}/senador/lista/legislatura/{legislatura}"
+    df = parse_lista_legislatura(cliente.obter(url))
+    validar_senadores_legislatura(df, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, recurso_senadores_legislatura(legislatura), url, df)

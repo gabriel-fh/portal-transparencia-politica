@@ -1,0 +1,311 @@
+{
+ "ListaParlamentarLegislatura": {
+  "Metadados": {
+   "Versao": "05/11/2026 16:04:54",
+   "VersaoServico": "4",
+   "DataVersaoServico": "2021-09-09",
+   "DescricaoDataSet": "Retorna a lista de Senadores de uma Legislatura."
+  },
+  "Parlamentares": {
+   "Parlamentar": [
+    {
+     "IdentificacaoParlamentar": {
+      "CodigoParlamentar": "5672",
+      "CodigoPublicoNaLegAtual": "800",
+      "NomeParlamentar": "Alan Rick",
+      "NomeCompletoParlamentar": "Alan Rick Miranda",
+      "SexoParlamentar": "Masculino",
+      "FormaTratamento": "Senador ",
+      "UrlFotoParlamentar": "http://www.senado.leg.br/senadores/img/fotos-oficiais/senador5672.jpg",
+      "UrlPaginaParlamentar": "http://www25.senado.leg.br/web/senadores/senador/-/perfil/5672",
+      "EmailParlamentar": "sen.alanrick@senado.leg.br",
+      "SiglaPartidoParlamentar": "REPUBLICANOS",
+      "UfParlamentar": "AC"
+     },
+     "Mandatos": {
+      "Mandato": [
+       {
+        "CodigoMandato": "596",
+        "UfParlamentar": "AC",
+        "PrimeiraLegislaturaDoMandato": {
+         "NumeroLegislatura": "57",
+         "DataInicio": "2023-02-01",
+         "DataFim": "2027-01-31"
+        },
+        "SegundaLegislaturaDoMandato": {
+         "NumeroLegislatura": "58",
+         "DataInicio": "2027-02-01",
+         "DataFim": "2031-01-31"
+        },
+        "DescricaoParticipacao": "Titular",
+        "Suplentes": {
+         "Suplente": [
+          {
+           "DescricaoParticipacao": "1\u00ba Suplente",
+           "CodigoParlamentar": "6343",
+           "NomeParlamentar": "Gemil Junior"
+          },
+          {
+           "DescricaoParticipacao": "2\u00ba Suplente",
+           "CodigoParlamentar": "6344",
+           "NomeParlamentar": "Coronel Casagrande"
+          }
+         ]
+        },
+        "Exercicios": {
+         "Exercicio": [
+          {
+           "CodigoExercicio": "3028",
+           "DataInicio": "2023-02-01"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "IdentificacaoParlamentar": {
+      "CodigoParlamentar": "5982",
+      "CodigoPublicoNaLegAtual": "829",
+      "NomeParlamentar": "Alessandro Vieira",
+      "NomeCompletoParlamentar": "Alessandro Vieira",
+      "SexoParlamentar": "Masculino",
+      "FormaTratamento": "Senador ",
+      "UrlFotoParlamentar": "http://www.senado.leg.br/senadores/img/fotos-oficiais/senador5982.jpg",
+      "UrlPaginaParlamentar": "http://www25.senado.leg.br/web/senadores/senador/-/perfil/5982",
+      "EmailParlamentar": "sen.alessandrovieira@senado.leg.br",
+      "SiglaPartidoParlamentar": "MDB",
+      "UfParlamentar": "SE"
+     },
+     "Mandatos": {
+      "Mandato": [
+       {
+        "CodigoMandato": "559",
+        "UfParlamentar": "SE",
+        "PrimeiraLegislaturaDoMandato": {
+         "NumeroLegislatura": "56",
+         "DataInicio": "2019-02-01",
+         "DataFim": "2023-01-31"
+        },
+        "SegundaLegislaturaDoMandato": {
+         "NumeroLegislatura": "57",
+         "DataInicio": "2023-02-01",
+         "DataFim": "2027-01-31"
+        },
+        "DescricaoParticipacao": "Titular",
+        "Suplentes": {
+         "Suplente": [
+          {
+           "DescricaoParticipacao": "1\u00ba Suplente",
+           "CodigoParlamentar": "5980",
+           "NomeParlamentar": "Fernando Carvalho"
+          },
+          {
+           "DescricaoParticipacao": "2\u00ba Suplente",
+           "CodigoParlamentar": "5981",
+           "NomeParlamentar": "Major Ildomario"
+          }
+         ]
+        },
+        "Exercicios": {
+         "Exercicio": [
+          {
+           "CodigoExercicio": "2888",
+           "DataInicio": "2019-02-01"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "IdentificacaoParlamentar": {
+      "CodigoParlamentar": "6358",
+      "CodigoPublicoNaLegAtual": "920",
+      "NomeParlamentar": "Ana Paula Lobato",
+      "NomeCompletoParlamentar": "Ana Paula Dias Lobato Nova Alves",
+      "SexoParlamentar": "Feminino",
+      "FormaTratamento": "Senadora ",
+      "UrlFotoParlamentar": "http://www.senado.leg.br/senadores/img/fotos-oficiais/senador6358.jpg",
+      "UrlPaginaParlamentar": "http://www25.senado.leg.br/web/senadores/senador/-/perfil/6358",
+      "EmailParlamentar": "sen.anapaulalobato@senado.leg.br",
+      "SiglaPartidoParlamentar": "PSB",
+      "UfParlamentar": "MA"
+     },
+     "Mandatos": {
+      "Mandato": [
+       {
+        "CodigoMandato": "602",
+        "UfParlamentar": "MA",
+        "PrimeiraLegislaturaDoMandato": {
+         "NumeroLegislatura": "57",
+         "DataInicio": "2023-02-01",
+         "DataFim": "2027-01-31"
+        },
+        "SegundaLegislaturaDoMandato": {
+         "NumeroLegislatura": "58",
+         "DataInicio": "2027-02-01",
+         "DataFim": "2031-01-31"
+        },
+        "DescricaoParticipacao": "1\u00ba Suplente",
+        "Titular": {
+         "DescricaoParticipacao": "Titular",
+         "CodigoParlamentar": "4605",
+         "NomeParlamentar": "Fl\u00e1vio Dino"
+        },
+        "Suplentes": {
+         "Suplente": [
+          {
+           "DescricaoParticipacao": "2\u00ba Suplente",
+           "CodigoParlamentar": "6359",
+           "NomeParlamentar": "Lourdinha Pereira"
+          }
+         ]
+        },
+        "Exercicios": {
+         "Exercicio": [
+          {
+           "CodigoExercicio": "3111",
+           "DataInicio": "2026-10-06"
+          },
+          {
+           "CodigoExercicio": "3057",
+           "DataInicio": "2024-02-21",
+           "DataFim": "2026-07-30",
+           "SiglaCausaAfastamento": "LCS",
+           "DescricaoCausaAfastamento": "Licen\u00e7a com convoca\u00e7\u00e3o de suplente (sup 120 dias)"
+          },
+          {
+           "CodigoExercicio": "3038",
+           "DataInicio": "2023-02-02",
+           "DataFim": "2024-01-31",
+           "SiglaCausaAfastamento": "RET",
+           "DescricaoCausaAfastamento": "Retorno do titular"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "IdentificacaoParlamentar": {
+      "CodigoParlamentar": "453",
+      "CodigoPublicoNaLegAtual": "921",
+      "NomeParlamentar": "Pedro Chaves",
+      "NomeCompletoParlamentar": "Pedro Pinheiro Chaves",
+      "SexoParlamentar": "Masculino",
+      "FormaTratamento": "Senador ",
+      "UrlFotoParlamentar": "http://www.senado.leg.br/senadores/img/fotos-oficiais/senador453.jpg",
+      "UrlPaginaParlamentar": "http://www25.senado.leg.br/web/senadores/senador/-/perfil/453",
+      "EmailParlamentar": "sen.pedrochaves@senado.leg.br",
+      "SiglaPartidoParlamentar": "MDB"
+     },
+     "Mandatos": {
+      "Mandato": [
+       {
+        "CodigoMandato": "538",
+        "UfParlamentar": "GO",
+        "PrimeiraLegislaturaDoMandato": {
+         "NumeroLegislatura": "56",
+         "DataInicio": "2019-02-01",
+         "DataFim": "2023-01-31"
+        },
+        "SegundaLegislaturaDoMandato": {
+         "NumeroLegislatura": "57",
+         "DataInicio": "2023-02-01",
+         "DataFim": "2027-01-31"
+        },
+        "DescricaoParticipacao": "1\u00ba Suplente",
+        "Titular": {
+         "DescricaoParticipacao": "Titular",
+         "CodigoParlamentar": "5899",
+         "NomeParlamentar": "Vanderlan Cardoso"
+        },
+        "Suplentes": {
+         "Suplente": [
+          {
+           "DescricaoParticipacao": "2\u00ba Suplente",
+           "CodigoParlamentar": "5912",
+           "NomeParlamentar": "Jader Melo"
+          }
+         ]
+        },
+        "Exercicios": {
+         "Exercicio": [
+          {
+           "CodigoExercicio": "3089",
+           "DataInicio": "2025-07-01",
+           "DataFim": "2025-10-29",
+           "SiglaCausaAfastamento": "RET",
+           "DescricaoCausaAfastamento": "Retorno do titular"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    },
+    {
+     "IdentificacaoParlamentar": {
+      "CodigoParlamentar": "5732",
+      "CodigoPublicoNaLegAtual": "844",
+      "NomeParlamentar": "Rodrigo Pacheco",
+      "NomeCompletoParlamentar": "Rodrigo Otavio Soares Pacheco",
+      "SexoParlamentar": "Masculino",
+      "FormaTratamento": "Senador ",
+      "UrlFotoParlamentar": "http://www.senado.leg.br/senadores/img/fotos-oficiais/senador5732.jpg",
+      "UrlPaginaParlamentar": "http://www25.senado.leg.br/web/senadores/senador/-/perfil/5732",
+      "EmailParlamentar": "sen.rodrigopacheco@senado.leg.br"
+     },
+     "Mandatos": {
+      "Mandato": [
+       {
+        "CodigoMandato": "562",
+        "UfParlamentar": "MG",
+        "PrimeiraLegislaturaDoMandato": {
+         "NumeroLegislatura": "56",
+         "DataInicio": "2019-02-01",
+         "DataFim": "2023-01-31"
+        },
+        "SegundaLegislaturaDoMandato": {
+         "NumeroLegislatura": "57",
+         "DataInicio": "2023-02-01",
+         "DataFim": "2027-01-31"
+        },
+        "DescricaoParticipacao": "Titular",
+        "Suplentes": {
+         "Suplente": [
+          {
+           "DescricaoParticipacao": "1\u00ba Suplente",
+           "CodigoParlamentar": "5257",
+           "NomeParlamentar": "Renzo Braz"
+          },
+          {
+           "DescricaoParticipacao": "2\u00ba Suplente",
+           "CodigoParlamentar": "5989",
+           "NomeParlamentar": "Ana Maria"
+          }
+         ]
+        },
+        "Exercicios": {
+         "Exercicio": [
+          {
+           "CodigoExercicio": "2931",
+           "DataInicio": "2019-02-01",
+           "DataFim": "2026-09-30",
+           "SiglaCausaAfastamento": "REN",
+           "DescricaoCausaAfastamento": "Ren\u00fancia"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ }
+}
