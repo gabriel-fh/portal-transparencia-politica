@@ -397,3 +397,150 @@ def membros_nomeados(bancada: str, nome_do_bloco: str) -> list[str]:
         raise ValueError(f"a abreviacao {bancada!r} tem leituras com quantidades diferentes de membros "
                          f"({sorted(quantidades)}) no bloco {nome_do_bloco!r}: nao escolho")
     return _unidades_do_nome(nome_do_bloco)[:next(iter(quantidades))]
+
+
+# ---------------------------------------------------------------------------------------------
+# Tarefa 10: eventos, presenca e proposicoes (autoria e tema).
+#
+# Medido em 2026-11-05, de 2001 a 2026, nos mesmos CSV em massa, utf-8-sig, ';', octet-stream. Os cinco
+# arquivos tem UM conjunto de colunas em todos os anos. `eventosPresencaDeputados` lista SO os presentes
+# (idEvento, idDeputado, dataHoraInicio): nao ha coluna nem linha de ausencia, e 25% dos eventos de 2025
+# (788 de 3225) nao tem nenhuma linha de presenca. `eventos` nao repete id e nao tem data vazia.
+# ---------------------------------------------------------------------------------------------
+URL_EVENTOS = "https://dadosabertos.camara.leg.br/arquivos/eventos/csv/eventos-{ano}.csv"
+URL_PRESENCA = "https://dadosabertos.camara.leg.br/arquivos/eventosPresencaDeputados/csv/eventosPresencaDeputados-{ano}.csv"
+URL_AUTORES = "https://dadosabertos.camara.leg.br/arquivos/proposicoesAutores/csv/proposicoesAutores-{ano}.csv"
+URL_PROPOSICOES = "https://dadosabertos.camara.leg.br/arquivos/proposicoes/csv/proposicoes-{ano}.csv"
+URL_TEMAS = "https://dadosabertos.camara.leg.br/arquivos/proposicoesTemas/csv/proposicoesTemas-{ano}.csv"
+
+COLUNAS_EVENTOS_ESPERADAS = frozenset({"id", "dataHoraInicio", "situacao", "descricao", "descricaoTipo"})
+COLUNAS_PRESENCA_ESPERADAS = frozenset({"idEvento", "idDeputado", "dataHoraInicio"})
+COLUNAS_PROPOSICOES_ESPERADAS = frozenset({"id", "siglaTipo", "numero", "ano", "ementa", "dataApresentacao"})
+COLUNAS_AUTORES_ESPERADAS = frozenset({"idProposicao", "idDeputadoAutor", "codTipoAutor", "tipoAutor", "nomeAutor",
+                                       "siglaPartidoAutor", "siglaUFAutor", "ordemAssinatura", "proponente"})
+COLUNAS_TEMAS_ESPERADAS = frozenset({"uriProposicao", "codTema", "tema", "relevancia"})
+
+# Menor contagem real de 2003 a 2026 (2026 em curso), medida em 2026-11-05: eventos 693 (2020, ano de
+# pandemia), presenca 63752 (2026), autores 21269 (2014), proposicoes 17401 (2014), temas 4093 (2014). Cada
+# piso fica entre 40% e 100% (exclusive) do menor valor medido e nao foi calibrado em fixture.
+MINIMO_EVENTOS_PRODUCAO = 500
+MINIMO_PRESENCA_PRODUCAO = 40_000
+MINIMO_AUTORES_PRODUCAO = 15_000
+MINIMO_PROPOSICOES_PRODUCAO = 12_000
+MINIMO_TEMAS_PRODUCAO = 3_000
+
+# Tipo de evento -> admite deliberacao. Os 40 nomes distintos de `/referencias/eventos/codTipoEvento` (41 codigos:
+# "Sessão Deliberativa" tem dois; medido em 2026-11-05; 37 nomes aparecem em 2001 a 2026 e 3 nao). A referencia so traz o nome: quais deliberam e leitura do
+# nome, e esta tabela e FECHADA, entao um tipo novo da fonte falha alto em vez de virar "nao deliberativo" em
+# silencio. "Audiencia Publica e Deliberacao" e as de depoimento com deliberacao admitem deliberar e contam
+# como deliberativas; "Sessao Nao Deliberativa ..." e "Reuniao de Instalacao e Eleicao" nao.
+TIPOS_DE_EVENTO: dict[str, bool] = {
+    "Sessão Deliberativa": True,
+    "Reunião Deliberativa": True,
+    "Audiência Pública e Deliberação": True,
+    "Tomada de Depoimento e Deliberação": True,
+    "Tom. Depoimento, Aud. Pública e Delib.": True,
+    "Sessão Não Deliberativa Solene": False,
+    "Sessão Não Deliberativa de Debates": False,
+    "Trabalho de Comissões": False,
+    "Audiência Pública": False,
+    "Tomada de Depoimento": False,
+    "Tomada de Depoimento e Audiência Pública": False,
+    "Seminário": False,
+    "Mesa Redonda": False,
+    "Reunião de Debate": False,
+    "Visita Técnica": False,
+    "Visita Oficial": False,
+    "Painel": False,
+    "Simpósio": False,
+    "Sessão Preparatória - Posse": False,
+    "Sessão Preparatória - Eleição": False,
+    "Reunião de Instalação e Eleição": False,
+    "Reunião de Instalação": False,
+    "Reunião de Eleição": False,
+    "Comissão Geral": False,
+    "Debate": False,
+    "Outro Evento": False,
+    "Diligência": False,
+    "Sessão de Eleição": False,
+    "Palestra": False,
+    "Conferência": False,
+    "Ato Solene de Instalação": False,
+    "Reunião": False,
+    "Sessão Solene": False,
+    "Sessão de Debates": False,
+    "Teste do Painel Eletrônico": False,
+    "Reunião Técnica": False,
+    "Reunião de Comparecimento de Ministro(a)": False,
+    "Evento Técnico": False,
+    "Homenagem": False,
+    "Prévia Ordem do Dia": False,
+}
+
+
+def recurso_eventos(ano: int) -> str:
+    return f"eventos_{ano}"
+
+
+def recurso_presenca(ano: int) -> str:
+    return f"presenca_{ano}"
+
+
+def recurso_proposicoes(ano: int) -> str:
+    return f"proposicoes_{ano}"
+
+
+def recurso_autores(ano: int) -> str:
+    return f"autores_{ano}"
+
+
+def recurso_temas(ano: int) -> str:
+    return f"temas_{ano}"
+
+
+def validar_eventos(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_EVENTOS_PRODUCAO) -> None:
+    _validar_csv(df, COLUNAS_EVENTOS_ESPERADAS, "eventos", minimo_linhas)
+    _exigir_sem_repeticao(df, ["id"], "eventos")
+
+
+def validar_presenca(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_PRESENCA_PRODUCAO) -> None:
+    """Uma pessoa registra presenca uma vez por evento (0 repetidos em 2001 a 2026)."""
+    _validar_csv(df, COLUNAS_PRESENCA_ESPERADAS, "presenca", minimo_linhas)
+    _exigir_sem_repeticao(df, ["idEvento", "idDeputado"], "presenca")
+
+
+def validar_proposicoes(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_PROPOSICOES_PRODUCAO) -> None:
+    _validar_csv(df, COLUNAS_PROPOSICOES_ESPERADAS, "proposicoes", minimo_linhas)
+    _exigir_sem_repeticao(df, ["id"], "proposicoes")
+
+
+def validar_autores(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_AUTORES_PRODUCAO) -> None:
+    """`ordemAssinatura` e unico por proposicao. O mesmo deputado pode repetir (com ordens diferentes): a carga consolida."""
+    _validar_csv(df, COLUNAS_AUTORES_ESPERADAS, "autores", minimo_linhas)
+    _exigir_sem_repeticao(df, ["idProposicao", "ordemAssinatura"], "autores")
+
+
+def validar_temas(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_TEMAS_PRODUCAO) -> None:
+    _validar_csv(df, COLUNAS_TEMAS_ESPERADAS, "temas", minimo_linhas)
+    # (proposicao, tema, relevancia): a mesma proposicao e tema com duas relevancias existe na fonte (2006)
+    _exigir_sem_repeticao(df, ["uriProposicao", "codTema", "relevancia"], "temas")
+
+
+def coletar_eventos(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_EVENTOS_PRODUCAO) -> int:
+    return _coletar_anual(conn, cliente, URL_EVENTOS, ano, recurso_eventos(ano), validar_eventos, minimo_linhas)
+
+
+def coletar_presenca(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_PRESENCA_PRODUCAO) -> int:
+    return _coletar_anual(conn, cliente, URL_PRESENCA, ano, recurso_presenca(ano), validar_presenca, minimo_linhas)
+
+
+def coletar_proposicoes(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_PROPOSICOES_PRODUCAO) -> int:
+    return _coletar_anual(conn, cliente, URL_PROPOSICOES, ano, recurso_proposicoes(ano), validar_proposicoes, minimo_linhas)
+
+
+def coletar_autores(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_AUTORES_PRODUCAO) -> int:
+    return _coletar_anual(conn, cliente, URL_AUTORES, ano, recurso_autores(ano), validar_autores, minimo_linhas)
+
+
+def coletar_temas(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_TEMAS_PRODUCAO) -> int:
+    return _coletar_anual(conn, cliente, URL_TEMAS, ano, recurso_temas(ano), validar_temas, minimo_linhas)
