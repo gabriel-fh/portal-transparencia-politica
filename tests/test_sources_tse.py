@@ -446,3 +446,17 @@ def test_recarga_sem_nascimento_preserva_o_ja_conhecido(banco, tmp_raw, zip_amos
     # e a mesma coleta duas vezes tambem mantem
     load.carregar_tse_candidatos(banco, cid2)
     assert dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall()) == antes
+
+
+def test_data_com_ano_de_dois_digitos_ou_fora_da_faixa_falha_alto(banco, tmp_raw, zip_amostra):
+    # Ruling 73: to_date("%d/%m/%Y") aceita '01/02/90' como 0090-02-01 sem erro. Sem a faixa, um formato
+    # novo colapsaria a taxa de aceite com CI verde.
+    base = tse.parse_candidatos(zip_amostra).head(3)
+    for ruim in ("01/02/90", "29/09/0057", "01/01/1850", "01/01/2020"):   # o ultimo: 6 anos em 2026
+        df = base.with_columns(DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim]))
+        with pytest.raises(ValueError, match="implausivel"):
+            load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+    limite = base.with_columns(DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
+    load.carregar_tse_candidatos(banco, _gravar(banco, limite))
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 3

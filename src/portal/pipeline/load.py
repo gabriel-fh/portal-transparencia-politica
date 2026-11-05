@@ -90,6 +90,10 @@ def _sentinela_para_nulo(coluna: str) -> pl.Expr:
     return pl.when((texto == "") | texto.is_in(list(tse.SENTINELAS))).then(None).otherwise(texto)
 
 
+ANO_NASCIMENTO_MINIMO = 1900
+IDADE_MINIMA_CANDIDATO = 16
+
+
 def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sg_ue, sq_candidato).
 
@@ -121,6 +125,20 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         # novo falha alto em vez de virar NULL, e NULL aqui fecha o portao da identidade em silencio
         nascimento=_sentinela_para_nulo("DT_NASCIMENTO").str.to_date("%d/%m/%Y"),
     )
+    # Ruling 73: to_date aceita '01/02/90' como ano 0090 sem reclamar. Um formato novo de ano com dois
+    # digitos colapsaria a taxa de aceite em silencio, entao o ano de nascimento tem faixa. Piso 1900
+    # (126 anos em 2026: nenhum candidato) e teto ano da eleicao menos 16 (margem de dois anos sobre
+    # os 18 do minimo legal para vereador). Nao foi calibrada na fixture: pega ano truncado e invertido.
+    inplausivel = df.filter(
+        pl.col("nascimento").is_not_null()
+        & ((pl.col("nascimento").dt.year() < ANO_NASCIMENTO_MINIMO)
+           | (pl.col("nascimento").dt.year() > pl.col("ano") - IDADE_MINIMA_CANDIDATO))
+    )
+    if inplausivel.height:
+        raise ValueError(
+            f"DT_NASCIMENTO com ano implausivel em {inplausivel.height} candidaturas; exemplo: "
+            f"{inplausivel['nascimento'][0]} (ano da eleicao {inplausivel['ano'][0]}). Formato novo de data?"
+        )
     obrigatorias = ["ano", "cargo", "sq_candidato"]
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
     if vazias:

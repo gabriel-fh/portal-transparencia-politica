@@ -264,7 +264,7 @@ def test_confianca_fora_de_0_a_1_e_recusada(banco):
     cid = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
     pid = banco.execute(
         "insert into pessoa (nome_civil, coleta_id) values ('A', %s) returning id", (cid,)).fetchone()[0]
-    ins = "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "           "values (%s, 'camara', %s, %s, 'humano', %s)"
+    ins = "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "           "values (%s, 'tcu', %s, %s, 'humano', %s)"
     banco.execute(ins, (pid, "1", 1, cid))
     banco.execute(ins, (pid, "2", 0, cid))
     for i, valor in enumerate((1.5, -0.1)):

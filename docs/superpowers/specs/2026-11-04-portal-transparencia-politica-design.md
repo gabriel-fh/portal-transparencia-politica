@@ -393,10 +393,10 @@ nascimento em `deputados.csv` contra os 7.803 candidatos a deputado federal de 2
 |---|---|
 | CPF preenchido no TSE | 100% das 2.630 candidaturas de SP em 2026, nos 7 cargos, zero sentinela (reconferido em 2026-11-05 lendo só `consulta_cand_2026_SP.csv`). Os 1.132 que esta linha citava eram só os de deputado federal em SP, não o total do estado: o percentual estava certo e o denominador, errado |
 | Candidatos por deputado dentro do bloqueio | 2,66 em média |
-| Aceite automático, score maior ou igual a 0,95 | 503 de 648, ou 77,6% |
-| Destes, com data de nascimento exatamente igual | 503, ou 100% |
+| Aceite automático, score maior ou igual a 0,95 | 504 de 648, ou 77,8% (reconferido em 2026-11-05; a primeira medição, de 2026-11-04, deu 503) |
+| Destes, com data de nascimento exatamente igual | 504, ou 100% |
 | Aceites automáticos **sem** confirmação de data | 0 |
-| Fila de revisão humana | 57, ou 8,8% |
+| Fila de revisão humana, mais rejeição por score baixo | 31 na fila (4,8%) e 25 rejeitados (3,9%), 8,7% juntos |
 | Sem nenhum candidato no bloqueio | 88, ou 13,6% |
 
 Leitura dos resultados:

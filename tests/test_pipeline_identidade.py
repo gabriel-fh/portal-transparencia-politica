@@ -62,12 +62,12 @@ def base_camara_e_tse2026(banco, tmp_raw, amostra_camara, zip_amostra):
     return banco
 
 
-def _coleta(conn) -> int:
-    return db.registrar_coleta(conn, "x", "y", "u", "p", "ok", 0, None)
+def _coleta(conn, fonte: str = "x") -> int:
+    return db.registrar_coleta(conn, fonte, "y", "u", "p", "ok", 0, None)
 
 
 def _pessoa(conn, nome, nasc, id_externo, sistema="camara") -> int:
-    cid = _coleta(conn)
+    cid = _coleta(conn, "camara_teste")
     pid = conn.execute("insert into pessoa (nome_civil, nascimento, coleta_id) values (%s, %s, %s) returning id",
                        (nome, nasc, cid)).fetchone()[0]
     conn.execute("insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
@@ -79,7 +79,7 @@ def _candidatura(conn, nome, nasc, sq, *, ano=2026, cargo="DEPUTADO FEDERAL", uf
     return conn.execute(
         "insert into candidatura (ano, turno, cargo, uf, sg_ue, sq_candidato, nome_civil, nascimento, coleta_id) "
         "values (%s, 1, %s, %s, %s, %s, %s, %s, %s) returning id",
-        (ano, cargo, uf, uf, sq, nome, nasc, _coleta(conn))).fetchone()[0]
+        (ano, cargo, uf, uf, sq, nome, nasc, _coleta(conn, "tse_teste"))).fetchone()[0]
 
 
 def _ids_tse(conn):
@@ -103,7 +103,6 @@ def test_todo_registro_cai_em_exatamente_um_balde(base_camara_e_tse2026):
     assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos == total
     # o desfecho de cada deputado foi decidido na construcao da base, nao pelo resolver (ver a fixture)
     assert (r.aceites, r.fila, r.rejeicoes, r.sem_candidato, r.ja_decididos) == (40, 5, 0, 5, 0)
-    assert r.aceites / total >= 0.70
 
 
 def test_todo_aceite_tem_data_de_nascimento_igual(base_camara_e_tse2026):
@@ -182,7 +181,7 @@ def test_controle_positivo_data_igual_aceita_e_grava_a_proveniencia(banco):
     cand = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
     r = identidade.resolver(banco, "camara", 2026)
     assert (r.aceites, r.fila, r.rejeicoes, r.sem_candidato) == (1, 0, 0, 0)
-    assert _ids_tse(banco) == [("2026:S1", pid, "nome_nascimento", None, cand)]
+    assert _ids_tse(banco) == [("2026:1:SP:S1", pid, "nome_nascimento", None, cand)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == pid
     assert _fila(banco) == []
     confianca, coleta = banco.execute("select confianca, coleta_id from pessoa_identificador "
@@ -195,6 +194,7 @@ def test_candidatura_de_outro_cargo_ou_outro_ano_nao_e_candidata(banco):
     _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1", cargo="DEPUTADO ESTADUAL")
     _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S2", ano=2022)
+    _candidatura(banco, "ABCD EFGH", date(1999, 9, 9), "S3")   # o cargo existe no ano, mas nao e este nome
     r = identidade.resolver(banco, "camara", 2026)
     assert (r.aceites, r.fila, r.sem_candidato) == (0, 0, 1)
 
@@ -266,20 +266,22 @@ def _homonimo_na_fila(conn):
 def test_aprovar_grava_o_identificador_humano_e_a_candidatura(banco):
     pid, cand, fila_id = _homonimo_na_fila(banco)
     identidade.aprovar(banco, fila_id=fila_id, candidatura_id=cand, revisor="gabriel")
-    assert _ids_tse(banco) == [("2026:S1", pid, "humano", "gabriel", cand)]
+    assert _ids_tse(banco) == [("2026:1:SP:S1", pid, "humano", "gabriel", cand)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == pid
     estado, revisor, revisado = banco.execute(
         "select estado, revisor, revisado_em is not null from fila_identidade").fetchone()
     assert (estado, revisor, revisado) == ("aprovado", "gabriel", True)
 
 
-def test_humano_pode_escolher_outra_candidatura_que_a_proposta(banco):
-    pid, c1, fila_id = _homonimo_na_fila(banco)
+def test_aprovar_outra_candidatura_que_a_do_item_e_recusado(banco):
+    # Ruling 71: o item da fila JA e o par; um id errado por um numa lista velha de UI nao publica nada
+    _, c1, fila_id = _homonimo_na_fila(banco)
     c2 = _candidatura(banco, "JOSE C DA SILVA", date(1975, 3, 3), "S2")
-    identidade.aprovar(banco, fila_id=fila_id, candidatura_id=c2, revisor="gabriel")
-    assert _ids_tse(banco) == [("2026:S2", pid, "humano", "gabriel", c2)]
-    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
-    assert banco.execute("select candidatura_id from fila_identidade").fetchone()[0] == c2
+    with pytest.raises(ValueError, match="nao e a do item"):
+        identidade.aprovar(banco, fila_id=fila_id, candidatura_id=c2, revisor="gabriel")
+    assert _ids_tse(banco) == []
+    assert banco.execute("select estado, candidatura_id from fila_identidade").fetchone() == ("pendente", c1)
+    assert banco.execute("select count(*) from identidade_decisao").fetchone()[0] == 0
 
 
 def test_decisao_humana_vence_um_aceite_que_o_algoritmo_faria_depois(banco):
@@ -290,7 +292,7 @@ def test_decisao_humana_vence_um_aceite_que_o_algoritmo_faria_depois(banco):
     c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S2")
     r = identidade.resolver(banco, "camara", 2026)
     assert (r.aceites, r.ja_decididos) == (0, 1)
-    assert _ids_tse(banco) == [("2026:S1", pid, "humano", "gabriel", c1)]
+    assert _ids_tse(banco) == [("2026:1:SP:S1", pid, "humano", "gabriel", c1)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c2,)).fetchone()[0] is None
 
 
@@ -303,7 +305,7 @@ def test_aceite_do_algoritmo_nao_toma_a_candidatura_que_um_humano_deu_a_outra_pe
     _pessoa(banco, "JOSE CARLOS DA SILVA", date(1990, 9, 9), "200")
     r = identidade.resolver(banco, "camara", 2026)
     assert (r.aceites, r.fila, r.ja_decididos) == (0, 1, 1)
-    assert _ids_tse(banco) == [("2026:S1", q, "humano", "gabriel", c1)]
+    assert _ids_tse(banco) == [("2026:1:SP:S1", q, "humano", "gabriel", c1)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == q
 
 
@@ -312,6 +314,8 @@ def test_reprovar_fecha_o_par_e_ele_nao_volta_para_a_fila(banco):
     identidade.reprovar(banco, fila_id=fila_id, revisor="gabriel")
     r = identidade.resolver(banco, "camara", 2026)
     assert (r.fila, r.aceites) == (0, 0)
+    # sem candidato por decisao humana: balde proprio, nao "sem candidato"
+    assert (r.reprovados, r.sem_candidato) == (1, 0)
     assert [(f[3], f[5]) for f in _fila(banco)] == [(cand, "reprovado")]
     assert _ids_tse(banco) == []
     assert banco.execute("select revisor from fila_identidade").fetchone()[0] == "gabriel"
@@ -396,19 +400,208 @@ def test_soma_dos_baldes_fecha_na_segunda_rodada_com_decisao_humana(base_camara_
     assert (r2.aceites, r2.fila, r2.sem_candidato) == (40, 4, 5)
 
 
-def test_aceite_antigo_nao_e_rebaixado_nem_reatribuido_quando_a_fonte_muda(banco):
-    # P foi aceita em C1. O TSE republica C1 com outra data e aparece Q, identica a P, com essa data.
-    # A candidatura nao pode passar silenciosamente de P para Q, e o aceite de P nao e desfeito.
+def test_aceite_que_perdeu_a_data_e_rebaixado_e_a_candidatura_nao_e_reatribuida(banco):
+    # Ruling 70. P foi aceita em C1. O TSE republica C1 com outra data (mesmo ano) e aparece Q, identica
+    # a P, com a data nova. P perde a confirmacao: decisao e identificador viram `perdida`, o par volta
+    # para a fila, a ligacao NAO e apagada. Q nao toma a candidatura de P em silencio: vai para a fila.
     p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
     assert identidade.resolver(banco, "camara", 2026).aceites == 1
-    antes = _ids_tse(banco)
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
     _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "101")
     r = identidade.resolver(banco, "camara", 2026)
     assert r.aceites == 0 and r.fila == 2   # P: data agora diverge; Q: candidatura ja e de P
-    assert _ids_tse(banco) == antes == [("2026:S1", p, "nome_nascimento", None, c1)]
+    assert banco.execute("select estado, metodo from identidade_decisao where id_externo = '100'").fetchone() == ("perdida", "nome_nascimento")
+    assert _ids_tse(banco) == [("2026:1:SP:S1", p, "nome_nascimento_perdida", None, c1)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == p
+    assert sorted(f[2] for f in _fila(banco)) == ["100", "101"]
+    # e a auditoria de aceites ativos nao enxerga nenhum com data divergente
+    assert _aceites_ativos_divergentes(banco) == 0
+
+
+def test_aceite_perdido_sem_par_ainda_abre_item_na_fila(banco):
+    # a data da candidatura muda para outro ANO: o bloqueio nem acha o par. Sem o item de fila o aceite
+    # antigo sumiria sem humano ver. O registro conta como fila, nao como sem candidato.
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.fila, r.sem_candidato) == (0, 1, 0)
+    (item,) = _fila(banco)
+    assert (item[2], item[3], item[5]) == ("100", c1, "pendente")
+    assert "perdido" in banco.execute("select motivo from fila_identidade").fetchone()[0]
+    assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "perdida"
+
+
+def test_aceite_perdido_e_recuperado_quando_a_data_volta(banco):
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 1, 1), c1))
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.fila) == (1, 0) and _fila(banco) == []
+    assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "ativa"
+    assert _ids_tse(banco)[0][2] == "nome_nascimento"
+
+
+def _aceites_ativos_divergentes(conn) -> int:
+    return conn.execute(
+        "select count(*) from identidade_decisao d join candidatura ca on ca.id = d.candidatura_id "
+        "join pessoa p on p.id = d.pessoa_id where d.metodo = 'nome_nascimento' and d.estado = 'ativa' "
+        "and p.nascimento is distinct from ca.nascimento").fetchone()[0]
+
+
+def test_auditoria_cobre_todas_as_eleicoes_e_nao_so_a_primeira_de_cada_pessoa(banco):
+    # Ruling 69. Duas eleicoes, UM identificador, DUAS decisoes. O cenario do revisor: depois o TSE
+    # corrige a data de 2026. A consulta antiga (por pessoa_identificador) daria 0 divergentes.
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "A1", ano=2022)
+    c26 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "B1", ano=2026)
+    identidade.resolver(banco, "camara", 2022)
+    identidade.resolver(banco, "camara", 2026)
+    assert len(_ids_tse(banco)) == 1
+    assert banco.execute("select count(*) from identidade_decisao where estado = 'ativa'").fetchone()[0] == 2
+    assert _aceites_ativos_divergentes(banco) == 0
+    # antes da rodada de reavaliacao, a decisao de 2026 e uma atribuicao errada publicada: a auditoria a ve
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c26))
+    assert _aceites_ativos_divergentes(banco) == 1
+    antiga = banco.execute(
+        "select count(*) from pessoa_identificador pi join candidatura ca on ca.id = pi.candidatura_id "
+        "join pessoa p on p.id = pi.pessoa_id where pi.metodo = 'nome_nascimento' "
+        "and p.nascimento is distinct from ca.nascimento").fetchone()[0]
+    assert antiga == 0   # o que a consulta por identificador nao enxergava
+    identidade.resolver(banco, "camara", 2026)
+    assert _aceites_ativos_divergentes(banco) == 0   # a rodada rebaixou
+    assert banco.execute("select estado from identidade_decisao d join candidatura c on c.id = d.candidatura_id "
+                         "where c.ano = 2026").fetchone()[0] == "perdida"
+
+
+def test_decisao_guarda_as_duas_coletas(banco):
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    cand = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    d = banco.execute("select pessoa_id, candidatura_id, metodo, estado, coleta_id, coleta_registro_id "
+                      "from identidade_decisao").fetchone()
+    coleta_cand = banco.execute("select coleta_id from candidatura where id = %s", (cand,)).fetchone()[0]
+    coleta_pessoa = banco.execute("select coleta_id from pessoa where id = %s", (pid,)).fetchone()[0]
+    assert coleta_cand != coleta_pessoa   # fontes diferentes: o teste distingue os dois lados
+    assert d == (pid, cand, "nome_nascimento", "ativa", coleta_cand, coleta_pessoa)
+
+
+def test_aceite_com_score_entre_095_e_1_grava_a_confianca_arredondada(banco):
+    # a faixa onde o falso positivo nasce (nome quase igual com data igual) e onde `>= 0.95` e
+    # satisfeito pelo 1,0 degenerado. Medido: pontuar("ANA PAULA MENDES", "ANA PAULA MENDEZ", d, d) = 0,98125
+    _pessoa(banco, "ANA PAULA MENDES", date(1980, 3, 3), "100")
+    _candidatura(banco, "ANA PAULA MENDEZ", date(1980, 3, 3), "S1")
+    r = identidade.resolver(banco, "camara", 2026)
+    assert r.aceites == 1
+    score, confianca = banco.execute("select score, confianca from identidade_decisao").fetchone()
+    assert 0.95 < float(score) < 1.0
+    assert float(score) == pytest.approx(0.98125, abs=1e-4)
+    assert float(confianca) == 0.981   # round(0.98125, 3), literal medido
+    assert float(banco.execute("select confianca from pessoa_identificador where sistema = 'tse'").fetchone()[0]) == 0.981
+
+
+# ------------------------------------------------------------------ aprovar: ultima barreira
+
+def test_aprovar_nao_reescreve_o_identificador_de_outra_eleicao(banco):
+    # achado 4: a pessoa tem 2022:A1 aceito; o humano aprova um item de 2026. O identificador fica,
+    # a proveniencia de 2022 nao some, e a decisao de 2026 entra em identidade_decisao.
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c22 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "A1", ano=2022)
+    identidade.resolver(banco, "camara", 2022)
+    c26 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 5, 5), "B1", ano=2026)
+    identidade.resolver(banco, "camara", 2026)
+    (fila_id,) = banco.execute("select id from fila_identidade").fetchone()
+    identidade.aprovar(banco, fila_id=fila_id, candidatura_id=c26, revisor="gabriel")
+    assert _ids_tse(banco) == [("2022:1:SP:A1", pid, "nome_nascimento", None, c22)]
+    assert banco.execute("select count(*) from identidade_decisao").fetchone()[0] == 2
+    assert banco.execute("select metodo, revisor from identidade_decisao where candidatura_id = %s",
+                         (c26,)).fetchone() == ("humano", "gabriel")
+    assert banco.execute("select candidatura_id, estado from fila_identidade").fetchone() == (c26, "aprovado")
+    score = banco.execute("select score from identidade_decisao where candidatura_id = %s", (c26,)).fetchone()[0]
+    assert float(score) >= 0.95   # o score do item, nao um valor inventado
+
+
+def test_aprovar_recusa_candidatura_de_outro_cargo(banco):
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    prefeito = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "Z9", ano=2024, cargo="PREFEITO", uf="MG")
+    fila_id = banco.execute(
+        "insert into fila_identidade (sistema, id_externo, candidatura_id, score, motivo, coleta_id) "
+        "select 'camara', '100', id, 1, 'x', coleta_id from candidatura where id = %s returning id",
+        (prefeito,)).fetchone()[0]
+    with pytest.raises(ValueError, match="PREFEITO"):
+        identidade.aprovar(banco, fila_id=fila_id, candidatura_id=prefeito, revisor="gabriel")
+    assert _ids_tse(banco) == []
+
+
+def test_aprovar_registro_que_sumiu_falha_claro(banco):
+    _, cand, fila_id = _homonimo_na_fila(banco)
+    banco.execute("delete from pessoa_identificador where sistema = 'camara'")
+    with pytest.raises(LookupError, match="registro"):
+        identidade.aprovar(banco, fila_id=fila_id, candidatura_id=cand, revisor="gabriel")
+
+
+# ------------------------------------------------------------------ escopo, poda e validacao
+
+def test_escopo_nao_apaga_a_fila_de_quem_esta_fora_dele(base_camara_e_tse2026):
+    # Ruling 68: a fila e populada por uma rodada COMPLETA, depois roda-se um escopo pequeno
+    conn = base_camara_e_tse2026
+    identidade.resolver(conn, "camara", 2026)
+    antes = _fila(conn)
+    assert len(antes) == 5
+    dentro = antes[0][2]
+    r = identidade.resolver(conn, "camara", 2026, escopo=[dentro])
+    assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos + r.reprovados == 1
+    assert _fila(conn) == antes   # os 5 itens, com os mesmos ids
+
+
+def test_escopo_invalido_falha_alto(banco):
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    for ruim in ([100], ["nao-existe"], []):
+        with pytest.raises(ValueError, match="escopo"):
+            identidade.resolver(banco, "camara", 2026, escopo=ruim)
+    assert _ids_tse(banco) == []   # nada foi escrito
+
+
+def test_cargo_e_comparado_sem_diferenca_de_caixa_e_ausencia_total_falha_alto(banco):
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1", cargo="Deputado Federal ")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    with pytest.raises(ValueError, match="nenhuma candidatura"):
+        identidade.resolver(banco, "senado", 2026)   # ha candidatura em 2026, mas nenhuma de SENADOR
+    with pytest.raises(ValueError, match="nenhuma candidatura"):
+        identidade.resolver(banco, "camara", 2024)
+
+
+def test_identificador_distingue_turno_e_unidade_eleitoral(banco):
+    # achado 10: o SQ colide entre unidades eleitorais (91 pares medidos em 2012)
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _pessoa(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "200")
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "777", uf="SP")
+    _candidatura(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "777", uf="RJ")   # mesmo SQ, outra UE
+    assert identidade.resolver(banco, "camara", 2026).aceites == 2
+    assert [i[0] for i in _ids_tse(banco)] == ["2026:1:RJ:777", "2026:1:SP:777"]
+
+
+def test_indice_do_banco_impede_dois_identificadores_do_mesmo_sistema_por_pessoa(banco):
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    cid = _coleta(banco)
+    ins = ("insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
+           "values (%s, %s, %s, 1, 'humano', %s)")
+    with pytest.raises(psycopg.errors.UniqueViolation):   # a pessoa ja tem o seu 'camara'
+        with banco.transaction():
+            banco.execute(ins, (pid, "camara", "b", cid))
+    banco.execute(ins, (pid, "tse", "a", cid))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute(ins, (pid, "tse", "b", cid))
+    banco.execute(ins, (pid, "tcu", "x", cid))   # fora dos tres sistemas, varios sao legitimos
+    banco.execute(ins, (pid, "tcu", "y", cid))
 
 
 # ------------------------------------------------------------------ idempotencia e fronteiras
@@ -468,7 +661,7 @@ RAW_REAL = os.environ.get("PORTAL_RAW_REAL")
 
 
 @pytest.mark.skipif(not RAW_REAL, reason=(
-    "NAO VERIFICADO: o piso de 70% de aceite (77,8% medido, 504 de 648 deputados da legislatura 57 contra o "
+    "NAO VERIFICADO: o piso de 70% de aceite (77,8% medido em 2026-11-05, 504 de 648 deputados da legislatura 57 contra o "
     "TSE 2026 real) e o numero principal da Tarefa 8 e so e checado com a camada bruta real. Para verificar: "
     "PORTAL_RAW_REAL=<pasta raw/ com camara_arquivos/deputados e tse_cdn/consulta_cand_2026 coletados> "
     "pytest tests/test_pipeline_identidade.py -k piso_de_aceite -rs"))
@@ -493,7 +686,7 @@ def test_piso_de_aceite_na_fonte_real(banco, tmp_path):
     total = leg57.height
     assert total == 648
     assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos == total
-    assert r.aceites / total >= 0.70, f"aceite caiu para {r.aceites / total:.1%}, medido foi 77,6%"
+    assert r.aceites / total >= 0.70, f"aceite caiu para {r.aceites / total:.1%}, medido foi 77,8% em 2026-11-05"
     divergentes = banco.execute(
         "select count(*) from pessoa_identificador pi join candidatura ca on ca.id = pi.candidatura_id "
         "join pessoa p on p.id = pi.pessoa_id where pi.metodo = 'nome_nascimento' "
