@@ -221,7 +221,8 @@ mandato (
   inicio          date not null,
   fim             date,
   condicao        text,           -- 'titular' | 'suplente' | 'substituto'
-  coleta_id       bigint not null references coleta(id)
+  coleta_id       bigint not null references coleta(id),
+  unique nulls not distinct (pessoa_id, cargo, inicio)
 )
 
 candidatura (
@@ -238,7 +239,7 @@ candidatura (
   situacao_cand   text,    -- deferido | indeferido | inelegivel | ...
   situacao_turno  text,    -- eleito | nao eleito | suplente | ...
   coleta_id       bigint not null references coleta(id),
-  unique (ano, sq_candidato)
+  unique nulls not distinct (ano, turno, sq_candidato)
 )
 
 filiacao (
@@ -246,7 +247,8 @@ filiacao (
   partido         text not null,
   inicio          date,
   fim             date,
-  coleta_id       bigint not null references coleta(id)
+  coleta_id       bigint not null references coleta(id),
+  unique nulls not distinct (pessoa_id, partido, inicio)
 )
 ```
 

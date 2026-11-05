@@ -5,6 +5,7 @@ funciona. Quem quiser acessar por nome de coluna abre o proprio cursor:
 `conn.cursor(row_factory=psycopg.rows.dict_row)`.
 """
 import os
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -158,3 +159,24 @@ def congelar_data(monkeypatch):
         monkeypatch.setattr(raw, "agora", lambda: instante)
 
     return _congelar
+
+
+@pytest.fixture
+def bloquear_rede(monkeypatch):
+    """Faz qualquer abertura de socket levantar erro: prova que a transformacao roda sem rede.
+
+    O psycopg fala com o Postgres pela libpq (C), fora do modulo `socket` do Python, entao o banco
+    continua acessivel; ja httpx e qualquer chamada HTTP falham.
+    """
+
+    class SocketBloqueado:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("rede bloqueada neste teste: socket aberto")
+
+    monkeypatch.setattr(socket, "socket", SocketBloqueado)
+
+
+@pytest.fixture
+def amostra_camara() -> bytes:
+    """Bytes das 50 primeiras linhas reais de deputados.csv (utf-8-sig, separador ';')."""
+    return (Path(__file__).resolve().parent / "fixtures" / "camara_deputados_amostra.csv").read_bytes()
