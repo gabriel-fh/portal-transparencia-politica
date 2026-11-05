@@ -213,9 +213,12 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     # Ruling 81: QUEM JA TEM DECISAO para esta candidatura, em qualquer estado que afirme um par
     # (`ativa` ou `perdida`). E esta a guarda de "candidatura ja atribuida a outra pessoa", e nao o
     # identificador 'tse' da chave, que so existe para a PRIMEIRA eleicao de cada pessoa (regra de um
-    # identificador por pessoa) e por isso nao cobria o caso comum, o do reeleito. `recusada` fica
-    # FORA de proposito: ela e o humano dizendo que aquele par esta errado, logo nao e razao para
-    # barrar outra pessoa.
+    # identificador por pessoa) e por isso nao cobria o caso comum, o do reeleito.
+    #
+    # `recusada` fica FORA desta lista de proposito, e a ausencia nao e esquecimento: recusa e o humano
+    # dizendo "estas duas NAO sao a mesma pessoa", entao ela nao pode ser razao para barrar OUTRA
+    # pessoa de tomar aquela candidatura. Incluir `recusada` prenderia a candidatura para sempre, e
+    # prenderia justamente no caso em que um humano ja disse qual era o erro.
     pessoas_com_decisao: dict[int, set[int]] = {}
     for cid_dec, pessoa_dec in conn.execute(
         "select d.candidatura_id, d.pessoa_id from identidade_decisao d "
@@ -437,6 +440,20 @@ def _exigir_revisor(revisor: str) -> str:
     return revisor.strip()
 
 
+def _exigir_decisao_gravada(linhas: int, sistema: str, id_externo: str, candidatura_id: int, revisor: str) -> None:
+    """A guarda de `revisor` do upsert filtrou a escrita: o par ja tem decisao de outro humano.
+
+    So acontece por item forjado (o pipeline nunca deixa item `pendente` em par decidido, porque
+    `decididos` o exclui de `casar`), e e exatamente por isso que precisa falhar alto: a decisao de um
+    humano nunca e sobrescrita, e "nao alcancavel hoje" ja deixou de ser verdade duas vezes nesta
+    tarefa, nas duas por causa de um conserto (Rulings 71 e 78).
+    """
+    if linhas != 1:
+        raise ValueError(
+            f"par {sistema}:{id_externo} / candidatura {candidatura_id} ja tem decisao de outro revisor: "
+            f"decisao humana nao e sobrescrita, nem por {revisor!r}")
+
+
 def _item_pendente(conn, fila_id: int) -> tuple[str, str, int, float]:
     linha = conn.execute(
         "select sistema, id_externo, candidatura_id, score, estado from fila_identidade where id = %s for update",
@@ -523,15 +540,20 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
             (SISTEMA_TSE, chave)).fetchone()
         if dono_chave is not None and dono_chave[0] != pessoa_id:
             raise ValueError(f"identificador tse {chave} ja pertence a outra pessoa ({dono_chave[0]})")
-        conn.execute(
+        gravada = conn.execute(
             "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, confianca, "
             "score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
             "values (%s, %s, %s, %s, 'humano', 'ativa', 1, %s, %s, now(), now(), %s, %s) "
             "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
             "metodo = 'humano', estado = 'ativa', confianca = 1, score = excluded.score, revisor = excluded.revisor, "
             "revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
-            "coleta_registro_id = excluded.coleta_registro_id",
+            "coleta_registro_id = excluded.coleta_registro_id "
+            # Ruling 83: decisao de OUTRO humano nunca e sobrescrita, nem por este caminho. O mesmo
+            # revisor pode corrigir a propria. Sem o `rowcount` abaixo a clausula calaria em vez de
+            # recusar, e o item e a ligacao seriam escritos sem decisao nova.
+            "where identidade_decisao.revisor is null or identidade_decisao.revisor = excluded.revisor",
             (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, coleta_cand, coleta_registro))
+        _exigir_decisao_gravada(gravada.rowcount, sistema, id_externo, candidatura_id, revisor)
         existente = conn.execute(
             "select id_externo, revisor from pessoa_identificador where sistema = %s and pessoa_id = %s",
             (SISTEMA_TSE, pessoa_id)).fetchone()
@@ -575,6 +597,11 @@ def reprovar(conn, fila_id: int, revisor: str) -> None:
 
     `recusada` tambem distingue o que `perdida` nao distinguia: rebaixada esperando revisao contra
     rebaixada e recusada por humano.
+
+    SEM piso de score, ao contrario de `aprovar`, e a assimetria e deliberada: nao a "conserte"
+    achando que foi esquecimento. Recusar um item forjado nao publica nada, so grava uma recusa, entao
+    o pior caso e sujeira na tabela; aprovar um item forjado publica atribuicao de identidade, e e por
+    isso que la o piso existe. As consequencias dos dois lados sao diferentes.
     """
     revisor = _exigir_revisor(revisor)
     with conn.transaction():
@@ -588,15 +615,18 @@ def reprovar(conn, fila_id: int, revisor: str) -> None:
         cand = conn.execute("select coleta_id from candidatura where id = %s", (candidatura_id,)).fetchone()
         if cand is None:
             raise LookupError(f"candidatura {candidatura_id} nao existe")
-        conn.execute(
+        gravada = conn.execute(
             "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
             "confianca, score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
             "values (%s, %s, %s, %s, 'humano', 'recusada', 0, %s, %s, now(), now(), %s, %s) "
             "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
             "metodo = 'humano', estado = 'recusada', confianca = 0, score = excluded.score, "
             "revisor = excluded.revisor, revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
-            "coleta_registro_id = excluded.coleta_registro_id",
+            "coleta_registro_id = excluded.coleta_registro_id "
+            # Ruling 83, igual ao `aprovar`: recusa nao sobrescreve decisao de outro humano
+            "where identidade_decisao.revisor is null or identidade_decisao.revisor = excluded.revisor",
             (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, cand[0], coleta_registro))
+        _exigir_decisao_gravada(gravada.rowcount, sistema, id_externo, candidatura_id, revisor)
         conn.execute(
             "update fila_identidade set estado = 'reprovado', revisor = %s, revisado_em = now() where id = %s",
             (revisor, fila_id))

@@ -1132,6 +1132,40 @@ def test_piso_de_score_do_aprovar_e_o_da_rejeicao_e_nao_ha_teto(banco):
                               "where metodo = 'humano'").fetchall()) == {pid: c1, pid2: c2}
 
 
+def test_decisao_de_outro_revisor_nao_e_sobrescrita_por_item_forjado(banco):
+    """Ruling 83: decisao humana nao e sobrescrita, nem pelo caminho do operador.
+
+    Nao e alcancavel pelo pipeline (item de par decidido nunca fica `pendente`, e `resolver` nao o
+    recria, porque `decididos` o exclui de `casar`): exige apagar o item e inserir um forjado. A
+    clausula existe porque "nao alcancavel hoje" ja deixou de ser verdade duas vezes nesta tarefa, nas
+    duas por causa de um conserto: o P-B foi aberto pelo Ruling 71 e a reatribuicao silenciosa pelo
+    Ruling 78. E a propriedade mais defendida do projeto.
+    """
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    cand = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 5, 5), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    (item,) = banco.execute("select id from fila_identidade").fetchone()
+    identidade.aprovar(banco, fila_id=item, candidatura_id=cand, revisor="gabriel")
+    antes = _decisoes(banco)
+    assert antes == [("camara", "100", cand, pid, "humano", "ativa", "gabriel")]
+    # o operador apaga o item decidido e insere um forjado, `pendente`, para o MESMO par
+    banco.execute("delete from fila_identidade where id = %s", (item,))
+    forjado = _item_forjado(banco, cand, 1.0)
+    for acao in (lambda: identidade.aprovar(banco, fila_id=forjado, candidatura_id=cand, revisor="outro"),
+                 lambda: identidade.reprovar(banco, fila_id=forjado, revisor="outro")):
+        with pytest.raises(ValueError, match="outro revisor"):
+            acao()
+        assert _decisoes(banco) == antes   # nem o veredito, nem o revisor, nem a pessoa
+        assert banco.execute("select estado, revisor from fila_identidade where id = %s",
+                             (forjado,)).fetchone() == ("pendente", None)
+        assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == pid
+    # e o MESMO revisor continua podendo corrigir a propria decisao: a clausula nao o barra
+    identidade.aprovar(banco, fila_id=forjado, candidatura_id=cand, revisor="gabriel")
+    assert banco.execute("select metodo, estado, revisor from identidade_decisao").fetchone() == (
+        "humano", "ativa", "gabriel")
+    assert banco.execute("select estado from fila_identidade where id = %s", (forjado,)).fetchone()[0] == "aprovado"
+
+
 def test_aprovar_registro_que_sumiu_falha_claro(banco):
     _, cand, fila_id = _homonimo_na_fila(banco)
     banco.execute("delete from pessoa_identificador where sistema = 'camara'")
