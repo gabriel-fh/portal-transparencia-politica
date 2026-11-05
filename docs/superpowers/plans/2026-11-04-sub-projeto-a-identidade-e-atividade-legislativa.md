@@ -841,7 +841,7 @@ grava `pessoa_fusao` com a contagem do que moveu, e **não apaga a linha absorvi
 - [ ] **Step 5: Rodar e confirmar que passam**
 
 Run: `pytest tests/test_fusao.py -v`
-Expected: PASS, 8 testes
+Expected: PASS, 9 testes
 
 - [ ] **Step 6: Commit**
 
