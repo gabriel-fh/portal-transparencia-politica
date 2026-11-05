@@ -3,7 +3,8 @@ from portal import db
 
 def test_migrate_aplica_em_ordem_e_é_idempotente(conn, sql_dir):
     primeira = db.migrate(conn, sql_dir)
-    assert primeira == ["001_coleta.sql", "002_coleta_unicidade.sql"]
+    # contra o disco, nao contra uma lista a mao: novas migracoes nao exigem editar este teste
+    assert primeira == sorted(p.name for p in sql_dir.glob("*.sql"))
     assert db.migrate(conn, sql_dir) == []
 
 
