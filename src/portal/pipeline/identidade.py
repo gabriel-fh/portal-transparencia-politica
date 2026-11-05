@@ -19,14 +19,17 @@ Regras de projeto:
   `revisor`; os OUTROS pares do mesmo registro sao reavaliados como os de qualquer registro. Dar a
   imutabilidade ao registro inteiro congelava a reavaliacao do Ruling 70 nos demais pares dele, e o
   efeito medido era aceite automatico publicado com data divergente, sem revogacao nem revisao.
+  Decisao humana sao os DOIS vereditos: `humano/ativa` (aprovou) e `humano/recusada` (recusou,
+  Ruling 82), e a recusa vive em `identidade_decisao` justamente para sobreviver a perda do item.
 - Decisao algoritmica e REAVALIADA a cada rodada (Ruling 70): o aceite cuja data deixou de
   confirmar vira `perdida` e o par volta para a fila. A LIGACAO (`candidatura.pessoa_id`) e liberada
   na mesma transacao (Ruling 78), porque foi a evidencia que a sustentava que morreu; o registro do
   que houve fica em `identidade_decisao` (quem, quando, por que metodo, com que confianca), que e
   registro melhor que uma chave estrangeira pendurada. Ligacao de decisao HUMANA nunca e liberada,
   porque decisao humana nunca e rebaixada. Nao reatribuir em silencio continua valendo: a candidatura
-  liberada nao e tomada por outra pessoa, porque o identificador 'tse' da chave continua sendo de
-  quem o tinha, e `ocupada` barra o aceite. O item de fila aberto pelo rebaixamento PERSISTE enquanto
+  liberada nao e tomada por outra pessoa porque existe DECISAO (`ativa` ou `perdida`) daquela pessoa
+  para ela, e e isso que `ocupada` consulta (Ruling 81; o identificador 'tse' nao serve para essa
+  guarda, porque so existe na primeira eleicao de cada pessoa). O item de fila aberto pelo rebaixamento PERSISTE enquanto
   a decisao estiver `perdida` (Ruling 80): sai quando um humano o decide ou quando a decisao reativa,
   porque par rebaixado e trabalho pendente de revisao, nao proposta velha do algoritmo.
 - Uma pessoa tem no maximo UMA candidatura por (ano, cargo, turno) (indice unico na migracao 011):
@@ -106,11 +109,17 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
 
     Idempotente. Escritas numa transacao: ou grava tudo ou nada.
 
-    ORDEM DE LOCK: aqui e fila, decisao, identificador e por fim candidatura; em `aprovar` e item de
-    fila, pessoa, candidatura e depois decisao, ou seja inversa. Rodada e tela de revisao ao mesmo
-    tempo sobre a mesma candidatura podem levar o Postgres a abortar uma das duas com
-    `deadlock detected`: e falha segura (nada parcial fica publicado) e o chamador deve REPETIR a
-    rodada. Ver a mesma nota em `aprovar`.
+    ORDEM DE LOCK: aqui e fila (upsert), decisao, identificador, candidatura e fila de novo (a poda,
+    que e a ultima escrita); em `aprovar` e item de fila, pessoa, candidatura, decisao. A aresta
+    irredutivel e a poda no fim: ela pega linha de fila DEPOIS de a rodada ja ter a candidatura,
+    enquanto `aprovar` pega o item antes da candidatura, e e so isso que inverte. Rodada e tela de
+    revisao ao mesmo tempo sobre a mesma candidatura podem levar o Postgres a abortar uma das duas com
+    `deadlock detected`: e falha segura (nada parcial fica publicado) e o chamador deve REPETIR.
+
+    Existe ordem unica disponivel, e nao foi implementada aqui: travar as candidaturas da rodada com
+    `select id from candidatura where id = any(%s) order by id for update` logo DEPOIS do upsert da
+    fila deixa as duas rotinas em fila, candidatura, resto, e a posicao da poda deixa de importar. O
+    custo e um select e uma lista de ids. Ver a mesma nota em `aprovar`.
 
     `escopo` e uma colecao de `id_externo` (texto) do sistema; o padrao (None) e todos, que e o que um
     backfill quer. Com escopo, so esses registros entram no bloqueio, nas escritas, na poda da fila e
@@ -185,20 +194,36 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             "join candidatura c on c.id = f.candidatura_id "
             "where f.sistema = %s and f.estado <> 'pendente' and c.ano = %s", (sistema, ano_tse))
     }
+    # decisao humana cobre os dois vereditos: aprovada (`ativa`) e recusada (`recusada`, Ruling 82).
+    # As duas sao intocaveis para o algoritmo; so a aprovada e evidencia viva do registro.
     pares_humanos = conn.execute(
-        "select d.id_externo, d.candidatura_id from identidade_decisao d "
+        "select d.id_externo, d.candidatura_id, d.estado from identidade_decisao d "
         "join candidatura c on c.id = d.candidatura_id "
         "where d.sistema = %s and c.ano = %s and d.revisor is not null", (sistema, ano_tse)).fetchall()
-    decididos |= {(sistema, id_externo, SISTEMA_TSE, str(cid)) for id_externo, cid in pares_humanos}
+    decididos |= {(sistema, ie, SISTEMA_TSE, str(cid)) for ie, cid, _ in pares_humanos}
     com_par_decidido = {d[1] for d in decididos}
-    # registros cujo par desta eleicao o humano APROVOU (decisao, nao item): balde `ja_decididos`
-    # quando a rodada nao tem mais nada a avaliar neles
-    com_aprovacao_humana = {id_externo for id_externo, _ in pares_humanos}
-    dono_da_chave = dict(conn.execute(
-        "select id_externo, pessoa_id from pessoa_identificador where sistema = %s", (SISTEMA_TSE,)).fetchall())
+    # registros cujo par desta eleicao o humano APROVOU: balde `ja_decididos` quando a rodada nao tem
+    # mais nada a avaliar neles. Recusa nao entra: ela deixa o registro sem par, em `reprovados`
+    com_aprovacao_humana = {ie for ie, _, estado in pares_humanos if estado == "ativa"}
     ids_tse_da_pessoa: dict[int, set[str]] = {}
-    for chave, pessoa_id in dono_da_chave.items():
+    for chave, pessoa_id in conn.execute(
+            "select id_externo, pessoa_id from pessoa_identificador where sistema = %s", (SISTEMA_TSE,)):
         ids_tse_da_pessoa.setdefault(pessoa_id, set()).add(chave)
+
+    # Ruling 81: QUEM JA TEM DECISAO para esta candidatura, em qualquer estado que afirme um par
+    # (`ativa` ou `perdida`). E esta a guarda de "candidatura ja atribuida a outra pessoa", e nao o
+    # identificador 'tse' da chave, que so existe para a PRIMEIRA eleicao de cada pessoa (regra de um
+    # identificador por pessoa) e por isso nao cobria o caso comum, o do reeleito. `recusada` fica
+    # FORA de proposito: ela e o humano dizendo que aquele par esta errado, logo nao e razao para
+    # barrar outra pessoa.
+    pessoas_com_decisao: dict[int, set[int]] = {}
+    for cid_dec, pessoa_dec in conn.execute(
+        "select d.candidatura_id, d.pessoa_id from identidade_decisao d "
+        "join candidatura c on c.id = d.candidatura_id "
+        "where c.ano = %s and upper(btrim(c.cargo)) = %s and d.estado in ('ativa', 'perdida')",
+        (ano_tse, cargo)
+    ):
+        pessoas_com_decisao.setdefault(cid_dec, set()).add(pessoa_dec)
     # Decisoes ALGORITMICAS ativas desta eleicao: sao reavaliadas (Ruling 70). `d.revisor is null` e a
     # imutabilidade da decisao humana neste caminho, e e a unica coisa que a protege aqui: o registro
     # que tem um par humano nao e mais saltado, para que os seus outros pares sejam reavaliados.
@@ -241,14 +266,16 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
         cid, chave, dono_candidatura, coleta_cand, turno_cand = candidaturas[par.candidato.id_externo]
         decisao, motivo = par.decisao, par.motivo
         if decisao is Decisao.ACEITE:
-            # NAO APAGUE identificador 'tse' com metodo `nome_nascimento_perdida` achando que e lixo.
-            # Desde o Ruling 78 a ligacao `candidatura.pessoa_id` e liberada no rebaixamento, entao
-            # quem impede reatribuicao silenciosa e o `dono_da_chave` logo abaixo, que vem desse
-            # identificador. Ele parece morto e nao e: e o que exige julgamento humano para que a
-            # candidatura de uma pessoa passe para outra. Medido: sem ele, o homonimo de data nova
-            # toma a candidatura na terceira rodada, em silencio.
-            ocupada = (dono_candidatura not in (None, pessoa_id)
-                       or dono_da_chave.get(chave, pessoa_id) != pessoa_id)
+            # A GUARDA CONTRA REATRIBUICAO SILENCIOSA E A DECISAO, e nao o identificador 'tse'. Desde
+            # o Ruling 78 a ligacao `candidatura.pessoa_id` sai no rebaixamento, e o identificador so
+            # existe para a primeira eleicao de cada pessoa, entao da segunda em diante (o caso comum,
+            # o do reeleito) nao havia nada barrando: medido em tres rodadas, a candidatura passava de
+            # um ser humano para outro em silencio, com as duas auditorias do modulo verdes.
+            # `identidade_decisao` e o dado que o desenho promete nunca apagar, e por isso a guarda
+            # mora nele. O caminho humano continua aberto: `aprovar` move a candidatura com revisor
+            # registrado.
+            outras_pessoas = pessoas_com_decisao.get(cid, frozenset()) - {pessoa_id}
+            ocupada = dono_candidatura not in (None, pessoa_id) or bool(outras_pessoas)
             if ocupada:
                 decisao = Decisao.FILA
                 motivo += "; candidatura ja atribuida a outra pessoa"
@@ -267,7 +294,9 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                                  coleta_cand, coleta_do_registro[id_externo]))
             # a candidatura e do registro mesmo que a pessoa ja tenha o seu unico identificador 'tse'
             para_ligar.append((pessoa_id, cid))
-            dono_da_chave[chave] = pessoa_id
+            # claim desta rodada: dois registros identicos nao levam a mesma candidatura, e agora e a
+            # decisao (que esta rodada vai gravar) que os separa, nao o identificador
+            pessoas_com_decisao.setdefault(cid, set()).add(pessoa_id)
             if not ids_tse_da_pessoa.get(pessoa_id) or chave in ids_tse_da_pessoa[pessoa_id]:
                 ids_tse_da_pessoa.setdefault(pessoa_id, set()).add(chave)
                 para_identificar.append((pessoa_id, chave, confianca, cid, coleta_cand))
@@ -318,19 +347,28 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 "where fila_identidade.estado = 'pendente'",
                 [(sistema, ie, ci, score, motivo, coleta) for (ie, ci), (score, motivo, coleta) in para_fila.items()],
             )
+            # O REBAIXAMENTO VEM ANTES do upsert de aceite, de proposito: inserir uma decisao `ativa`
+            # antes de rebaixar a `ativa` antiga da MESMA candidatura e o que violaria o indice unico
+            # da 010. Hoje nenhum teste depende da ordem (medido pelo revisor, invertida da a suite
+            # inteira verde) e `ocupada` chega antes, mas `ocupada` ja teve furo uma vez (Ruling 81) e
+            # esta e a ordem que nao depende dele.
             c.executemany(
-                "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
-                "confianca, score, coleta_id, coleta_registro_id) values (%s, %s, %s, %s, 'nome_nascimento', 'ativa', "
-                "%s, %s, %s, %s) on conflict (sistema, id_externo, candidatura_id) do update set "
-                "pessoa_id = excluded.pessoa_id, metodo = 'nome_nascimento', estado = 'ativa', "
-                "confianca = excluded.confianca, score = excluded.score, coleta_id = excluded.coleta_id, "
-                "coleta_registro_id = excluded.coleta_registro_id where identidade_decisao.revisor is null",
-                para_decidir,
-            )
-            c.executemany(
-                "update identidade_decisao set estado = 'perdida' "
+                "update identidade_decisao set estado = 'perdida', estado_em = now() "
                 "where sistema = %s and id_externo = %s and candidatura_id = %s and revisor is null",
                 [(sistema, ie, cid) for ie, cid, _ in perdidos],
+            )
+            c.executemany(
+                "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
+                "confianca, score, estado_em, coleta_id, coleta_registro_id) "
+                "values (%s, %s, %s, %s, 'nome_nascimento', 'ativa', %s, %s, now(), %s, %s) "
+                "on conflict (sistema, id_externo, candidatura_id) do update set "
+                "pessoa_id = excluded.pessoa_id, metodo = 'nome_nascimento', estado = 'ativa', "
+                "confianca = excluded.confianca, score = excluded.score, coleta_id = excluded.coleta_id, "
+                # so avanca o instante quando o estado MUDA: rodada idempotente nao reescreve historia
+                "estado_em = case when identidade_decisao.estado <> 'ativa' then now() "
+                "else identidade_decisao.estado_em end, "
+                "coleta_registro_id = excluded.coleta_registro_id where identidade_decisao.revisor is null",
+                para_decidir,
             )
             c.executemany(
                 "update pessoa_identificador set metodo = %s where sistema = 'tse' and candidatura_id = %s "
@@ -425,12 +463,13 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
     legitimamente, e e justamente o caso que o portao da data produz.
 
     ORDEM DE LOCK, e isto importa para quem orquestrar: aqui e item de fila, pessoa, candidatura, e so
-    depois as escritas de decisao e identificador. `resolver` grava a decisao ANTES de ligar a
-    candidatura, logo a ordem dos dois caminhos e inversa. Se uma rodada e a tela de revisao correrem
-    ao mesmo tempo sobre a mesma candidatura, o Postgres pode abortar uma das duas transacoes com
-    `deadlock detected`. E falha segura (nada parcial fica publicado, porque as duas escrevem em uma
-    transacao), e o chamador deve REPETIR. A Tarefa 11 decide se rodada e revisao podem se sobrepor;
-    se puderem, quem chama precisa de retentativa.
+    depois as escritas de decisao e identificador. Em `resolver` a poda da fila e a ultima escrita,
+    entao ela pega linha de fila depois de a rodada ja ter a candidatura, e e essa aresta que inverte
+    a ordem dos dois caminhos. Se uma rodada e a tela de revisao correrem ao mesmo tempo sobre a mesma
+    candidatura, o Postgres pode abortar uma das duas transacoes com `deadlock detected`. E falha
+    segura (nada parcial fica publicado, porque as duas escrevem em uma transacao), e o chamador deve
+    REPETIR. Existe ordem unica disponivel, descrita no docstring de `resolver`, ao custo de um select
+    e uma lista de ids; a Tarefa 11 decide se rodada e revisao podem se sobrepor.
     """
     revisor = _exigir_revisor(revisor)
     with conn.transaction():
@@ -486,11 +525,12 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
             raise ValueError(f"identificador tse {chave} ja pertence a outra pessoa ({dono_chave[0]})")
         conn.execute(
             "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, confianca, "
-            "score, revisor, revisado_em, coleta_id, coleta_registro_id) "
-            "values (%s, %s, %s, %s, 'humano', 'ativa', 1, %s, %s, now(), %s, %s) "
+            "score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
+            "values (%s, %s, %s, %s, 'humano', 'ativa', 1, %s, %s, now(), now(), %s, %s) "
             "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
             "metodo = 'humano', estado = 'ativa', confianca = 1, score = excluded.score, revisor = excluded.revisor, "
-            "revisado_em = now(), coleta_id = excluded.coleta_id, coleta_registro_id = excluded.coleta_registro_id",
+            "revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
+            "coleta_registro_id = excluded.coleta_registro_id",
             (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, coleta_cand, coleta_registro))
         existente = conn.execute(
             "select id_externo, revisor from pessoa_identificador where sistema = %s and pessoa_id = %s",
@@ -524,10 +564,39 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
 
 
 def reprovar(conn, fila_id: int, revisor: str) -> None:
-    """O humano recusa o par do item: o algoritmo nunca mais o propoe."""
+    """O humano recusa o par do item: o algoritmo nunca mais o propoe.
+
+    Grava a recusa em `identidade_decisao` com `estado = 'recusada'` (Ruling 82). Recusa E decisao, e
+    e a mais importante delas, porque e o humano dizendo que estas duas NAO sao a mesma pessoa; a
+    `confianca` 0 e exatamente isso. Antes, `reprovar` escrevia apenas o estado do item de fila, e o
+    item e artefato operacional que o desenho autoriza apagar (Ruling 69): apagado o item e corrigida
+    a data no TSE, a rodada seguinte aceitava e publicava o par recusado. A aprovacao sobrevivia a
+    perda do item e a recusa nao, porque nao havia onde ela sobreviver.
+
+    `recusada` tambem distingue o que `perdida` nao distinguia: rebaixada esperando revisao contra
+    rebaixada e recusada por humano.
+    """
     revisor = _exigir_revisor(revisor)
     with conn.transaction():
-        _item_pendente(conn, fila_id)
+        sistema, id_externo, candidatura_id, score = _item_pendente(conn, fila_id)
+        registro = conn.execute(
+            "select pessoa_id, coleta_id from pessoa_identificador where sistema = %s and id_externo = %s",
+            (sistema, id_externo)).fetchone()
+        if registro is None:
+            raise LookupError(f"registro {sistema}:{id_externo} do item {fila_id} nao existe mais")
+        pessoa_id, coleta_registro = registro
+        cand = conn.execute("select coleta_id from candidatura where id = %s", (candidatura_id,)).fetchone()
+        if cand is None:
+            raise LookupError(f"candidatura {candidatura_id} nao existe")
+        conn.execute(
+            "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
+            "confianca, score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
+            "values (%s, %s, %s, %s, 'humano', 'recusada', 0, %s, %s, now(), now(), %s, %s) "
+            "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
+            "metodo = 'humano', estado = 'recusada', confianca = 0, score = excluded.score, "
+            "revisor = excluded.revisor, revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
+            "coleta_registro_id = excluded.coleta_registro_id",
+            (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, cand[0], coleta_registro))
         conn.execute(
             "update fila_identidade set estado = 'reprovado', revisor = %s, revisado_em = now() where id = %s",
             (revisor, fila_id))
