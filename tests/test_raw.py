@@ -31,6 +31,17 @@ def test_gravar_registra_coleta_e_ler_devolve_o_mesmo(conn, tmp_raw):
     assert Path(caminho).parent.parent == tmp_raw / "teste" / "rec"
 
 
+@pytest.mark.parametrize("status", ["ok", "parcial", "erro"])
+def test_gravar_repassa_o_status_para_a_coleta(conn, tmp_raw, status):
+    cid = raw.gravar(conn, "teste", "rec_status", "u", pl.DataFrame({"a": ["x"]}), status=status)
+    assert conn.execute("select status from coleta where id = %s", (cid,)).fetchone() == (status,)
+
+
+def test_gravar_sem_status_registra_ok(conn, tmp_raw):
+    cid = raw.gravar(conn, "teste", "rec_padrao", "u", pl.DataFrame({"a": ["x"]}))
+    assert conn.execute("select status from coleta where id = %s", (cid,)).fetchone() == ("ok",)
+
+
 def test_gravar_duas_vezes_no_mesmo_dia_nao_duplica(conn, tmp_raw):
     df = pl.DataFrame({"a": ["x"]})
     raw.gravar(conn, "teste", "rec", "https://exemplo/r", df)

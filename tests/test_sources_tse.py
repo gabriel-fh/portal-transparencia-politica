@@ -330,8 +330,8 @@ def test_era_antiga_nao_e_recusada_e_nao_tem_piso(ano):
     assert tse.minimo_linhas_producao(ano) is None
 
 
-def test_1982_usa_o_piso_municipal():
-    assert tse.minimo_linhas_producao(1982) == tse.MINIMO_LINHAS_MUNICIPAL
+def test_1982_nao_tem_piso_porque_nunca_foi_medido():
+    assert tse.minimo_linhas_producao(1982) is None
 
 
 def _zip_de_ano(zip_amostra: bytes, ano: int) -> bytes:
@@ -348,6 +348,17 @@ def test_ano_sem_piso_grava_coleta_parcial(banco, tmp_raw, servidor_falso, zip_a
         cid = tse.coletar_candidatos(banco, cliente, 1998)
     assert banco.execute("select status, registros, recurso from coleta where id = %s", (cid,)).fetchone() == (
         "parcial", 400, "consulta_cand_1998")
+
+
+def test_sem_pepper_a_coleta_nao_deixa_linha_nem_parquet(banco, tmp_raw, servidor_falso, zip_amostra,
+                                                         monkeypatch):
+    # a ordem e o que protege: o CPF so vira hash em parse_candidatos, antes de raw.gravar
+    _servir(servidor_falso, monkeypatch, zip_amostra)
+    monkeypatch.delenv("PORTAL_CPF_PEPPER")
+    with Cliente("tse_cdn") as cliente, pytest.raises(RuntimeError, match="PORTAL_CPF_PEPPER"):
+        tse.coletar_candidatos(banco, cliente, 2026, minimo_linhas=400)
+    assert banco.execute("select count(*) from coleta where fonte = 'tse_cdn'").fetchone()[0] == 0
+    assert not list(tmp_raw.rglob("*.parquet"))
 
 
 def test_ano_com_piso_grava_coleta_ok(banco, tmp_raw, servidor_falso, zip_amostra, monkeypatch):

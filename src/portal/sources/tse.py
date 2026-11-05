@@ -55,21 +55,19 @@ ANO_MAIS_ANTIGO_MEDIDO = 2010
 # A partir de 1990 so ha eleicao em ano par (1989 foi a ultima em ano impar); o dado vai de 1933.
 ANO_PRIMEIRO_DADO = 1933
 ANO_CICLO_PAR = 1990
-# 1982: eleicoes gerais e municipais no mesmo dia, entao vale o piso municipal.
-ANO_GERAL_E_MUNICIPAL = 1982
+# 1982 (eleicoes gerais e municipais no mesmo dia) tambem NAO tem piso: o arquivo nunca foi medido, e um
+# numero chutado faria uma era legitima ser recusada. Quando alguem coletar e medir 1982, vira piso.
 
 
 def minimo_linhas_producao(ano: int) -> int | None:
     """Piso de plausibilidade do ano, ou None quando nao ha piso medido.
 
     Medido a partir de 2010: geral (ano % 4 == 2) ou municipal (ano % 4 == 0). Anos anteriores nao
-    tem piso (devolve None; a coleta registra validacao parcial), salvo 1982, que usa o municipal.
+    tem piso, 1982 inclusive (devolve None; a coleta registra validacao parcial).
     Levanta ValueError so para ano sem eleicao: anterior a 1933 ou impar desde 1990.
     """
     if ano < ANO_PRIMEIRO_DADO or (ano >= ANO_CICLO_PAR and ano % 2 != 0):
         raise ValueError(f"ano {ano} sem eleicao: dados de {ANO_PRIMEIRO_DADO} em diante, ano par desde {ANO_CICLO_PAR}")
-    if ano == ANO_GERAL_E_MUNICIPAL:
-        return MINIMO_LINHAS_MUNICIPAL
     if ano < ANO_MAIS_ANTIGO_MEDIDO:
         return None
     return MINIMO_LINHAS_MUNICIPAL if ano % 4 == 0 else MINIMO_LINHAS_GERAL
