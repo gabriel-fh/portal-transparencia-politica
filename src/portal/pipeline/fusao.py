@@ -40,9 +40,10 @@ As quatro recusas, e todas sao julgamento humano disfarcado de conflito de const
   atribuicoes esta errada e o cpf_hash igual nao diz qual;
 - dois mandatos na mesma chave (pessoa, cargo, inicio): fundir pediria deduplicar, e deduplicar e
   apagar;
-- grupo de mais de duas pessoas no mesmo cpf_hash (Ruling 91). Nao e que tres seja impossivel
-  (deputado, senador e prefeito poderiam ser tres linhas), e por isso e recusa COM REGISTRO do
-  tamanho, e nao exclusao silenciosa.
+- grupo de mais de duas pessoas no mesmo cpf_hash (Rulings 91 e 94), nos DOIS caminhos. Nao e que
+  tres seja impossivel (deputado, senador e prefeito poderiam ser tres linhas), e por isso e recusa
+  COM REGISTRO do tamanho, e nao exclusao silenciosa. O teto fala do HASH e nao da proposta:
+  compartilhado por mais de duas pessoas ele nao e um CPF, e escolha humana nao o transforma em um.
 
 'tse' e o unico sistema em que a colisao de identificador NAO e julgamento, e a razao esta na
 migracao 008: o identificador 'tse' e "o da primeira candidatura resolvida", e as demais eleicoes
@@ -69,6 +70,7 @@ o par, menos ele se unifica.
 """
 import hashlib
 import hmac
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from psycopg.types.json import Jsonb
@@ -157,6 +159,12 @@ MOVER: dict[str, str] = {
 # duas fontes sobre a mesma filiacao. As duas linhas ficam, nenhuma e escolhida (escolher qual `fim`
 # vale e julgamento), e o caso aparece em `pessoa_fusao.movidos.conflitos` e em
 # `fusoes_com_fato_na_absorvida`.
+#
+# A chave unica da 004 NAO inclui `fim`, e pôr `fim` nela e decisao de quem CARREGA `filiacao`, com
+# dado real na mao (Tarefa 13), nao desta tarefa: depende de a mesma pessoa poder legitimamente ter
+# duas linhas de mesmo partido e mesmo inicio com fins diferentes. Se nao puder, a chave atual esta
+# CERTA e isto aqui e dado contraditorio da fonte, que e exatamente o que este registro torna
+# visivel.
 CONFLITO_DE_FILIACAO = """
 select a.partido, a.inicio, a.fim, b.fim from filiacao a
 join filiacao b on b.pessoa_id = %(manter)s and b.partido = a.partido
@@ -169,6 +177,15 @@ where a.pessoa_id = %(absorver)s order by a.partido, a.inicio
 # CPF de ninguem.
 CPF_DE_PREENCHIMENTO = tuple(str(digito) * 11 for digito in range(10))
 _cache_de_hashes: dict[str, frozenset[bytes]] = {}
+
+# UMA definicao de "grupo": as pessoas vivas que provam o mesmo `cpf_hash` por decisao ATIVA. Duas
+# consultas a usam, `_grupos` (caminho automatico) e `_tamanho_do_grupo` (teto no caminho manual,
+# Ruling 94), e elas nao podem divergir: teto medido sobre uma definicao e proposta feita sobre outra
+# recusariam ou aceitariam casos diferentes, em silencio.
+GRUPO_DE_CPF_HASH = (
+    "from identidade_decisao d join candidatura c on c.id = d.candidatura_id "
+    "join pessoa p on p.id = d.pessoa_id "
+    "where d.estado = 'ativa' and c.cpf_hash is not null and p.fundida_em is null")
 
 
 def hashes_de_preenchimento() -> frozenset[bytes]:
@@ -239,14 +256,26 @@ def _grupos(conn) -> list[tuple[bytes, list[int]]]:
     return [
         (bytes(cpf_hash), sorted(pessoas))
         for cpf_hash, pessoas in conn.execute(
-            "select c.cpf_hash, array_agg(distinct d.pessoa_id) from identidade_decisao d "
-            "join candidatura c on c.id = d.candidatura_id "
-            "join pessoa p on p.id = d.pessoa_id "
-            "where d.estado = 'ativa' and c.cpf_hash is not null and p.fundida_em is null "
-            "and not (c.cpf_hash = any(%(bloqueados)s::bytea[])) "
+            "select c.cpf_hash, array_agg(distinct d.pessoa_id) " + GRUPO_DE_CPF_HASH
+            + " and not (c.cpf_hash = any(%(bloqueados)s::bytea[])) "
             "group by c.cpf_hash having count(distinct d.pessoa_id) > 1 order by c.cpf_hash",
             {"bloqueados": list(hashes_de_preenchimento())})
     ]
+
+
+def _tamanho_do_grupo(conn, cpf_hashes: Collection[bytes]) -> dict[bytes, int]:
+    """Quantas pessoas vivas provam cada um destes `cpf_hash`, pela MESMA definicao de grupo.
+
+    Existe para o teto do Ruling 94 valer no caminho manual. Usa `GRUPO_DE_CPF_HASH`, igual a
+    `_grupos`, de proposito: um teto medido sobre definicao diferente da que propoe as candidatas
+    recusaria ou aceitaria o caso errado, e as duas divergiriam em silencio.
+    """
+    if not cpf_hashes:
+        return {}
+    return {bytes(h): n for h, n in conn.execute(
+        "select c.cpf_hash, count(distinct d.pessoa_id) " + GRUPO_DE_CPF_HASH
+        + " and c.cpf_hash = any(%(hashes)s::bytea[]) group by c.cpf_hash",
+        {"hashes": list(cpf_hashes)})}
 
 
 def candidatas(conn) -> list[Fusao]:
@@ -435,9 +464,11 @@ def executar(conn, manter: int, absorver: int, evidencia: str) -> int:
     `executar` e publica: um id trocado funde dois seres humanos distintos, que e o pior defeito
     possivel neste projeto.
 
-    O teto de grupo do Ruling 91 NAO vale aqui, so no caminho automatico: um humano que pede para
-    fundir duas das tres linhas de um grupo esta exercendo justamente o julgamento que o teto existe
-    para pedir. O bloqueio dos dez hashes de digito repetido vale nos dois caminhos.
+    As duas guardas da EVIDENCIA valem nos dois caminhos (Ruling 94): os dez hashes de digito
+    repetido e o teto de grupo. A primeira versao deixava o teto so no caminho automatico, com o
+    argumento de que um humano que escolhe duas das tres esta exercendo julgamento. O argumento esta
+    errado, e a razao e que o teto nao fala da proposta, fala do HASH: compartilhado por mais de
+    duas pessoas, ele nao e um CPF, e nenhuma escolha humana o transforma em um.
     """
     if manter == absorver:
         raise ValueError(f"pessoa {manter} e a mesma pessoa dos dois lados: fusao precisa de duas linhas")
@@ -472,11 +503,28 @@ def executar(conn, manter: int, absorver: int, evidencia: str) -> int:
         # hash compartilhado e de digito repetido. Seria mensagem falsa no caso mais perigoso da
         # tarefa, e foi uma mutacao que mostrou: esta guarda mascarava a de cima, e o teste do elo
         # passava pela mensagem errada.
-        if comum and not comum - hashes_de_preenchimento():
+        legitimos = comum - hashes_de_preenchimento()
+        if comum and not legitimos:
             raise ValueError(
                 f"o unico cpf_hash que as pessoas {manter} e {absorver} compartilham e de CPF de "
                 f"digito repetido (Ruling 91): e preenchimento, nao identidade, e o hash dele nao "
                 f"prova que as duas sao a mesma pessoa")
+        # Ruling 94: o teto de grupo vale AQUI tambem, e nao so no caminho automatico. Um hash
+        # compartilhado por mais de duas pessoas e sinal de que aquele hash NAO E UM CPF, e isso e
+        # propriedade da EVIDENCIA e nao da proposta: um humano nomear duas pessoas nao transforma um
+        # preenchedor em CPF. Depois que a conferencia do elo passou a rodar sempre, nao existe
+        # caminho de fundir por outra evidencia, entao elo lixo tem de recusar nos dois caminhos.
+        # Deixar o teto so no automatico protegeria o caminho fraco e abriria o forte, e o manual e o
+        # perigoso: foi nele que `evidencia` como controle de fluxo fundiu dois seres humanos.
+        tamanhos = _tamanho_do_grupo(conn, legitimos)
+        grandes = {h: n for h, n in tamanhos.items() if n > LIMITE_DO_GRUPO}
+        if legitimos and len(grandes) == len(legitimos):
+            maior = max(grandes.values())
+            raise ValueError(
+                f"o cpf_hash que liga as pessoas {manter} e {absorver} e compartilhado por {maior} "
+                f"pessoas (Ruling 94), acima do teto de {LIMITE_DO_GRUPO}: um hash de {maior} pessoas "
+                f"nao e um CPF, e nomear duas delas a mao nao muda isso. As {maior} estao em "
+                f"`grupos_grandes` e o caso e de gente, nao de fusao")
 
         retidos = _exigir_sem_colisao_de_identificador(conn, manter, absorver)
         _exigir_sem_colisao_de_vaga(conn, manter, absorver)

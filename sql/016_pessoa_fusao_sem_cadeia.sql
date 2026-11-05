@@ -12,7 +12,9 @@
 --      RECUSA, "there is no unique constraint matching given keys for referenced table".
 --      ARMADILHA: `references pessoa (id)` com o indice parcial no lugar e ACEITO, porque casa com
 --      a CHAVE PRIMARIA e nao com o indice parcial. Parece ter funcionado e nao impoe nada: as tres
---      cadeias passaram.
+--      cadeias passaram. E o tipo de coisa que a proxima pessoa vai reintroduzir achando que
+--      simplificou a constraint composta abaixo, e o banco nao vai reclamar: a unica forma de ver a
+--      diferenca e tentar montar uma cadeia.
 --   2. constraint de EXCLUSAO: RECUSA, "data type bigint has no default operator class for access
 --      method gist" (precisaria de btree_gist, extensao que o projeto nao usa).
 --   3. TRIGGER: funciona, e impede as tres. Nao escolhido: plpgsql proprio para o que o modelo

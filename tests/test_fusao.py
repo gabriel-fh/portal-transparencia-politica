@@ -604,12 +604,40 @@ def test_grupo_grande_vira_recusa_registrada_com_o_tamanho(banco, base_grupo_de_
     assert banco.execute("select count(*) from pessoa where fundida_em is not null").fetchone()[0] == 0
 
 
-def test_humano_ainda_pode_fundir_duas_de_um_grupo_de_tres(banco, base_grupo_de_tres):
-    """O teto vale no caminho AUTOMATICO: o humano que escolhe duas das tres esta exercendo
-    justamente o julgamento que o teto existe para pedir."""
+def test_o_teto_de_grupo_vale_no_caminho_manual_tambem(banco, base_grupo_de_tres):
+    """Ruling 94, e este teste e o INVERSO do que a primeira versao afirmava.
+
+    Antes eu deixava o humano fundir duas das tres, com o argumento de que escolher duas e o
+    julgamento que o teto existe para pedir. O argumento esta errado: o teto nao fala da proposta,
+    fala do HASH. Compartilhado por mais de duas pessoas ele nao e um CPF, e nomear duas delas a mao
+    nao transforma um preenchedor em CPF. E depois que a conferencia do elo passou a rodar sempre,
+    nao existe caminho de fundir por outra evidencia, entao elo lixo recusa nos dois caminhos.
+    """
     a, b, _ = base_grupo_de_tres
-    fusao.executar(banco, a, b, "humano: gabriel conferiu os tres cadastros")
-    assert banco.execute("select fundida_em from pessoa where id = %s", (b,)).fetchone()[0] == a
+    with pytest.raises(ValueError, match="compartilhado por 3 pessoas"):
+        fusao.executar(banco, a, b, "humano: gabriel conferiu os tres cadastros")
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+    assert banco.execute("select fundida_em from pessoa where id = %s", (b,)).fetchone()[0] is None
+
+
+def test_a_recusa_do_teto_no_manual_diz_o_tamanho_do_grupo(banco, base_grupo_de_tres):
+    """Quem chamou a mao e um humano, e merece saber POR QUE foi recusado, nao so que foi."""
+    a, b, _ = base_grupo_de_tres
+    with pytest.raises(ValueError) as erro:
+        fusao.executar(banco, a, b, "cpf_hash")
+    msg = str(erro.value)
+    assert "3 pessoas" in msg and str(fusao.LIMITE_DO_GRUPO) in msg and "grupos_grandes" in msg
+
+
+def test_o_teto_nao_recusa_o_par_de_duas(banco, base_deputado_e_senador):
+    """O outro lado do teto: grupo de duas e exatamente o caso central, e funde.
+
+    Sem esta assercao, `_tamanho_do_grupo` poderia estar contando qualquer coisa e o teto recusaria
+    tudo, com os testes de recusa todos verdes.
+    """
+    b = base_deputado_e_senador
+    assert fusao.executar(banco, b.manter, b.absorver, "cpf_hash") > 0
+    assert banco.execute("select fundida_em from pessoa where id = %s", (b.absorver,)).fetchone()[0] == b.manter
 
 
 # --------------------------------------------------------------------------------------------
