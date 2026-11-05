@@ -26,7 +26,9 @@ Regras de projeto:
   registro melhor que uma chave estrangeira pendurada. Ligacao de decisao HUMANA nunca e liberada,
   porque decisao humana nunca e rebaixada. Nao reatribuir em silencio continua valendo: a candidatura
   liberada nao e tomada por outra pessoa, porque o identificador 'tse' da chave continua sendo de
-  quem o tinha, e `ocupada` barra o aceite.
+  quem o tinha, e `ocupada` barra o aceite. O item de fila aberto pelo rebaixamento PERSISTE enquanto
+  a decisao estiver `perdida` (Ruling 80): sai quando um humano o decide ou quando a decisao reativa,
+  porque par rebaixado e trabalho pendente de revisao, nao proposta velha do algoritmo.
 - Uma pessoa tem no maximo UMA candidatura por (ano, cargo, turno) (indice unico na migracao 011):
   duas seriam, necessariamente, de dois seres humanos. O aceite que tomaria vaga ocupada por ligacao
   que esta rodada nao libera vira fila, para a constraint nunca derrubar a rodada.
@@ -75,10 +77,11 @@ class Resumo:
     # FORA da soma dos baldes: ids pedidos em `escopo` que nao casam com nenhum registro do sistema.
     # Sinal de que quem chamou e o banco discordam (deputado que saiu, id errado); nunca silencioso.
     escopo_nao_casado: int = 0
-    # FORA da soma dos baldes, e em outra unidade: PARES (registro, candidatura) que esta rodada
-    # deixou pendentes na fila. Difere de `fila` quando o par que espera humano e de um registro que
-    # caiu em outro balde: aceite novo em outro par do mesmo registro, ou decisao humana. Sem este
-    # numero, um rebaixamento abre item de fila que ninguem que le o `Resumo` fica sabendo.
+    # FORA da soma dos baldes, e em outra unidade: PARES (registro, candidatura) do escopo que ficam
+    # `pendente` na fila ao fim desta rodada, contados do banco. Difere de `fila` quando o par que
+    # espera humano e de um registro que caiu em outro balde (aceite novo em outro par, decisao
+    # humana) e quando o par foi rebaixado numa rodada ANTERIOR e segue na fila pelo Ruling 80. Sem
+    # este numero, um rebaixamento abre item que ninguem que le o `Resumo` fica sabendo.
     itens_de_fila: int = 0
 
 
@@ -238,6 +241,12 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
         cid, chave, dono_candidatura, coleta_cand, turno_cand = candidaturas[par.candidato.id_externo]
         decisao, motivo = par.decisao, par.motivo
         if decisao is Decisao.ACEITE:
+            # NAO APAGUE identificador 'tse' com metodo `nome_nascimento_perdida` achando que e lixo.
+            # Desde o Ruling 78 a ligacao `candidatura.pessoa_id` e liberada no rebaixamento, entao
+            # quem impede reatribuicao silenciosa e o `dono_da_chave` logo abaixo, que vem desse
+            # identificador. Ele parece morto e nao e: e o que exige julgamento humano para que a
+            # candidatura de uma pessoa passe para outra. Medido: sem ele, o homonimo de data nova
+            # toma a candidatura na terceira rodada, em silencio.
             ocupada = (dono_candidatura not in (None, pessoa_id)
                        or dono_da_chave.get(chave, pessoa_id) != pessoa_id)
             if ocupada:
@@ -300,16 +309,6 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     sem_candidato = len(sem_par) - ja_decididos - reprovados
 
     with conn.transaction():
-        # a fila pendente dos registros DO ESCOPO passa a ser exatamente o que esta rodada achou; o id dos
-        # itens que continuam e preservado (o revisor pode estar olhando um deles). Fora do escopo: intacto.
-        conn.execute(
-            "delete from fila_identidade f using candidatura c "
-            "where c.id = f.candidatura_id and c.ano = %s and f.sistema = %s and f.estado = 'pendente' "
-            "and f.id_externo = any(%s) "
-            "and not exists (select 1 from unnest(%s::text[], %s::bigint[]) as n(ie, ci) "
-            "where n.ie = f.id_externo and n.ci = f.candidatura_id)",
-            (ano_tse, sistema, ids_do_escopo, [k[0] for k in para_fila], [k[1] for k in para_fila]),
-        )
         with conn.cursor() as c:
             c.executemany(
                 "insert into fila_identidade (sistema, id_externo, candidatura_id, score, motivo, coleta_id) "
@@ -362,8 +361,36 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 "update candidatura set pessoa_id = %s where id = %s and (pessoa_id is null or pessoa_id = %s)",
                 [(p, cid, p) for p, cid in para_ligar],
             )
+        # A poda da fila, e ela e a ULTIMA escrita de proposito: le o estado que esta rodada acabou de
+        # gravar. A fila pendente dos registros DO ESCOPO passa a ser o que esta rodada achou, mais os
+        # pares de decisao `perdida`; o id dos itens que continuam e preservado (o revisor pode estar
+        # olhando um deles). Fora do escopo: intacto.
+        #
+        # Ruling 80: item de par cuja decisao esta `perdida` NAO e podado. A fila nao e relatorio do
+        # que o algoritmo propoe agora, e a lista de trabalho de quem revisa, e aceite rebaixado e
+        # trabalho pendente: alguem teve candidatura atribuida, a evidencia morreu, e decidir se
+        # continua sendo a mesma pessoa e julgamento, nao calculo. O item sai quando um humano o decide
+        # (ai o estado nao e mais `pendente`) ou quando a decisao REATIVA porque o dado voltou (ai o
+        # upsert acima ja a deixou `ativa`, e por isso esta consulta tem de rodar depois dele).
+        conn.execute(
+            "delete from fila_identidade f using candidatura c "
+            "where c.id = f.candidatura_id and c.ano = %s and f.sistema = %s and f.estado = 'pendente' "
+            "and f.id_externo = any(%s) "
+            "and not exists (select 1 from unnest(%s::text[], %s::bigint[]) as n(ie, ci) "
+            "where n.ie = f.id_externo and n.ci = f.candidatura_id) "
+            "and not exists (select 1 from identidade_decisao d where d.sistema = f.sistema "
+            "and d.id_externo = f.id_externo and d.candidatura_id = f.candidatura_id "
+            "and d.estado = 'perdida')",
+            (ano_tse, sistema, ids_do_escopo, [k[0] for k in para_fila], [k[1] for k in para_fila]),
+        )
+    # contado do banco, e nao de `para_fila`: com o Ruling 80 a fila guarda tambem os pares rebaixados
+    # em rodadas anteriores, que esta rodada nao reavaliou e nao pode apagar
+    itens_de_fila = conn.execute(
+        "select count(*) from fila_identidade f join candidatura c on c.id = f.candidatura_id "
+        "where f.sistema = %s and c.ano = %s and f.estado = 'pendente' and f.id_externo = any(%s)",
+        (sistema, ano_tse, ids_do_escopo)).fetchone()[0]
     return Resumo(aceites, fila, rejeicoes, sem_candidato, ja_decididos, reprovados, nao_casados,
-                  len(para_fila))
+                  itens_de_fila)
 
 
 def _exigir_revisor(revisor: str) -> str:
