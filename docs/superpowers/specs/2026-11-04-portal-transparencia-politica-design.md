@@ -572,7 +572,7 @@ O semáforo só acende com fonte oficial e status jurídico definido:
 |---|---|---|
 | Vermelho | Contas julgadas irregulares, transitadas, dentro do prazo de oito anos | TCU `responsaveis-fins-eleitorais` |
 | Vermelho | Inabilitado ou inidôneo com `data_final` futura | TCU `responsaveis-inabilitados`, `responsaveis-inidoneos` |
-| Vermelho | Candidatura indeferida, ou mandato cassado | TSE `consulta_cand`, `motivo_cassacao` |
+| Vermelho | Candidatura indeferida, ou mandato cassado | TSE `consulta_cand`, `motivo_cassacao`. **`situacao_cand` nula significa não publicado, nunca deferida**: em 2026 o TSE traz `#NE` em 100% das linhas, então o critério acende Cinza e não Verde |
 | Vermelho | Expulso da administração federal | CGU `ceaf` |
 | Vermelho | Sócio de empresa em CEIS ou CNEP | CGU mais QSA da Receita |
 | Amarelo | Contas irregulares sem trânsito em julgado | TCU `responsaveis-contas-irregulares` |
