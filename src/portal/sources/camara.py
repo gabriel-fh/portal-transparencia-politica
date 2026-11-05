@@ -19,9 +19,10 @@ TIPO_CSV = "application/octet-stream"
 # Colunas lidas pela carga; sem elas o corpo nao e este cadastro.
 COLUNAS_ESPERADAS = frozenset({"uri", "nome", "nomeCivil", "cpf", "siglaSexo", "dataNascimento",
                                "ufNascimento", "municipioNascimento"})
-# Piso de plausibilidade (a fonte tem 7889 linhas; a amostra de contrato tem 50). Pega captura
-# truncada de forma grosseira, nao uma perda parcial.
-MINIMO_LINHAS = 50
+# Piso de plausibilidade da coleta real: 7889 linhas medidas em 2026-11-04. O cadastro e
+# cumulativo (lista todo deputado da historia da Camara), entao so cresce; 7000 deixa folga sem
+# ser decorativo. Testes com a amostra de 50 linhas passam um piso menor, explicitamente.
+MINIMO_LINHAS_PRODUCAO = 7000
 
 
 def parse_deputados(conteudo: bytes) -> pl.DataFrame:
@@ -30,7 +31,7 @@ def parse_deputados(conteudo: bytes) -> pl.DataFrame:
     return pl.read_csv(io.StringIO(texto), separator=";", infer_schema=False)
 
 
-def validar_deputados(df: pl.DataFrame) -> None:
+def validar_deputados(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_LINHAS_PRODUCAO) -> None:
     """Recusa corpo que nao e um cadastro de deputados (pagina de erro, captura truncada).
 
     octet-stream e tipo guarda-chuva: o content-type nao basta. Uma linha `ok` em `coleta` tem de
@@ -39,13 +40,13 @@ def validar_deputados(df: pl.DataFrame) -> None:
     faltando = sorted(COLUNAS_ESPERADAS - set(df.columns))
     if faltando:
         raise ValueError(f"corpo nao e o cadastro de deputados: faltam colunas {faltando}")
-    if df.height < MINIMO_LINHAS:
-        raise ValueError(f"cadastro de deputados implausivel: {df.height} linhas (minimo {MINIMO_LINHAS})")
+    if df.height < minimo_linhas:
+        raise ValueError(f"cadastro de deputados implausivel: {df.height} linhas (minimo {minimo_linhas})")
 
 
-def coletar_deputados(conn, cliente: Cliente) -> int:
+def coletar_deputados(conn, cliente: Cliente, *, minimo_linhas: int = MINIMO_LINHAS_PRODUCAO) -> int:
     """Baixa o cadastro, valida, grava o Parquet bruto e devolve o `coleta.id`."""
     conteudo = cliente.obter(URL_DEPUTADOS, tipo_esperado=TIPO_CSV)
     df = parse_deputados(conteudo)
-    validar_deputados(df)
+    validar_deputados(df, minimo_linhas=minimo_linhas)
     return raw.gravar(conn, FONTE, RECURSO, URL_DEPUTADOS, df)

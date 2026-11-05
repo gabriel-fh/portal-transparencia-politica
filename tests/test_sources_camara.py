@@ -49,7 +49,7 @@ def test_coletar_deputados_baixa_grava_e_registra(banco, tmp_raw, servidor_falso
     servidor_falso.responder("/deputados.csv", tipo="application/octet-stream", corpo=amostra_camara)
     monkeypatch.setattr(camara, "URL_DEPUTADOS", servidor_falso.url("/deputados.csv"))
     with Cliente("camara_arquivos") as cliente:
-        cid = camara.coletar_deputados(banco, cliente)
+        cid = camara.coletar_deputados(banco, cliente, minimo_linhas=50)  # amostra de 50 linhas
     linha = banco.execute(
         "select fonte, recurso, status, registros, url from coleta where id = %s", (cid,)
     ).fetchone()
@@ -209,7 +209,7 @@ def test_coletar_corpo_truncado_nao_deixa_coleta_ok(banco, tmp_raw, servidor_fal
     monkeypatch.setattr(camara, "URL_DEPUTADOS", servidor_falso.url("/deputados.csv"))
     with Cliente("camara_arquivos") as cliente:
         with pytest.raises(ValueError, match="linhas"):
-            camara.coletar_deputados(banco, cliente)
+            camara.coletar_deputados(banco, cliente, minimo_linhas=50)
     assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
 
 
@@ -257,3 +257,25 @@ def test_confianca_fora_de_0_a_1_e_recusada(banco):
         with pytest.raises(psycopg.errors.CheckViolation):
             with banco.transaction():
                 banco.execute(ins, (pid, f"x{i}", valor, cid))
+
+
+def test_piso_de_producao_rejeita_corpo_de_50_linhas(banco, tmp_raw, servidor_falso, amostra_camara, monkeypatch):
+    # 50 linhas e 0,6% dos 7889 reais: com o piso padrao isso e captura truncada, nao cadastro
+    df = camara.parse_deputados(amostra_camara)
+    assert df.height == 50
+    with pytest.raises(ValueError, match="linhas"):
+        camara.validar_deputados(df)
+    # e o caminho de producao (coletar_deputados sem piso explicito) tambem recusa e nao registra
+    servidor_falso.responder("/deputados.csv", tipo="application/octet-stream", corpo=amostra_camara)
+    monkeypatch.setattr(camara, "URL_DEPUTADOS", servidor_falso.url("/deputados.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        with pytest.raises(ValueError, match="linhas"):
+            camara.coletar_deputados(banco, cliente)
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+def test_piso_de_producao_aceita_cadastro_do_tamanho_real(amostra_camara):
+    df = camara.parse_deputados(amostra_camara)
+    grande = pl.concat([df] * 158)  # 7900 linhas, perto das 7889 medidas
+    camara.validar_deputados(grande)
+    assert camara.MINIMO_LINHAS_PRODUCAO == 7000
