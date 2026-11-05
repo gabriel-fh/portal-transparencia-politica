@@ -371,7 +371,9 @@ def test_decisao_humana_vence_um_aceite_que_o_algoritmo_faria_depois(banco):
     identidade.aprovar(banco, fila_id=fila_id, candidatura_id=c1, revisor="gabriel")
     c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S2")
     r = identidade.resolver(banco, "camara", 2026)
-    assert (r.aceites, r.ja_decididos) == (0, 1)
+    # Ruling 79: o balde e do par mais recente, e o par de C2 foi para a fila (`casar` rebaixa o
+    # aceite porque ha decisao humana em outro candidato do mesmo bloqueio)
+    assert (r.aceites, r.fila, r.ja_decididos) == (0, 1, 0)
     assert _ids_tse(banco) == [("2026:1:SP:S1", pid, "humano", "gabriel", c1)]
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c2,)).fetchone()[0] is None
 
@@ -480,10 +482,12 @@ def test_soma_dos_baldes_fecha_na_segunda_rodada_com_decisao_humana(base_camara_
     assert (r2.aceites, r2.fila, r2.sem_candidato) == (40, 4, 5)
 
 
-def test_aceite_que_perdeu_a_data_e_rebaixado_e_a_candidatura_nao_e_reatribuida(banco):
-    # Ruling 70. P foi aceita em C1. O TSE republica C1 com outra data (mesmo ano) e aparece Q, identica
-    # a P, com a data nova. P perde a confirmacao: decisao e identificador viram `perdida`, o par volta
-    # para a fila, a ligacao NAO e apagada. Q nao toma a candidatura de P em silencio: vai para a fila.
+def test_aceite_que_perdeu_a_data_e_rebaixado_libera_a_ligacao_e_nao_reatribui(banco):
+    # Ruling 70 mais Ruling 78. P foi aceita em C1. O TSE republica C1 com outra data (mesmo ano) e
+    # aparece Q, identica a P, com a data nova. P perde a confirmacao: decisao e identificador viram
+    # `perdida`, o par volta para a fila, e a LIGACAO E LIBERADA, porque foi a evidencia que morreu
+    # (era a evidencia que a sustentava). Q nao toma a candidatura em silencio: vai para a fila, e
+    # quem a barra depois da liberacao e o identificador 'tse' da chave, que continua sendo de P.
     p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
     assert identidade.resolver(banco, "camara", 2026).aceites == 1
@@ -493,10 +497,153 @@ def test_aceite_que_perdeu_a_data_e_rebaixado_e_a_candidatura_nao_e_reatribuida(
     assert r.aceites == 0 and r.fila == 2   # P: data agora diverge; Q: candidatura ja e de P
     assert banco.execute("select estado, metodo from identidade_decisao where id_externo = '100'").fetchone() == ("perdida", "nome_nascimento")
     assert _ids_tse(banco) == [("2026:1:SP:S1", p, "nome_nascimento_perdida", None, c1)]
-    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == p
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
     assert sorted(f[2] for f in _fila(banco)) == ["100", "101"]
     # e a auditoria de aceites ativos nao enxerga nenhum com data divergente
     assert _aceites_ativos_divergentes(banco) == 0
+    # terceira rodada: a vaga esta livre, e Q ainda NAO toma a candidatura (o identificador e de P)
+    r3 = identidade.resolver(banco, "camara", 2026)
+    assert (r3.aceites, r3.fila) == (0, 2)
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
+
+
+def test_rebaixamento_libera_a_vaga_e_a_rodada_seguinte_nao_quebra(banco):
+    """Ruling 78: a ligacao vive da evidencia, e sai na mesma transacao em que a evidencia morre.
+
+    Medido na rodada 4, com a constraint de vaga e SEM a liberacao: a rodada seguinte abortava com
+    `UniqueViolation`, e o rollback desfazia o proprio rebaixamento, deixando publicado o aceite de
+    data divergente. Aqui o mesmo cenario roda inteiro: C1 e rebaixada e liberada, C2 e aceita e
+    ligada, a vaga `(pessoa, ano, cargo, turno)` nunca tem duas, e a soma dos baldes fecha.
+    """
+    p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    # o TSE republica S1 com data de outro ANO (sai do bloqueio) e publica S2, que casa exato
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
+    c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S2")
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.fila, r.itens_de_fila) == (1, 0, 1)
+    assert dict(banco.execute("select candidatura_id, estado from identidade_decisao").fetchall()) == {
+        c1: "perdida", c2: "ativa"}
+    assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
+        c1: None, c2: p}
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+    # a rodada SEGUINTE e a que abortava com UniqueViolation; agora ela roda e nao muda o estado
+    r3 = identidade.resolver(banco, "camara", 2026)
+    assert (r3.aceites, r3.fila) == (1, 0)
+    assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
+        c1: None, c2: p}
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+    # ACHADO anterior a esta rodada e independente do Ruling 78 (medido igual no codigo da rodada 4):
+    # o item que o rebaixamento abre vive UMA rodada. Na seguinte a decisao ja esta `perdida`, o par
+    # nao entra em `perdidos`, e a poda o apaga. Registrado aqui como e, e relatado para ruling.
+    assert (r3.itens_de_fila, _fila(banco)) == (0, [])
+
+
+def test_item_de_fila_volta_a_ser_aprovavel_depois_do_rebaixamento(banco):
+    """Ruling 78: com a vaga liberada, o revisor tem saida.
+
+    Medido na rodada 4: com a constraint e sem a liberacao, `aprovar` recusava com `UniqueViolation`
+    e o item ficava `pendente` para sempre, porque nao havia caminho para soltar a ligacao antiga.
+    """
+    p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
+    c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "S2")   # data diverge: fila
+    identidade.resolver(banco, "camara", 2026)
+    item = banco.execute("select id from fila_identidade where candidatura_id = %s", (c2,)).fetchone()[0]
+    identidade.aprovar(banco, fila_id=item, candidatura_id=c2, revisor="gabriel")
+    assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
+        c1: None, c2: p}
+    assert banco.execute("select metodo, revisor from identidade_decisao where candidatura_id = %s",
+                         (c2,)).fetchone() == ("humano", "gabriel")
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_banco_recusa_duas_candidaturas_da_mesma_pessoa_no_mesmo_ano_cargo_e_turno(banco):
+    """P-E: a vaga e `(pessoa_id, ano, cargo, turno)`, e o turno nao pode sair da chave.
+
+    A mesma pessoa aparece legitimamente nos turnos 1 e 2 do mesmo cargo, entao a chave sem turno
+    recusaria caso certo. O teste cobre as duas pontas, nao so a recusa.
+    """
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "G1", cargo="GOVERNADOR")
+    banco.execute("update candidatura set pessoa_id = %s where id = %s", (pid, c1))
+    # mesma pessoa, mesmo ano, mesmo cargo, turno 2: legitimo, o banco aceita
+    c2 = banco.execute(
+        "insert into candidatura (ano, turno, cargo, uf, sg_ue, sq_candidato, nome_civil, nascimento, "
+        "pessoa_id, coleta_id) values (2026, 2, 'GOVERNADOR', 'SP', 'SP', 'G1', %s, %s, %s, %s) returning id",
+        ("JOSE CARLOS DA SILVA", date(1970, 1, 1), pid, _coleta(banco, "tse_teste"))).fetchone()[0]
+    assert c2 != c1
+    # mesma pessoa, mesmo ano, mesmo cargo, MESMO turno: uma das duas e de outro ser humano
+    outra = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "G2", cargo="GOVERNADOR")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute("update candidatura set pessoa_id = %s where id = %s", (pid, outra))
+    # e a comparacao do cargo nao escapa por diferenca de caixa ou espaco
+    com_espaco = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "G3", cargo=" Governador ")
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute("update candidatura set pessoa_id = %s where id = %s", (pid, com_espaco))
+
+
+def test_migracao_011_libera_ligacao_sem_decisao_ativa_antes_de_criar_o_indice(banco, sql_dir):
+    """O dado que ja existe pode ter ligacao sem decisao ativa, criada antes do Ruling 78.
+
+    A migracao a libera, senao o indice unico de vaga nao entra. O banco de teste nasce vazio, entao o
+    unico jeito de exercitar esse caminho e dropar o indice, plantar o dado antigo a mao e rodar o
+    arquivo da migracao de novo.
+    """
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    banco.execute("drop index candidatura_pessoa_vaga_ux")
+    banco.execute("update candidatura set pessoa_id = %s where id = %s", (pid, c1))
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == [(c1, pid)]
+    banco.execute((sql_dir / "011_candidatura_vaga_unica.sql").read_text(encoding="utf-8"))
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
+    assert banco.execute("select 1 from pg_indexes where indexname = %s",
+                         ("candidatura_pessoa_vaga_ux",)).fetchone() == (1,)
+
+
+def test_aceite_novo_nao_toma_vaga_ocupada_por_ligacao_de_decisao_humana(banco):
+    """A guarda em memoria que impede a constraint de derrubar a rodada.
+
+    A ligacao de decisao humana NAO e liberada (so o rebaixamento libera, e decisao humana nunca e
+    rebaixada). Entao, se a candidatura humana sai do bloqueio e outra do mesmo ano, cargo e turno
+    casa exato, o aceite automatico tomaria a segunda vaga da mesma pessoa e a rodada inteira
+    abortaria no indice. Vira fila, com o motivo nomeando a candidatura que ocupa a vaga.
+    """
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 5, 5), "S1")   # data diverge: fila
+    identidade.resolver(banco, "camara", 2026)
+    (item,) = banco.execute("select id from fila_identidade").fetchone()
+    identidade.aprovar(banco, fila_id=item, candidatura_id=c1, revisor="gabriel")
+    # o TSE republica S1 com data de outro ano (sai do bloqueio de P) e publica S2, que casa exato
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
+    c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S2")
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.fila) == (0, 1)
+    assert "vaga" in banco.execute("select motivo from fila_identidade where candidatura_id = %s",
+                                   (c2,)).fetchone()[0]
+    assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
+        c1: pid, c2: None}   # a ligacao humana fica, e a da candidatura nova nao entra
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_aprovar_recusa_segunda_candidatura_da_mesma_vaga(banco):
+    # a mesma invariante na ultima barreira: erro de identidade, nao violacao de constraint
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1   # c1 ligada, evidencia viva
+    c2 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "S2")
+    item = _item_forjado(banco, c2, 1.0)
+    with pytest.raises(ValueError, match="vaga"):
+        identidade.aprovar(banco, fila_id=item, candidatura_id=c2, revisor="gabriel")
+    assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
+        c1: pid, c2: None}
+    assert banco.execute("select estado from fila_identidade where id = %s", (item,)).fetchone()[0] == "pendente"
 
 
 def test_aceite_perdido_sem_par_ainda_abre_item_na_fila(banco):
@@ -550,7 +697,9 @@ def test_decisao_humana_de_2022_nao_congela_a_reavaliacao_do_par_de_2026(banco):
     # reavaliado, mesmo havendo decisao humana em outro par do mesmo registro
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c26))
     r = identidade.resolver(banco, "camara", 2026)
-    assert (r.aceites, r.fila, r.ja_decididos) == (0, 0, 1)
+    # Ruling 79: o par de 2026 foi reavaliado e caiu na fila, entao o registro conta em `fila`. Com a
+    # prioridade antiga (balde humano na frente) o `Resumo` deste cenario era identico ao do defeito
+    assert (r.aceites, r.fila, r.ja_decididos) == (0, 1, 0)
     assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos + r.reprovados == 1
     assert r.itens_de_fila == 1                      # o par rebaixado abriu item, e o `Resumo` o diz
     assert _aceites_ativos_divergentes(banco) == 0    # era 1, fixo, em todas as rodadas
@@ -653,26 +802,62 @@ def test_auditoria_cobre_todas_as_eleicoes_e_nao_so_a_primeira_de_cada_pessoa(ba
                          "where c.ano = 2026").fetchone()[0] == "perdida"
 
 
-def test_ligacao_publicada_sem_decisao_ativa_e_consultavel(banco):
-    """Residuo do Ruling 70: `candidatura.pessoa_id` sobrevive ao rebaixamento.
+def test_ligacao_publicada_sem_decisao_ativa_e_invariante(banco):
+    """Ruling 78: ligacao sem evidencia viva deixou de ser numero monitorado e passou a ser ZERO.
 
-    Entao existe candidatura publicada com decisao `perdida` e NENHUMA ativa. A auditoria de
-    divergencia devolve 0 nesse caso (filtra `ativa`), e e justamente uma atribuicao que o portal
-    mostra sem evidencia viva. A Tarefa 12 vai decidir se esconde ou se marca como nao confirmada.
+    Era residuo do Ruling 70 (`candidatura.pessoa_id` sobrevivia ao rebaixamento, e a auditoria de
+    divergencia nao via o caso porque filtra `estado = 'ativa'`). Agora o rebaixamento libera a
+    ligacao na mesma transacao, entao a consulta e invariante estrutural: zero depois de uma rodada
+    limpa, zero depois do rebaixamento, zero depois da recuperacao.
     """
     pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
     assert identidade.resolver(banco, "camara", 2026).aceites == 1
-    assert identidade.ligacoes_sem_decisao_ativa(banco) == []        # rodada limpa: zero
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []        # rodada limpa
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
     identidade.resolver(banco, "camara", 2026)
-    assert _aceites_ativos_divergentes(banco) == 0                   # a auditoria de divergencia nao ve
-    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == pid
-    assert identidade.ligacoes_sem_decisao_ativa(banco) == [(c1, pid)]   # esta consulta ve
-    # e a ligacao volta a ter prova viva quando a data volta
+    assert _aceites_ativos_divergentes(banco) == 0
+    assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "perdida"
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []        # depois do rebaixamento
+    # e a ligacao volta, com prova viva, quando a data volta
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 1, 1), c1))
     identidade.resolver(banco, "camara", 2026)
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == pid
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_aceite_novo_conta_em_aceites_mesmo_com_decisao_humana_em_outro_par(banco):
+    """Ruling 79: a prioridade do balde e do par mais recente, nao da existencia de decisao humana.
+
+    Com a prioridade antiga, cada registro revisado por humano saia de `aceites` para sempre, e o
+    piso de 70% derivaria em silencio conforme os humanos revisassem: taxa caindo sem ninguem ter
+    errado nada. `ja_decididos` passa a significar registro cujos pares estao todos decididos por
+    humano, ou seja registro em que a rodada nao teve o que fazer.
+    """
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c22 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 3, 3), "A1", ano=2022)   # fila
+    c26 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "B1", ano=2026)   # aceite
+    _pessoa(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "200")
+    so_humano = _candidatura(banco, "MARIA APARECIDA SOUZA", date(1980, 8, 8), "B2", ano=2026)   # fila
+    identidade.resolver(banco, "camara", 2022)
+    (item22,) = banco.execute("select id from fila_identidade where candidatura_id = %s", (c22,)).fetchone()
+    identidade.aprovar(banco, fila_id=item22, candidatura_id=c22, revisor="gabriel")
+    identidade.resolver(banco, "camara", 2026)
+    (item200,) = banco.execute("select id from fila_identidade where candidatura_id = %s",
+                               (so_humano,)).fetchone()
+    identidade.aprovar(banco, fila_id=item200, candidatura_id=so_humano, revisor="gabriel")
+
+    r = identidade.resolver(banco, "camara", 2026)
+    # 100: decisao humana no par de 2022 E aceite algoritmico em 2026 -> conta em `aceites`
+    # 200: unico par e o que o humano aprovou -> a rodada nao teve o que fazer -> `ja_decididos`
+    assert (r.aceites, r.fila, r.rejeicoes, r.sem_candidato, r.ja_decididos, r.reprovados) == (
+        1, 0, 0, 0, 1, 0)
+    assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos + r.reprovados == 2
+    assert sorted(banco.execute(
+        "select d.id_externo, d.metodo, d.estado from identidade_decisao d order by 1, 2").fetchall()) == [
+        ("100", "humano", "ativa"), ("100", "nome_nascimento", "ativa"), ("200", "humano", "ativa")]
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c26,)).fetchone()[0] is not None
 
 
 def test_base_grande_nao_deixa_ligacao_sem_decisao_ativa(base_camara_e_tse2026):
