@@ -387,7 +387,7 @@ acusação.
 ### 6.1.1 Medição com dados reais
 
 Medido em 4 de novembro de 2026, casando os 648 deputados da legislatura 57 que têm data de
-nascimento em `deputados.csv` contra os 15.606 candidatos a deputado federal de 2026:
+nascimento em `deputados.csv` contra os 7.803 candidatos a deputado federal de 2026 (o 15.606 que constava era o dobro, pela soma do CSV agregado BRASIL; reconferido em 2026-11-05):
 
 | Métrica | Resultado |
 |---|---|

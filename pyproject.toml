@@ -22,3 +22,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# -rs: o motivo de todo skip aparece na saida (o piso real de aceite e pulado sem a camada bruta)
+addopts = "-rs"

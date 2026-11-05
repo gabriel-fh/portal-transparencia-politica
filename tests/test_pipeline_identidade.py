@@ -359,6 +359,58 @@ def test_revisado_em_e_um_instante_independente_do_fuso_da_sessao(banco):
     assert dentro is True
 
 
+# ------------------------------------------------------------------ escopo, segunda rodada, aceite antigo
+
+def test_escopo_restringe_registros_escritas_e_resumo(base_camara_e_tse2026):
+    conn = base_camara_e_tse2026
+    ids = [r[0] for r in conn.execute(
+        "select id_externo from pessoa_identificador where sistema = 'camara' order by id_externo")]
+    # escopo de 10 registros quaisquer: o resumo soma 10 e so eles sao escritos
+    r = identidade.resolver(conn, "camara", 2026, escopo=ids[:10])
+    assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos == 10
+    assert len(_ids_tse(conn)) == r.aceites
+    assert {f[2] for f in _fila(conn)} <= set(ids[:10])
+    # o padrao e todos: a mesma base, sem escopo, soma 50 e nao desfaz o que o escopo escreveu
+    todos = identidade.resolver(conn, "camara", 2026)
+    assert todos.aceites + todos.fila + todos.rejeicoes + todos.sem_candidato + todos.ja_decididos == 50
+    assert (todos.aceites, todos.fila, todos.sem_candidato) == (40, 5, 5)
+
+
+def test_taxa_de_aceite_depende_do_escopo(banco):
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _pessoa(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "200")   # nunca disputou
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    assert identidade.resolver(banco, "camara", 2026, escopo=["100"]).aceites == 1
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.sem_candidato) == (1, 1)   # 50% no universo, 100% no recorte
+
+
+def test_soma_dos_baldes_fecha_na_segunda_rodada_com_decisao_humana(base_camara_e_tse2026):
+    conn = base_camara_e_tse2026
+    identidade.resolver(conn, "camara", 2026)
+    fila_id, cand = conn.execute("select id, candidatura_id from fila_identidade order by id limit 1").fetchone()
+    identidade.aprovar(conn, fila_id=fila_id, candidatura_id=cand, revisor="gabriel")
+    r2 = identidade.resolver(conn, "camara", 2026)
+    assert r2.ja_decididos == 1
+    assert r2.aceites + r2.fila + r2.rejeicoes + r2.sem_candidato + r2.ja_decididos == 50
+    assert (r2.aceites, r2.fila, r2.sem_candidato) == (40, 4, 5)
+
+
+def test_aceite_antigo_nao_e_rebaixado_nem_reatribuido_quando_a_fonte_muda(banco):
+    # P foi aceita em C1. O TSE republica C1 com outra data e aparece Q, identica a P, com essa data.
+    # A candidatura nao pode passar silenciosamente de P para Q, e o aceite de P nao e desfeito.
+    p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    antes = _ids_tse(banco)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "101")
+    r = identidade.resolver(banco, "camara", 2026)
+    assert r.aceites == 0 and r.fila == 2   # P: data agora diverge; Q: candidatura ja e de P
+    assert _ids_tse(banco) == antes == [("2026:S1", p, "nome_nascimento", None, c1)]
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == p
+
+
 # ------------------------------------------------------------------ idempotencia e fronteiras
 
 def test_rodar_duas_vezes_nao_duplica_nem_muda_nada(base_camara_e_tse2026):
@@ -415,7 +467,11 @@ def test_sistema_desconhecido_falha_alto(banco):
 RAW_REAL = os.environ.get("PORTAL_RAW_REAL")
 
 
-@pytest.mark.skipif(not RAW_REAL, reason="exige a camada bruta real: PORTAL_RAW_REAL=<raw/ coletado>")
+@pytest.mark.skipif(not RAW_REAL, reason=(
+    "NAO VERIFICADO: o piso de 70% de aceite (77,8% medido, 504 de 648 deputados da legislatura 57 contra o "
+    "TSE 2026 real) e o numero principal da Tarefa 8 e so e checado com a camada bruta real. Para verificar: "
+    "PORTAL_RAW_REAL=<pasta raw/ com camara_arquivos/deputados e tse_cdn/consulta_cand_2026 coletados> "
+    "pytest tests/test_pipeline_identidade.py -k piso_de_aceite -rs"))
 def test_piso_de_aceite_na_fonte_real(banco, tmp_path):
     """648 deputados da legislatura 57 contra os candidatos reais do TSE 2026: o piso de 70% e medido
     na fonte, nao na fixture (a fixture so tem SP e RJ e nao tem como alcancar o piso)."""
@@ -432,7 +488,8 @@ def test_piso_de_aceite_na_fonte_real(banco, tmp_path):
     cid_tse = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u",
                                   ultimo(tse.FONTE, "consulta_cand_2026").as_posix(), "ok", 1, None)
     load.carregar_tse_candidatos(banco, cid_tse)
-    r = identidade.resolver(banco, "camara", 2026)
+    escopo = [uri.rsplit("/", 1)[1] for uri in leg57["uri"]]
+    r = identidade.resolver(banco, "camara", 2026, escopo=escopo)
     total = leg57.height
     assert total == 648
     assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos == total

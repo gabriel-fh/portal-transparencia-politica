@@ -22,6 +22,7 @@ Duas regras de projeto:
 Limite conhecido: pessoa com decisao humana em qualquer eleicao nao e resolvida de novo, nem para
 outra eleicao. E o erro para o lado seguro (o item some da automacao, nao ganha identidade errada).
 """
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from portal import identity
@@ -52,10 +53,21 @@ def _confianca(score: float) -> float:
     return min(1.0, round(score, 3))
 
 
-def resolver(conn, sistema: str, ano_tse: int) -> Resumo:
+def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None = None) -> Resumo:
     """Casa os registros de `sistema` com as candidaturas de `ano_tse` e grava aceites e fila.
 
     Idempotente. Uma transacao: ou grava tudo ou nada.
+
+    `escopo` e uma colecao de `id_externo` do sistema; o padrao (None) e todos os registros, que e o
+    que um backfill quer (deputado que disputou 2018 tem de casar quando alguem resolve 2018). Com
+    escopo, so esses registros entram no bloqueio, nas escritas e no `Resumo`, e a soma dos baldes e o
+    tamanho do escopo que existe no banco.
+
+    A TAXA DE ACEITE E PROPRIEDADE DO ESCOPO, nao da funcao. Medido em 2026-11-05, ambos corretos:
+    77,8% (504 de 648) e o numero de (camara, legislatura 57, TSE 2026), o escopo dos deputados em
+    exercicio; 8,9% (701 de 7889) e o do cadastro inteiro da Camara contra 2026, em que 84% nunca
+    disputou 2026. O piso de 70% vale so para o primeiro. Quem rodar o segundo e ler 8,9% como
+    regressao esta enganado.
     """
     if sistema not in CARGO_DO_SISTEMA:
         raise ValueError(f"sistema {sistema!r} sem resolucao de identidade (esperado: {sorted(CARGO_DO_SISTEMA)})")
@@ -71,7 +83,10 @@ def resolver(conn, sistema: str, ano_tse: int) -> Resumo:
     pessoa_de: dict[str, int] = {}
     registros: list[Registro] = []
     com_humano = 0
+    escopo = None if escopo is None else set(escopo)
     for id_externo, pessoa_id, nome, nascimento, tem_humano in linhas:
+        if escopo is not None and id_externo not in escopo:
+            continue
         if tem_humano:
             com_humano += 1
             continue
