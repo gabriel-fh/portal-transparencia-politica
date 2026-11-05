@@ -420,29 +420,59 @@ def _gravado_no_csv():
 
 
 def _plenario_esperado():
+    """(presencas, sessoes_no_periodo, primeira, ultima, maior_intervalo_sem_presenca), refeito sobre o CSV cru."""
     ev, pr = _gravado_no_csv()
     sessoes = pr.filter((pl.col("descricaoTipo") == "Sessão Deliberativa") & (pl.col("situacao") != "Cancelada"))
-    datas = sorted({(r["idEvento"], r["dataHoraInicio"][:10]) for r in sessoes.iter_rows(named=True)})
+    linha = sorted({(r["dataHoraInicio"], int(r["idEvento"])) for r in sessoes.iter_rows(named=True)})
+    ordem = {evento: k for k, (_, evento) in enumerate(linha)}
     esperado = {}
     for dep, grupo in sessoes.group_by("idDeputado"):
-        ds = sorted(r["dataHoraInicio"][:10] for r in grupo.iter_rows(named=True))
-        no_periodo = len({e for e, d in datas if ds[0] <= d <= ds[-1]})
-        esperado[dep[0]] = (len(ds), no_periodo, round(100.0 * len(ds) / no_periodo, 1))
+        marcas = sorted((ordem[int(r["idEvento"])], r["dataHoraInicio"][:10]) for r in grupo.iter_rows(named=True))
+        os_ = [o for o, _ in marcas]
+        esperado[dep[0]] = (len(os_), os_[-1] - os_[0] + 1, marcas[0][1], marcas[-1][1],
+                            max([b - a - 1 for a, b in zip(os_, os_[1:])] or [0]))
     return esperado
 
 
 def test_plenario_so_conta_sessao_deliberativa_e_confere_com_o_csv(banco, base_presenca):
-    obtido = {i: (n, d, float(p)) for i, n, d, p in banco.execute(
-        "select i.id_externo, v.sessoes_presente, v.sessoes_no_periodo, v.percentual_presente from vw_presenca_plenario v "
-        "join pessoa_identificador i on i.pessoa_id = v.pessoa_id and i.sistema = 'camara'")}
+    obtido = {i: (n, d, str(a), str(b), g) for i, n, d, a, b, g in banco.execute(
+        "select i.id_externo, v.presencas, v.sessoes_no_periodo, v.primeira, v.ultima, v.maior_intervalo_sem_presenca "
+        "from vw_presenca_plenario v join pessoa_identificador i on i.pessoa_id = v.pessoa_id and i.sistema = 'camara'")}
     esperado = _plenario_esperado()
     assert obtido == esperado and len(esperado) > 80
+    # o intervalo tem de ter o que medir: ha quem tenha faltado sessoes no meio e quem nunca tenha
+    assert any(v[4] > 0 for v in esperado.values()) and any(v[4] == 0 for v in esperado.values())
     # comissao ficou de fora: ha quem tenha presenca em comissao a mais do que em Plenario
     total = dict(banco.execute(
         "select i.id_externo, v.eventos_presente from vw_presenca v "
         "join pessoa_identificador i on i.pessoa_id = v.pessoa_id and i.sistema = 'camara'").fetchall())
     assert any(total[i] > obtido[i][0] for i in obtido)
-    assert all(0 < p <= 100 for _, _, p in obtido.values())
+
+
+def test_a_view_do_plenario_nao_tem_taxa(banco, base_presenca):
+    """Ruling 102: nenhuma coluna que seja presencas / sessoes_no_periodo, nem com outro nome."""
+    colunas = {r[0] for r in banco.execute(
+        "select column_name from information_schema.columns where table_name = 'vw_presenca_plenario'")}
+    assert colunas == {"pessoa_id", "presencas", "sessoes_no_periodo", "primeira", "ultima", "maior_intervalo_sem_presenca"}
+    for pessoa, presencas, no_periodo in banco.execute(
+            "select pessoa_id, presencas, sessoes_no_periodo from vw_presenca_plenario").fetchall():
+        assert presencas <= no_periodo      # as partes, nao uma medida
+
+
+def test_o_intervalo_conta_sessoes_e_nao_dias(banco, base_presenca):
+    """Duas sessoes no mesmo dia seguidas: o intervalo e contado em sessoes. Pessoa sintetica presente na 1a e na 4a."""
+    pessoa = banco.execute("insert into pessoa (nome_civil, coleta_id) values ('SINTETICA', %s) returning id",
+                           (_ultima_coleta(banco),)).fetchone()[0]
+    banco.execute("insert into mandato (pessoa_id, cargo, inicio, coleta_id) values (%s, 'deputado_federal', '2023-02-01', %s)",
+                  (pessoa, _ultima_coleta(banco)))
+    sessoes = [r[0] for r in banco.execute(
+        "select e.id from evento e where e.tipo = 'Sessão Deliberativa' and not e.cancelado "
+        "and exists (select 1 from presenca p where p.evento_id = e.id) order by e.data_hora, e.id limit 6")]
+    for k in (0, 3):
+        banco.execute("insert into presenca (evento_id, pessoa_id, coleta_id) values (%s, %s, %s)",
+                      (sessoes[k], pessoa, _ultima_coleta(banco)))
+    assert banco.execute("select presencas, sessoes_no_periodo, maior_intervalo_sem_presenca from vw_presenca_plenario "
+                         "where pessoa_id = %s", (pessoa,)).fetchone() == (2, 4, 2)
 
 
 def test_sessao_sem_lista_de_presenca_nao_entra_no_denominador(banco, base_presenca):
@@ -457,7 +487,7 @@ def test_sessao_sem_lista_de_presenca_nao_entra_no_denominador(banco, base_prese
     assert por_pessoa <= com_lista
 
 
-def test_quem_nunca_registrou_presenca_no_plenario_nao_ganha_percentual(banco, base_presenca):
+def test_quem_nunca_registrou_presenca_no_plenario_nao_aparece_no_plenario(banco, base_presenca):
     """O grupo que seria difamado: tem mandato, nenhuma presenca em Plenario, e nao pode aparecer."""
     ev, pr = _gravado_no_csv()
     com_plenario = set(pr.filter((pl.col("descricaoTipo") == "Sessão Deliberativa")
@@ -477,7 +507,7 @@ def test_quem_nunca_registrou_presenca_no_plenario_nao_ganha_percentual(banco, b
 def test_mandato_que_nao_cobre_o_periodo_tira_a_pessoa_do_plenario(banco, base_presenca):
     pessoa = _pessoa(banco, 160518)
     assert banco.execute("select count(*) from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0] == 1
-    ultima = banco.execute("select ultima_presenca from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
+    ultima = banco.execute("select ultima from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
     # o mandato acaba um dia ANTES da ultima presenca: nao cobre o periodo, e a pessoa sai
     banco.execute("update mandato set fim = %s::date - 1 where pessoa_id = %s", (ultima, pessoa))
     assert banco.execute("select count(*) from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0] == 0
@@ -523,7 +553,7 @@ def _ultima_coleta(conn):
 
 
 def _plenario(conn, pessoa):
-    return conn.execute("select sessoes_presente, sessoes_no_periodo from vw_presenca_plenario where pessoa_id = %s",
+    return conn.execute("select presencas, sessoes_no_periodo from vw_presenca_plenario where pessoa_id = %s",
                         (pessoa,)).fetchone()
 
 
@@ -531,7 +561,7 @@ def test_sessao_sem_lista_no_meio_do_periodo_nao_entra_no_denominador(banco, bas
     """Sessao sintetica sem nenhuma presenca, em data DENTRO da janela de todos: a lista ausente nao e falta."""
     pessoa = _pessoa(banco, 160518)
     antes = _plenario(banco, pessoa)
-    dia = banco.execute("select primeira_presenca + 1 from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
+    dia = banco.execute("select primeira + 1 from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
     _inserir_evento(banco, "sintetico-sem-lista", dia, "Encerrada")
     assert _plenario(banco, pessoa) == antes
 
@@ -540,7 +570,7 @@ def test_sessao_plenaria_cancelada_nao_entra_no_denominador_mesmo_com_lista(banc
     """A fonte lista presenca em evento cancelado (116 linhas em 2025): a sessao cancelada nao aconteceu."""
     pessoa = _pessoa(banco, 160518)
     antes = _plenario(banco, pessoa)
-    dia = banco.execute("select primeira_presenca + 1 from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
+    dia = banco.execute("select primeira + 1 from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
     cancelada = _inserir_evento(banco, "sintetico-cancelada", dia, "Cancelada")
     banco.execute("insert into presenca (evento_id, pessoa_id, coleta_id) values (%s, %s, %s)",
                   (cancelada, _pessoa(banco, 160598), _ultima_coleta(banco)))
@@ -555,7 +585,7 @@ def test_mandato_de_senador_nao_cobre_o_periodo_do_plenario(banco, base_presenca
 
 def test_mandato_que_comeca_depois_da_primeira_presenca_nao_cobre_o_periodo(banco, base_presenca):
     pessoa = _pessoa(banco, 160518)
-    primeira = banco.execute("select primeira_presenca from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
+    primeira = banco.execute("select primeira from vw_presenca_plenario where pessoa_id = %s", (pessoa,)).fetchone()[0]
     banco.execute("update mandato set inicio = %s::date + 1 where pessoa_id = %s", (primeira, pessoa))
     assert _plenario(banco, pessoa) is None
 
@@ -567,3 +597,29 @@ def test_cobertura_separa_cancelado_de_sem_lista(banco, base_presenca):
     depois = banco.execute("select coalesce(sum(cancelados), 0), coalesce(sum(sem_lista_de_presenca), 0) from vw_presenca_cobertura "
                            "where ano = 2025 and tipo = 'Seminário'").fetchone()
     assert depois == (antes[0] + 1, antes[1])
+
+
+def test_a_view_do_plenario_leva_a_regra_de_apresentacao_e_as_medidas(banco, base_presenca):
+    """Ruling 102: a regra para a Tarefa 12 e os numeros medidos moram no comentario da view."""
+    texto = banco.execute("select obj_description('vw_presenca_plenario'::regclass, 'pg_class')").fetchone()[0]
+    for trecho in ("NAO HA TAXA", "REGRA PARA A APRESENTACAO (Tarefa 12)", "nao renderizar percentual",
+                   "554 pessoas com linha, 15 com menos de 10 presencas, 7 com presencas/periodo abaixo de 50%",
+                   "2 presencas em 98 sessoes entre 11/03 e 25/11", "maior_intervalo_sem_presenca"):
+        assert trecho in texto, trecho
+
+
+def test_a_ordem_das_sessoes_e_a_do_tempo_e_nao_a_da_insercao(banco, base_presenca):
+    """Sessoes sinteticas inseridas fora da ordem cronologica: o intervalo tem de seguir o tempo, nao o id."""
+    c = _ultima_coleta(banco)
+    def pessoa(nome):
+        p = banco.execute("insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id", (nome, c)).fetchone()[0]
+        banco.execute("insert into mandato (pessoa_id, cargo, inicio, coleta_id) values (%s, 'deputado_federal', '2023-02-01', %s)", (p, c))
+        return p
+    a, b = pessoa("SINTETICA A"), pessoa("SINTETICA B")
+    s1 = _inserir_evento(banco, "sint-ordem-1", "2024-03-01", "Encerrada")
+    s3 = _inserir_evento(banco, "sint-ordem-3", "2024-03-03", "Encerrada")
+    s2 = _inserir_evento(banco, "sint-ordem-2", "2024-03-02", "Encerrada")      # inserida por ultimo, no meio do tempo
+    for evento, quem in ((s1, a), (s3, a), (s2, b)):
+        banco.execute("insert into presenca (evento_id, pessoa_id, coleta_id) values (%s, %s, %s)", (evento, quem, c))
+    assert banco.execute("select presencas, sessoes_no_periodo, maior_intervalo_sem_presenca from vw_presenca_plenario "
+                         "where pessoa_id = %s", (a,)).fetchone() == (2, 3, 1)
