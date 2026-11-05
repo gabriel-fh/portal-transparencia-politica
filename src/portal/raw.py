@@ -16,19 +16,14 @@ ARQUIVO = "dados.parquet"
 
 
 def agora() -> datetime:
-    """Instante real da coleta, em UTC. Ponto de injecao: testes substituem `raw.agora`."""
-    return datetime.now(UTC)
+    """Instante real da coleta, em UTC. Ponto de injecao: testes substituem `raw.agora`.
 
-
-def hoje() -> date:
-    """Dia da coleta, SEMPRE em UTC (nunca o dia local da maquina).
-
-    Particao em disco, indice unico de `coleta` e o dia dentro de `dt_coleta` precisam concordar, e
-    uma particao cujo significado muda com o fuso do host nao e reproduzivel (servidor pode rodar
-    em outra regiao). Consequencia aceita: uma coleta as 21h em Brasilia cai na particao do dia
-    UTC seguinte. Nao trocar por `date.today()`.
+    O dia da coleta deriva SEMPRE deste instante em UTC, nunca da data local da maquina (nao usar
+    `date.today()`): uma particao cujo significado muda com o fuso do host nao e reproduzivel, e o
+    servidor pode rodar em outra regiao. Consequencia aceita: uma coleta as 21h em Brasilia cai na
+    particao do dia UTC seguinte.
     """
-    return agora().date()
+    return datetime.now(UTC)
 
 
 def caminho(fonte: str, recurso: str, dt_coleta: date) -> Path:
@@ -39,6 +34,9 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
     """Grava o Parquet da particao do dia (substituindo o anterior) e so entao registra em `coleta`.
 
     Ordem importa: uma linha em `coleta` afirma que a copia bruta existe.
+
+    O dia da particao, o dia do indice unico de `coleta` e o dia dentro de `dt_coleta` saem todos do
+    mesmo instante UTC (`agora()`), para concordarem. Nunca derivar o dia da data local.
     """
     instante = agora()
     pasta = caminho(fonte, recurso, instante.date())
