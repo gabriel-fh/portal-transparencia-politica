@@ -168,22 +168,21 @@ def _data_confirmada(registro: Registro, candidato: Registro) -> bool:
 def _ordem_candidato(registro: Registro, score: float, candidato: Registro) -> tuple:
     """Ordem de preferencia entre os candidatos de um registro: o melhor fica em primeiro.
 
-    A data confirmada vem ANTES do score (Ruling 17). Com nomes identicos os dois empatam em 1,0,
-    porque o verdadeiro recebe min(1, 1*0,75+0,25) e o homonimo de data divergente recebe 1,0 cru.
-    Decidir esse empate pelo id escolhia o candidato pela ordem alfabetica do identificador: o par
-    verdadeiro saia do resultado e o revisor recebia o nome do ser humano errado como unico
-    candidato, sem caminho para o outro. Aceite nao muda (exige data igual de todo jeito), mas quem
-    o humano ve, muda.
+    Score primeiro, data confirmada como desempate, id em ultimo (Ruling 21).
 
-    A preferencia por data confirmada vale so acima do limiar de rejeicao. O indice de data exata
-    junta duas pessoas quaisquer de mesmo aniversario; sem essa ressalva, um estranho de nome
-    completamente diferente viraria o melhor candidato, cairia em REJEICAO pelo nome fraco, e o
-    homonimo de nome identico nem chegaria a fila. Perda silenciosa no lugar de uma decisao.
+    O desempate por data existe porque, com nomes identicos, o verdadeiro e o homonimo empatam em
+    1,0: o verdadeiro recebe min(1, 1*0,75+0,25) e o homonimo de data divergente recebe 1,0 cru.
+    Antes quem decidia esse empate era a ordem alfabetica do id, e o par verdadeiro saia do
+    resultado: o revisor recebia o nome do SER HUMANO ERRADO como unico candidato, sem caminho para
+    o outro. O aceite nao mudava (exige data igual de todo jeito), mas quem o humano le, mudava.
 
-    Ultimo criterio e o id, para a mesma entrada dar sempre a mesma saida.
+    A data NAO vem antes do score, e isso foi medido e nao suposto. O indice de data exata junta
+    duas pessoas quaisquer de mesmo aniversario, e com a data na frente um estranho de nome
+    completamente diferente passava na frente de um candidato de nome identico: a 0,7030 ele ja
+    vencia, e o homonimo de 1,0 desaparecia da fila. Quem o revisor precisa ver e o nome identico,
+    que ou e a pessoa certa com erro de digitacao na data, ou e justamente o homonimo a descartar.
     """
-    plausivel = _data_confirmada(registro, candidato) and score >= REJEICAO_ABAIXO
-    return (not plausivel, -score, candidato.sistema, candidato.id_externo)
+    return (-score, not _data_confirmada(registro, candidato), candidato.sistema, candidato.id_externo)
 
 
 def _motivo_data(registro: Registro, candidato: Registro) -> str:

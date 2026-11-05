@@ -313,21 +313,38 @@ def test_candidato_com_data_confirmada_vence_o_homonimo_no_desempate():
 
 
 def test_coincidencia_de_data_com_nome_alheio_nao_tira_o_melhor_nome_da_fila():
-    """Contrapeso do Ruling 17: data confirmada sobe na ordem, mas nao acima do limiar de rejeicao.
+    """Ruling 21: o candidato de nome identico sempre vence o estranho de mesmo aniversario.
 
-    O indice de data exata junta duas pessoas quaisquer que fazem aniversario no mesmo dia. Se a
-    data confirmada vencesse sozinha, esse estranho (0,6679) viraria o melhor candidato, cairia em
-    REJEICAO por nome fraco e o homonimo de nome identico nem chegaria a fila: perda silenciosa.
+    O indice de data exata junta duas pessoas quaisquer que fazem aniversario no mesmo dia. Quem o
+    revisor precisa ver e o homonimo de nome identico: ou e a pessoa certa com erro de digitacao na
+    data, ou e exatamente o homonimo que ele tem de descartar. O estranho e ruido de colisao de
+    aniversario.
+
+    A versao anterior deste teste usava um unico estranho de 0,6679 e passava tanto na ordenacao
+    certa quanto na errada, porque aquele score ficava abaixo do limiar de rejeicao. O buraco estava
+    logo ACIMA da linha. Por isso aqui a banda e varrida dos dois lados de 0,70: a propriedade nao
+    pode depender de onde um limiar esta.
     """
     nasc = date(1970, 4, 12)
-    estranho = Registro("tse", "100", "MARIA APARECIDA COSTA", nasc)
     homonimo = Registro("tse", "900", "JOSE CARLOS DA SILVA", date(1971, 8, 30))
-    pares = identity.casar(
-        [Registro("camara", "1", "JOSE CARLOS DA SILVA", nasc)], [estranho, homonimo]
-    )
-    assert len(pares) == 1
-    assert pares[0].candidato.id_externo == "900"
-    assert pares[0].decisao is identity.Decisao.FILA
+    estranhos = [
+        "RITA BORGES PEIXOTO",       # 0,6198
+        "MARIA APARECIDA COSTA",     # 0,6679
+        "HELENA BARBOSA MOREIRA",    # 0,7030, logo acima do limiar de rejeicao
+        "JOANA RIBEIRO DA COSTA",    # 0,7448
+        "JUREMA CARDOSO SA",         # 0,7575
+    ]
+    for nome in estranhos:
+        # id menor de proposito: o estranho venceria tambem pelo desempate de id
+        estranho = Registro("tse", "100", nome, nasc)
+        assert identity.pontuar("JOSE CARLOS DA SILVA", nome, nasc, nasc) < 0.95, "estranho nao e aceitavel"
+        pares = identity.casar(
+            [Registro("camara", "1", "JOSE CARLOS DA SILVA", nasc)], [estranho, homonimo]
+        )
+        assert len(pares) == 1
+        assert pares[0].candidato.id_externo == "900", f"{nome} roubou a vaga do homonimo"
+        assert pares[0].score == 1.0
+        assert pares[0].decisao is identity.Decisao.FILA
 
 
 def test_janela_de_bloqueio_e_de_um_ano_de_ponta_a_ponta():
