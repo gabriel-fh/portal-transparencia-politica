@@ -78,13 +78,16 @@ from psycopg.types.json import Jsonb
 from portal.config import Settings
 from portal.pipeline import identidade
 
-# Toda tabela com chave estrangeira para `pessoa`. Medido com `grep -rn "references pessoa" sql/`:
-# sao estas seis e mais `pessoa.fundida_em`, que a propria fusao escreve. Uma tabela esquecida e o
-# defeito tipico desta operacao, e um teste que so confere o total nao a pega: por isso a lista e
-# explicita, `movidos` traz uma chave por tabela mesmo quando a contagem e zero, e a pos-condicao
+# Toda tabela com chave estrangeira para `pessoa`. Eram seis na Tarefa 8b (medido com `grep -rn
+# "references pessoa" sql/`) e a Tarefa 9 trouxe `voto`: a lista e escrita a mao, e foi exatamente
+# assim que `voto` ficaria para tras. `test_toda_tabela_com_chave_para_pessoa_esta_na_fusao...` le o
+# catalogo do Postgres e compara com esta lista, entao a proxima tabela com chave para `pessoa` quebra
+# aquele teste em vez de passar em silencio. Mais `pessoa.fundida_em`, que a propria fusao escreve.
+# Uma tabela esquecida e o defeito tipico desta operacao, e um teste que so confere o total nao a
+# pega: `movidos` traz uma chave por tabela mesmo quando a contagem e zero, e a pos-condicao
 # `_exigir_nada_sobrou` reconfere linha por linha.
 TABELAS = ("pessoa_alias", "pessoa_identificador", "mandato", "candidatura", "filiacao",
-           "identidade_decisao")
+           "identidade_decisao", "voto")
 
 # Os sistemas do indice unico parcial da 009 (`where sistema in ('camara','senado','tse')`). 'tcu' e
 # 'cgu' ficam de fora la porque podem ter varios identificadores por pessoa, e por isso tambem nao
@@ -99,7 +102,7 @@ LIMITE_DO_GRUPO = 2
 # Tabelas em que sobrar linha na absorvida e DEFEITO, e nao caso legitimo. Fora da lista ficam
 # `pessoa_alias` e `filiacao` (fato identico nas duas pessoas nao e movido nem apagado) e
 # `pessoa_identificador` (o 'tse' retido pelo Ruling 89).
-SEM_RESIDUO = ("mandato", "candidatura", "identidade_decisao")
+SEM_RESIDUO = ("mandato", "candidatura", "identidade_decisao", "voto")
 
 # Ruling 93: identidade POR LINHA do que moveu, nao so a contagem, porque desfazer uma fusao errada
 # e correcao de dado e nao arqueologia. `mandato`, `filiacao` e `pessoa_alias` nao tem coluna que
@@ -111,6 +114,8 @@ CHAVE_DA_LINHA = {
     "candidatura": "id::text",
     "filiacao": "partido || '|' || coalesce(inicio::text, '') || '|' || coalesce(fim::text, '')",
     "identidade_decisao": "id::text",
+    # a chave natural do voto: uma pessoa vota uma vez por votacao
+    "voto": "votacao_id::text",
 }
 
 # Uma reatribuicao por tabela, em constante, pelo mesmo motivo que `LIBERAR_LIGACAO_REBAIXADA` em
@@ -153,6 +158,10 @@ MOVER: dict[str, str] = {
     # sob um id so.
     "identidade_decisao":
         "update identidade_decisao set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
+    # o voto acompanha a pessoa: sem isto o historico de votacao do mesmo ser humano ficaria partido em
+    # dois, que e a promessa central do portal. Colisao (a mesma votacao nas duas) e recusada antes.
+    "voto":
+        "update voto set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
 }
 
 # Ruling 92: mesma `(partido, inicio)` com `fim` diferente NAO e duplicata, e conflito de dado entre
@@ -381,8 +390,9 @@ def _exigir_sem_colisao_de_mandato(conn, manter: int, absorver: int) -> None:
     """`mandato` tem unique (pessoa_id, cargo, inicio): duas linhas na mesma chave colidiriam.
 
     Fundi-las pediria deduplicar, e deduplicar e apagar: fora do desenho desta tarefa. NAO alcancavel
-    por carregador nenhum hoje (so `carregar_senado_mandatos` escreve mandato, e duas pessoas com
-    identificador 'senado' ja sao recusadas antes), e esta guarda existe porque "nao alcancavel hoje"
+    por carregador nenhum hoje (so os carregadores de mandato do Senado e da Camara escrevem mandato, o
+    cargo de cada um e outro, e duas pessoas com identificador do mesmo sistema ja sao recusadas
+    antes), e esta guarda existe porque "nao alcancavel hoje"
     ja deixou de ser verdade duas vezes neste projeto, as duas por causa de um conserto.
     """
     conflito = conn.execute(
@@ -397,6 +407,24 @@ def _exigir_sem_colisao_de_mandato(conn, manter: int, absorver: int) -> None:
             f"as duas pessoas tem mandato na mesma chave ({cargo!r} desde {inicio}): a linha "
             f"{da_absorvida} da pessoa {absorver} e a {da_mantida} da pessoa {manter}. Mover violaria "
             f"a unicidade de mandato e juntar as duas seria apagar uma: a fusao nao apaga fato")
+
+
+def _exigir_sem_colisao_de_voto(conn, manter: int, absorver: int) -> None:
+    """`voto` tem unique (votacao_id, pessoa_id): o mesmo ser humano nao vota duas vezes na mesma votacao.
+
+    Se as duas pessoas tem voto na mesma votacao, uma das duas atribuicoes esta errada (a identidade
+    grudou o voto na pessoa errada) e o cpf_hash igual nao diz qual: a fusao nao escolhe e nao apaga.
+    """
+    conflito = conn.execute(
+        "select a.id, b.id, a.votacao_id from voto a join voto b on b.pessoa_id = %(manter)s "
+        "and b.votacao_id = a.votacao_id where a.pessoa_id = %(absorver)s order by a.id limit 1",
+        {"manter": manter, "absorver": absorver}).fetchone()
+    if conflito is not None:
+        da_absorvida, da_mantida, votacao = conflito
+        raise ValueError(
+            f"as duas pessoas tem voto na mesma votacao ({votacao}): o voto {da_absorvida} e da pessoa "
+            f"{absorver} e o {da_mantida} e da pessoa {manter}. O mesmo ser humano nao vota duas vezes "
+            f"na mesma votacao, logo uma das atribuicoes esta errada, e a fusao nao escolhe nem apaga fato")
 
 
 def _coleta_da_evidencia(conn, absorver: int, coleta_da_pessoa: int) -> int:
@@ -529,6 +557,7 @@ def executar(conn, manter: int, absorver: int, evidencia: str) -> int:
         retidos = _exigir_sem_colisao_de_identificador(conn, manter, absorver)
         _exigir_sem_colisao_de_vaga(conn, manter, absorver)
         _exigir_sem_colisao_de_mandato(conn, manter, absorver)
+        _exigir_sem_colisao_de_voto(conn, manter, absorver)
 
         # Lido ANTES de mover, senao nao ha o que ler depois. A coleta da evidencia depende de a
         # absorvida AINDA ter as decisoes dela: era aqui que estava o defeito da primeira versao.
