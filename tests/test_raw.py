@@ -102,3 +102,60 @@ def test_dt_coleta_e_o_instante_real_e_o_dia_utc_bate_com_a_particao(conn, tmp_r
     # metade 2: o dia UTC do instante e o da particao em disco
     particao = next((tmp_raw / "t" / "inst").glob("dt_coleta=*")).name
     assert particao == f"dt_coleta={dia_utc.isoformat()}"
+
+
+def test_particao_e_dia_utc_com_relogio_congelado_em_outro_dia_local(conn, tmp_raw, monkeypatch):
+    # 02:00Z do dia 5 e 23:00 do dia 4 em Brasilia: o dia local difere do UTC, em qualquer hora/maquina
+    instante = datetime(2026, 11, 5, 2, 0, tzinfo=UTC)
+    monkeypatch.setattr(raw, "agora", lambda: instante)
+    cid = raw.gravar(conn, "t", "utc", "u", pl.DataFrame({"v": ["1"]}))
+    gravado, dia_utc = conn.execute(
+        "select dt_coleta, (dt_coleta at time zone 'UTC')::date from coleta where id = %s", (cid,)
+    ).fetchone()
+    assert gravado == instante
+    assert dia_utc == date(2026, 11, 5)
+    assert [p.name for p in (tmp_raw / "t" / "utc").iterdir()] == ["dt_coleta=2026-11-05"]
+
+
+@pytest.fixture
+def escrita_quebrada(monkeypatch):
+    """Faz `write_parquet` gravar bytes parciais no arquivo e falhar, ja com o temporario existindo."""
+    def quebrar(self, arquivo, *args, **kwargs):
+        Path(arquivo).write_bytes(b"PAR1 pela metade")
+        raise OSError("disco cheio")
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", quebrar)
+
+
+def test_falha_durante_a_escrita_nao_deixa_rastro_nem_linha(conn, tmp_raw, escrita_quebrada):
+    antes = conn.execute("select count(*) from coleta").fetchone()[0]
+    with pytest.raises(OSError):
+        raw.gravar(conn, "t", "meio", "u", pl.DataFrame({"v": ["1"]}))
+    assert conn.execute("select count(*) from coleta").fetchone()[0] == antes
+    assert not [p for p in tmp_raw.rglob("*") if p.is_file()]  # nem dados.parquet nem temporario
+
+
+def test_falha_na_recoleta_preserva_o_parquet_anterior(conn, tmp_raw, monkeypatch):
+    raw.gravar(conn, "t", "bom", "u", pl.DataFrame({"v": ["bom"]}))
+    arquivo = next(tmp_raw.rglob("dados.parquet"))
+    bytes_antes = arquivo.read_bytes()
+    linha_antes = conn.execute("select id, url, registros from coleta where recurso = 'bom'").fetchall()
+
+    def quebrar(self, destino, *args, **kwargs):
+        Path(destino).write_bytes(b"PAR1 pela metade")
+        raise OSError("disco cheio")
+
+    with monkeypatch.context() as m:
+        m.setattr(pl.DataFrame, "write_parquet", quebrar)
+        with pytest.raises(OSError):
+            raw.gravar(conn, "t", "bom", "outra", pl.DataFrame({"v": ["novo", "novo2"]}))
+
+    assert arquivo.read_bytes() == bytes_antes
+    assert raw.ler("t", "bom")["v"].to_list() == ["bom"]
+    assert sorted(p.name for p in arquivo.parent.iterdir()) == ["dados.parquet"]
+    assert conn.execute("select id, url, registros from coleta where recurso = 'bom'").fetchall() == linha_antes
+
+
+def test_registrar_coleta_rejeita_datetime_sem_fuso(conn):
+    with pytest.raises(ValueError, match="fuso"):
+        db.registrar_coleta(conn, "t", "r", "u", "c", "ok", 1, None, datetime(2026, 11, 4, 12, 0))
