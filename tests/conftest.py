@@ -39,6 +39,27 @@ def conn(dsn_teste):
         c.rollback()
 
 
+BANCO_CONCORRENCIA = "portal_test_concorrencia"
+
+
+@pytest.fixture
+def dsn_concorrencia():
+    """DSN de um banco proprio, para teste de CONCORRENCIA de verdade (duas conexoes).
+
+    A fixture `conn` nao serve para isso: ela desfaz tudo por rollback, e nada do que ela escreve e
+    visivel de outra conexao. Aqui o schema e os dados sao commitados, entao o banco e descartavel e
+    recriado a cada teste que o pede.
+    """
+    with psycopg.connect(DSN_ADMIN, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("drop database if exists {} with (force)").format(sql.Identifier(BANCO_CONCORRENCIA)))
+        admin.execute(sql.SQL("create database {}").format(sql.Identifier(BANCO_CONCORRENCIA)))
+    yield conninfo.make_conninfo(DSN_ADMIN, dbname=BANCO_CONCORRENCIA)
+    with psycopg.connect(DSN_ADMIN, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("drop database if exists {} with (force)").format(sql.Identifier(BANCO_CONCORRENCIA)))
+
+
 @pytest.fixture
 def sql_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "sql"
