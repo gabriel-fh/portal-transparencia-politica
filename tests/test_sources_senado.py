@@ -497,3 +497,17 @@ def test_carga_de_senadores_rejeita_coleta_de_mandatos(banco, tmp_raw, amostra_m
     cid = _gravar_mandatos(banco, amostra_mandatos)
     with pytest.raises(LookupError):
         load.carregar_senado_senadores(banco, cid)
+
+
+def test_mandato_so_vai_para_a_pessoa_do_sistema_senado_quando_o_id_colide(banco, tmp_raw, amostra_mandatos):
+    # deputado da Camara com o mesmo id_externo '5672': o mandato de senador nao pode ir para ele
+    cid0 = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
+    outro = banco.execute("insert into pessoa (nome_civil, coleta_id) values ('Deputado', %s) returning id",
+                          (cid0,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
+        "values (%s, 'camara', '5672', 1, 'fonte_direta', %s)", (outro, cid0))
+    senador = _pessoa_senado(banco, "5672")
+    cid = _gravar_mandatos(banco, amostra_mandatos)
+    assert load.carregar_senado_mandatos(banco, cid) == 1
+    assert banco.execute("select pessoa_id from mandato").fetchall() == [(senador,)]
