@@ -89,10 +89,17 @@ class Resumo:
 
 
 class InvarianteViolada(RuntimeError):
-    """A pos-condicao de `_exigir_invariante` reprovou a transacao. Nao e erro de quem chamou.
+    """A pos-condicao de `_exigir_invariante` reprovou a transacao, que ja foi desfeita.
 
-    Significa que uma transicao deste modulo deixou atribuicao e evidencia em desacordo. Quem receber
-    isto nao deve tratar: e defeito de codigo, e a transacao ja foi desfeita.
+    DUAS causas possiveis, e o chamador precisa saber a diferenca:
+
+    1. defeito de codigo, quando uma transicao deste modulo deixou atribuicao e evidencia em desacordo;
+    2. corrida perdida, quando outro escritor commitou entre a leitura do bloqueio e a escrita (o
+       aceite gravaria decisao sem a ligacao, porque a guarda do `update` nao casa mais).
+
+    Entao: REPETIR UMA VEZ. Se a segunda tentativa passar, era corrida; se levantar de novo, e defeito
+    de codigo e precisa de gente. Tratar como defeito na primeira ocorrencia acorda um humano onde
+    bastava tentar de novo; tratar como corrida para sempre esconde defeito atras de retentativa.
     """
 
 
@@ -137,7 +144,15 @@ def _exigir_invariante(conn, candidaturas: Collection[int]) -> None:
 
     Pega tambem o caso de concorrencia em que a ligacao foi para outra pessoa entre a leitura do
     bloqueio e a escrita: ali o aceite gravaria decisao sem ligacao, e agora a rodada falha alto e e
-    repetida, em vez de publicar evidencia que o banco contradiz.
+    repetida (ver `InvarianteViolada`: repetir uma vez, reincidencia e defeito), em vez de publicar
+    evidencia que o banco contradiz.
+
+    O QUE ELA NAO COBRE, e nao suponha que cobre: ela confere CONSISTENCIA (a ligacao concorda com a
+    evidencia viva), e nao AUTORIZACAO (se a pessoa certa recebeu a atribuicao). Estado com a forma
+    certa atribuido a pessoa ERRADA passa por aqui sem uma reclamacao: medido, desarmar a guarda de
+    candidatura ocupada do Ruling 81 nao produz nenhuma `InvarianteViolada`. Quem garante autorizacao
+    e aquela guarda, pela decisao, mais as guardas de `aprovar`. Esta funcao e a rede da forma, nao
+    do merito.
     """
     ids = sorted({int(cid) for cid in candidaturas})
     if not ids:
@@ -270,9 +285,14 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     # registros cujo par desta eleicao o humano APROVOU: balde `ja_decididos` quando a rodada nao tem
     # mais nada a avaliar neles. Recusa nao entra: ela deixa o registro sem par, em `reprovados`
     com_aprovacao_humana = {ie for ie, _, estado in pares_humanos if estado == "ativa"}
+    # `pessoa_do_identificador` NAO e guarda contra reatribuicao: a guarda e a decisao (Ruling 81), e
+    # ela nao muda. Este mapa existe para achar o identificador PERDEDOR quando a candidatura passa de
+    # uma pessoa para outra, e limpar o ponteiro dele (Ruling 89).
+    pessoa_do_identificador: dict[str, int] = {}
     ids_tse_da_pessoa: dict[int, set[str]] = {}
     for chave, pessoa_id in conn.execute(
             "select id_externo, pessoa_id from pessoa_identificador where sistema = %s", (SISTEMA_TSE,)):
+        pessoa_do_identificador[chave] = pessoa_id
         ids_tse_da_pessoa.setdefault(pessoa_id, set()).add(chave)
 
     # Ruling 81: QUEM JA TEM DECISAO para esta candidatura, em qualquer estado que afirme um par
@@ -328,6 +348,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     para_decidir: list[tuple] = []
     para_identificar: list[tuple] = []
     para_ligar: list[tuple] = []
+    para_soltar_ponteiro: list[str] = []   # chaves de identificador perdedor (Ruling 89)
     for par in pares:
         id_externo = par.registro.id_externo
         pessoa_id = pessoa_de[id_externo]
@@ -365,6 +386,12 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             # claim desta rodada: dois registros identicos nao levam a mesma candidatura, e agora e a
             # decisao (que esta rodada vai gravar) que os separa, nao o identificador
             pessoas_com_decisao.setdefault(cid, set()).add(pessoa_id)
+            # Ruling 89: a candidatura passou de outra pessoa para esta, entao o identificador dela
+            # para de apontar para evidencia que nao e mais sua. `aprovar` ja fazia isso e `resolver`
+            # limpava de menos: mesmo principio do Ruling 78 (a ligacao sai quando a evidencia morre),
+            # aplicado ao identificador. O `revisor is null` da escrita mantem linha humana intocada.
+            if pessoa_do_identificador.get(chave, pessoa_id) != pessoa_id:
+                para_soltar_ponteiro.append(chave)
             if not ids_tse_da_pessoa.get(pessoa_id) or chave in ids_tse_da_pessoa[pessoa_id]:
                 ids_tse_da_pessoa.setdefault(pessoa_id, set()).add(chave)
                 para_identificar.append((pessoa_id, chave, confianca, cid, coleta_cand))
@@ -452,16 +479,28 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 LIBERAR_LIGACAO_REBAIXADA,
                 [(cid, dados[2]) for _, cid, dados in perdidos],
             )
-            # So atualiza a propria linha algoritmica da mesma pessoa: linha com revisor nunca muda.
+            # Ruling 89: o ponteiro do identificador perdedor sai ANTES do upsert abaixo, para a linha
+            # ficar no estado final (chave da pessoa antiga, evidencia morta, sem apontar para
+            # candidatura que nao e mais dela).
+            c.executemany(
+                "update pessoa_identificador set candidatura_id = null, metodo = %s "
+                "where sistema = %s and id_externo = %s and revisor is null",
+                [(METODO_PERDIDO, SISTEMA_TSE, chave) for chave in para_soltar_ponteiro],
+            )
+            # So atualiza a propria linha algoritmica da mesma pessoa: linha com revisor nunca muda, e
+            # linha de OUTRA pessoa nunca e tomada (`pessoa_id = excluded.pessoa_id`). Esta segunda
+            # metade e a que impede publicar atribuicao viva no nome errado: sem ela, a rodada que toma
+            # a candidatura de outra pessoa reescreve a linha DELA para `nome_nascimento`, apontando
+            # para candidatura que o banco atribui a terceiros. Medido, e sem item forjado.
             #
-            # SEM `rowcount`, e a razao e que aqui o filtro tem caso LEGITIMO, ao contrario dos outros
-            # dois upsert filtrados do modulo: quando a propria pessoa ja tem identificador humano para
-            # esta chave, a linha entra em `para_identificar` e o filtro a descarta de proposito, para
-            # nao reescrever decisao humana. Exigir uma linha por entrada derrubaria rodada correta.
-            # O que torna o silencio aceitavel aqui e que o identificador e PROVENIENCIA, nao a
-            # atribuicao: a atribuicao e a decisao mais a ligacao, e essas duas a pos-condicao do
-            # Ruling 84 confere no fim desta transacao. Se o identificador faltar, nada publicado fica
-            # sem prova.
+            # SEM `rowcount`, e a razao e que o filtro aqui tem caso LEGITIMO: a chave ja e a linha de
+            # OUTRA pessoa com evidencia morta (o cenario acima), a nova dona nao herda `id_externo` de
+            # ninguem, e a entrada e descartada de proposito. Exigir uma linha por entrada derrubaria
+            # rodada correta. O que torna o silencio aceitavel e que o identificador e PROVENIENCIA e
+            # nao a atribuicao: a atribuicao e decisao mais ligacao, e e isso que a pos-condicao do
+            # Ruling 84 confere no fim desta transacao. (`resolver` tem tres upserts filtrados sem
+            # `rowcount`: fila, decisao e este; os dois primeiros nunca podem perder linha que importe,
+            # porque o par decidido por humano nem chega a `casar`.)
             c.executemany(
                 "insert into pessoa_identificador "
                 "(pessoa_id, sistema, id_externo, confianca, metodo, candidatura_id, coleta_id) "
@@ -754,6 +793,28 @@ LIGACAO_SEM_DECISAO_ATIVA = (
     "and not exists (select 1 from identidade_decisao d where d.candidatura_id = c.id "
     "and d.pessoa_id = c.pessoa_id and d.estado = 'ativa') order by c.id"
 )
+
+
+DECISAO_SEM_LIGACAO = (
+    "select d.candidatura_id, d.pessoa_id, c.pessoa_id from identidade_decisao d "
+    "join candidatura c on c.id = d.candidatura_id "
+    "where d.estado = 'ativa' and c.pessoa_id is distinct from d.pessoa_id order by d.candidatura_id"
+)
+
+
+def decisoes_sem_ligacao(conn) -> list[tuple[int, int, int | None]]:
+    """INVARIANTE, o outro ramo: decisao `ativa` cuja ligacao nao aponta para a mesma pessoa.
+
+    Irma de `ligacoes_sem_decisao_ativa`, que ve so o ramo oposto (ligacao sem evidencia). As duas
+    juntas sao a invariante do Ruling 84 lida de fora, sobre a tabela inteira: a pos-condicao confere
+    as linhas de uma transacao e aborta, e estas duas respondem "o banco esta consistente agora?", que
+    e o que um operador precisa depois de um aborto que nao converge, ou depois de alguem escrever na
+    tabela por fora do modulo.
+
+    Devolve (candidatura_id, pessoa da decisao, pessoa da ligacao) em ordem de candidatura; a terceira
+    coluna vem nula quando a candidatura nao esta ligada a ninguem. Tem de devolver lista vazia.
+    """
+    return conn.execute(DECISAO_SEM_LIGACAO).fetchall()
 
 
 def ligacoes_sem_decisao_ativa(conn) -> list[tuple[int, int]]:
