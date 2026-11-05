@@ -79,13 +79,25 @@ def _pessoa_padrao(conn, id_externo: str = "100", nasc: date = NASC_PADRAO) -> i
     return _pessoa(conn, NOME_PADRAO, nasc, id_externo)
 
 
-def _rebaixar(conn, candidatura_id: int, *, nova_data: date, ano: int = 2026, sistema: str = "camara"):
-    """O TSE republica a candidatura com outra data e a rodada reavalia: o aceite perde a confirmacao.
-
-    Devolve o `Resumo` da rodada que rebaixou.
-    """
+def _republicar_data(conn, candidatura_id: int, nova_data: date, ano: int, sistema: str):
+    """O TSE republica a candidatura com outra data e a rodada reavalia. Devolve o `Resumo`."""
     conn.execute("update candidatura set nascimento = %s where id = %s", (nova_data, candidatura_id))
     return identidade.resolver(conn, sistema, ano)
+
+
+def _rebaixar(conn, candidatura_id: int, *, nova_data: date, ano: int = 2026, sistema: str = "camara"):
+    """A data republicada DIVERGE da do registro: o aceite perde a confirmacao e e rebaixado."""
+    return _republicar_data(conn, candidatura_id, nova_data, ano, sistema)
+
+
+def _reativar(conn, candidatura_id: int, *, data_correta: date = NASC_PADRAO, ano: int = 2026,
+              sistema: str = "camara"):
+    """O TSE CORRIGE a data e ela volta a confirmar: a decisao `perdida` reativa.
+
+    Mesma mecanica do `_rebaixar`, nome oposto de proposito: usar um pelo outro faz o teste dizer o
+    contrario do que exercita, e tres sitios liam como rebaixamento o que era recuperacao.
+    """
+    return _republicar_data(conn, candidatura_id, data_correta, ano, sistema)
 
 
 def _pessoa(conn, nome, nasc, id_externo, sistema="camara") -> int:
@@ -447,7 +459,7 @@ def test_reprovar_grava_decisao_recusada_e_a_recusa_sobrevive_a_perda_do_item(ba
                                        ).fetchone()[0]
     # o item e artefato operacional: apagado ele, e com a data corrigida, a recusa tem de valer
     banco.execute("delete from fila_identidade where id = %s", (fila_id,))
-    r = _rebaixar(banco, cand, nova_data=date(1970, 1, 1))
+    r = _reativar(banco, cand)
     assert (r.aceites, r.fila, r.itens_de_fila) == (0, 0, 0)
     assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] is None
     assert banco.execute("select estado, revisor from identidade_decisao").fetchone() == ("recusada", "gabriel")
@@ -842,7 +854,7 @@ def test_aceite_perdido_e_recuperado_quando_a_data_volta(banco):
     identidade.resolver(banco, "camara", 2026)
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
     assert identidade.resolver(banco, "camara", 2026).itens_de_fila == 1
-    r = _rebaixar(banco, c1, nova_data=date(1970, 1, 1))
+    r = _reativar(banco, c1)
     assert (r.aceites, r.fila, r.itens_de_fila) == (1, 0, 0) and _fila(banco) == []
     assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "ativa"
     assert _ids_tse(banco)[0][2] == "nome_nascimento"
@@ -996,7 +1008,7 @@ def test_ligacao_publicada_sem_decisao_ativa_e_invariante(banco):
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []        # depois do rebaixamento
     # e a ligacao volta, com prova viva, quando a data volta
-    _rebaixar(banco, c1, nova_data=date(1970, 1, 1))
+    _reativar(banco, c1)
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == pid
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []
 
@@ -1037,6 +1049,28 @@ def test_aceite_novo_conta_em_aceites_mesmo_com_decisao_humana_em_outro_par(banc
 def test_base_grande_nao_deixa_ligacao_sem_decisao_ativa(base_camara_e_tse2026):
     identidade.resolver(base_camara_e_tse2026, "camara", 2026)
     assert identidade.ligacoes_sem_decisao_ativa(base_camara_e_tse2026) == []
+    assert identidade.decisoes_sem_ligacao(base_camara_e_tse2026) == []
+
+
+def test_decisoes_sem_ligacao_e_o_outro_ramo_da_invariante(banco):
+    """O ramo que nenhuma consulta achava: decisao `ativa` cuja ligacao nao e da mesma pessoa.
+
+    A pos-condicao do Ruling 84 confere as linhas de UMA transacao e aborta; estas duas consultas
+    respondem "o banco esta consistente agora?", que e o que um operador precisa depois de um aborto
+    que nao converge, ou depois de alguem escrever na tabela por fora do modulo.
+    """
+    pid = _pessoa_padrao(banco)
+    cand = _candidatura(banco, NOME_PADRAO, NASC_PADRAO, "S1")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    assert identidade.decisoes_sem_ligacao(banco) == []
+    # alguem solta a ligacao por fora do modulo: a decisao ativa fica sem a ligacao que ela afirma
+    banco.execute("update candidatura set pessoa_id = null where id = %s", (cand,))
+    assert identidade.decisoes_sem_ligacao(banco) == [(cand, pid, None)]
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []   # o ramo irmao nao ve este caso
+    # e a ligacao na pessoa ERRADA tambem aparece, com as duas pessoas na resposta
+    outra = _pessoa_padrao(banco, "999", nasc=date(1955, 5, 5))
+    banco.execute("update candidatura set pessoa_id = %s where id = %s", (outra, cand))
+    assert identidade.decisoes_sem_ligacao(banco) == [(cand, pid, outra)]
 
 
 def test_decisao_guarda_as_duas_coletas(banco):
@@ -1240,8 +1274,14 @@ def test_recusa_humana_nao_barra_outra_pessoa_de_tomar_a_candidatura(banco):
     A propriedade: recusa e o humano dizendo "estas duas NAO sao a mesma pessoa", logo nao e razao para
     barrar OUTRA pessoa de tomar aquela candidatura. Com `recusada` na guarda, a candidatura ficaria
     presa para sempre, justamente no caso em que um humano ja disse qual era o erro.
+
+    E ESTE e o cenario que prova duas escritas do identificador perdedor, as duas sem item forjado
+    depois daqui: o upsert de identificador NAO pode atualizar a linha de outra pessoa (era mutante
+    sobrevivente, rotulado como inalcancavel por uma razao que o Ruling 82 derrubou), e o ponteiro do
+    perdedor TEM de ser limpo pela rodada, como `aprovar` ja fazia (Ruling 89). O gemeo humano deste
+    teste e `test_humano_toma_candidatura_cuja_evidencia_da_outra_pessoa_morreu`.
     """
-    _pessoa_padrao(banco, "100")
+    p = _pessoa_padrao(banco, "100")
     cand = _candidatura(banco, NOME_PADRAO, NASC_PADRAO, "S1")
     identidade.resolver(banco, "camara", 2026)
     forjado = _item_forjado(banco, cand, 1.0)
@@ -1255,7 +1295,11 @@ def test_recusa_humana_nao_barra_outra_pessoa_de_tomar_a_candidatura(banco):
     assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == q
     assert banco.execute("select pessoa_id, estado from identidade_decisao where id_externo = '200'"
                          ).fetchone() == (q, "ativa")
+    # o identificador de P continua sendo de P, com a evidencia morta, e NAO aponta mais para a
+    # candidatura que agora e de Q: nem atribuicao viva no nome errado, nem ponteiro orfao
+    assert _ids_tse(banco) == [("2026:1:SP:S1", p, "nome_nascimento_perdida", None, None)]
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+    assert identidade.decisoes_sem_ligacao(banco) == []
 
 
 def test_humano_nao_toma_candidatura_cujo_identificador_de_outra_pessoa_e_humano(banco):
