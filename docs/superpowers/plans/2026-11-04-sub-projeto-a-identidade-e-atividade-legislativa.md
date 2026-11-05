@@ -717,7 +717,7 @@ distintas. Fere a promessa central do portal, que é histórico unificado, e nen
 original a atribuía a ninguém.
 
 **Files:**
-- Create: `sql/012_pessoa_fusao.sql`
+- Create: `sql/013_pessoa_fusao.sql`
 - Create: `src/portal/pipeline/fusao.py`
 - Modify: `src/portal/pipeline/identidade.py` (só o docstring do módulo, que nomeia a lacuna)
 - Test: `tests/test_fusao.py`
@@ -798,6 +798,21 @@ def test_decisao_humana_sobre_a_absorvida_e_preservada(conn, base_fusao_com_revi
         assert c.fetchone()[0] == "gabriel"
 ```
 
+**Colisão com o índice de identificador da Tarefa 8.** A migração `009_identidade_decisao.sql`
+criou um índice único parcial em `pessoa_identificador (pessoa_id, sistema)` para `camara`, `senado`
+e `tse`. `fusao.executar` reaponta o identificador `camara` de uma pessoa para outra, e isso **viola
+esse índice** quando as duas já têm identificador do mesmo sistema: medido, dá
+`duplicate key value violates unique constraint "pessoa_identificador_pessoa_sistema_ux"`. E esse é
+justamente o caso central da tarefa, porque duplicata de cadastro no mesmo sistema é o que a fusão
+existe para resolver.
+
+Então decida e **documente** qual das três: reapontar e apagar o identificador da absorvida (ela
+deixa de ter identificador próprio, e `pessoa_fusao` guarda qual era); manter os dois e relaxar o
+índice para excluir pessoa com `fundida_em` preenchido; ou recusar a fusão nesse caso. A primeira é a
+que eu recomendo, porque preserva o índice como invariante e o registro do que havia fica em
+`pessoa_fusao`. O teste `test_identificador_de_sistema_repetido_impede_a_fusao` acima **pressupõe a
+terceira**: se você escolher outra, inverta esse teste e diga por quê.
+
 **Colisão com o índice de vaga da Tarefa 8.** A migração `011_candidatura_vaga_unica.sql` criou um
 índice único em `(pessoa_id, ano, cargo, turno)` sobre `candidatura` onde `pessoa_id` não é nulo.
 `fusao.executar` reatribui `candidatura.pessoa_id`, então se as duas pessoas tiverem candidatura na
@@ -825,7 +840,7 @@ def test_vaga_disputada_pelas_duas_impede_a_fusao_e_nomeia_o_conflito(conn, base
 Run: `pytest tests/test_fusao.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: Escrever `sql/012_pessoa_fusao.sql`**
+- [ ] **Step 3: Escrever `sql/013_pessoa_fusao.sql`**
 
 `pessoa.fundida_em bigint references pessoa(id)`, nula no caso normal. `pessoa_fusao` com
 `mantida`, `absorvida`, `evidencia`, `movidos jsonb`, `coleta_id not null`, `criado_em`, e unicidade
@@ -846,7 +861,7 @@ Expected: PASS, 9 testes
 - [ ] **Step 6: Commit**
 
 ```bash
-git add sql/012_pessoa_fusao.sql src/portal/pipeline/fusao.py tests/test_fusao.py
+git add sql/013_pessoa_fusao.sql src/portal/pipeline/fusao.py tests/test_fusao.py
 git commit -m "feat: fusao de pessoa pelo cpf_hash do TSE, nao destrutiva e auditavel"
 ```
 
