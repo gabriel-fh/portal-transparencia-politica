@@ -929,3 +929,21 @@ def test_cargas_da_camara_e_do_tse_recusam_coleta_erro_com_mensagem_clara(banco,
     cid = db.registrar_coleta(banco, fonte, recurso, "u", None, "erro", 0, None)
     with pytest.raises(LookupError, match="status 'erro'"):
         carregar(banco, cid)
+
+
+@pytest.mark.parametrize("valor", [None, " "])
+def test_validar_mandatos_recusa_um_mandato_sem_inicio_entre_varios(amostra_mandatos, valor):
+    # a coluna DataInicio existe (o primeiro mandato a tem); so o segundo esta defeituoso
+    d = json.loads(amostra_mandatos)
+    lista = d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"]
+    outro = json.loads(json.dumps(lista[0]))
+    outro["CodigoMandato"] = "999"
+    if valor is None:
+        del outro["PrimeiraLegislaturaDoMandato"]["DataInicio"]
+    else:
+        outro["PrimeiraLegislaturaDoMandato"]["DataInicio"] = valor
+    lista.append(outro)
+    df = senado.parse_mandatos(json.dumps(d).encode())
+    assert "DataInicio" in df.columns
+    with pytest.raises(ValueError, match="DataInicio"):
+        senado.validar_mandatos(df, "5672")
