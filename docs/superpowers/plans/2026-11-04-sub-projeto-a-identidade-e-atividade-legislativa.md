@@ -717,7 +717,9 @@ distintas. Fere a promessa central do portal, que é histórico unificado, e nen
 original a atribuía a ninguém.
 
 **Files:**
-- Create: `sql/013_pessoa_fusao.sql`
+- Create: a migracao desta tarefa, com o prefixo que `ls sql/` disser ser o proximo livre **acima
+  do maior ja em disco** (Ruling 90). Nao use numero reservado em plano: foi assim que surgiu o buraco
+  do `013`.
 - Create: `src/portal/pipeline/fusao.py`
 - Modify: `src/portal/pipeline/identidade.py` (só o docstring do módulo, que nomeia a lacuna)
 - Test: `tests/test_fusao.py`
@@ -840,7 +842,7 @@ def test_vaga_disputada_pelas_duas_impede_a_fusao_e_nomeia_o_conflito(conn, base
 Run: `pytest tests/test_fusao.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: Escrever `sql/013_pessoa_fusao.sql`**
+- [ ] **Step 3: Escrever a migracao (prefixo medido, ver Files)**
 
 `pessoa.fundida_em bigint references pessoa(id)`, nula no caso normal. `pessoa_fusao` com
 `mantida`, `absorvida`, `evidencia`, `movidos jsonb`, `coleta_id not null`, `criado_em`, e unicidade
@@ -861,7 +863,7 @@ Expected: PASS, 9 testes
 - [ ] **Step 6: Commit**
 
 ```bash
-git add sql/013_pessoa_fusao.sql src/portal/pipeline/fusao.py tests/test_fusao.py
+git add sql/ src/portal/pipeline/fusao.py tests/test_fusao.py
 git commit -m "feat: fusao de pessoa pelo cpf_hash do TSE, nao destrutiva e auditavel"
 ```
 
