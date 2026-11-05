@@ -136,3 +136,22 @@ def servidor_falso():
     s = ServidorFalso()
     yield s
     s.fechar()
+
+
+@pytest.fixture
+def tmp_raw(tmp_path, monkeypatch) -> Path:
+    """Aponta `Settings.raw_dir` para um diretorio temporario, para nenhum teste escrever no `raw/` real."""
+    destino = tmp_path / "raw"
+    monkeypatch.setenv("PORTAL_RAW_DIR", str(destino))
+    return destino
+
+
+@pytest.fixture
+def congelar_data(monkeypatch):
+    """Devolve uma funcao que fixa a data de coleta usada por `raw.gravar` (via `raw.hoje`)."""
+    from portal import raw
+
+    def _congelar(dia):
+        monkeypatch.setattr(raw, "hoje", lambda: dia)
+
+    return _congelar
