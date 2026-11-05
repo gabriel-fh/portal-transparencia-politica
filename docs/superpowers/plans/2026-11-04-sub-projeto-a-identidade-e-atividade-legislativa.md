@@ -708,6 +708,165 @@ git commit -m "feat: pipeline de identidade com fila de revisao humana imutavel"
 
 ---
 
+## Task 8b: Fusão de pessoa pelo CPF do TSE
+
+Tarefa acrescentada ao plano pelo Ruling 75, depois de o revisor da Tarefa 8 medir que o mesmo ser
+humano como deputado e como senador vira **duas linhas `pessoa`**, com histórico partido em dois, e
+que `test_uma_pessoa_nao_tem_dois_identificadores_do_mesmo_sistema` passa limpo porque são pessoas
+distintas. Fere a promessa central do portal, que é histórico unificado, e nenhuma tarefa do plano
+original a atribuía a ninguém.
+
+**Files:**
+- Create: `sql/013_pessoa_fusao.sql`
+- Create: `src/portal/pipeline/fusao.py`
+- Modify: `src/portal/pipeline/identidade.py` (só o docstring do módulo, que nomeia a lacuna)
+- Test: `tests/test_fusao.py`
+
+**Interfaces:**
+- Consumes: `identidade_decisao` (Tarefa 8), `candidatura.cpf_hash` (Tarefa 6), `pessoa`
+- Produces:
+  - `fusao.candidatas(conn) -> list[Fusao]`, com `Fusao` tendo `manter`, `absorver`, `cpf_hash`, `evidencia`
+  - `fusao.executar(conn, manter: int, absorver: int, evidencia: str) -> int`
+  - `fusao.resolver_todas(conn) -> Resumo`
+  - Tabelas `pessoa_fusao`, coluna `pessoa.fundida_em`
+
+**Fatos medidos, não suponha:**
+- `pessoa.cpf_hash` **nunca é preenchida por carregador nenhum**. A coluna `cpf` do CSV da Câmara vem
+  vazia nos 7.889 registros (medido em 2026-11-04), e o Senado não publica CPF. A coluna existe no
+  schema desde a migração 003 e está morta.
+- `candidatura.cpf_hash` é `HMAC-SHA256(pepper, cpf)`, preenchida em 100% das 2.630 candidaturas de
+  SP em 2026, zero sentinela (medido em 2026-11-05). Em 2024 o TSE suprime o CPF em 100% das 463.914
+  linhas, então candidatura de 2024 não serve de elo.
+- Logo **o elo corre candidatura para candidatura**, nunca pessoa para pessoa: duas pessoas cujas
+  candidaturas aceitas compartilham `cpf_hash` são o mesmo ser humano.
+- O pepper não pode ser rotacionado sem rebaixar todas as eras do TSE, então `cpf_hash` é estável
+  entre eras e comparável ao longo do tempo. É isso que torna este elo possível.
+
+- [ ] **Step 1: Escrever os testes que falham**
+
+```python
+# tests/test_fusao.py
+def test_duas_pessoas_com_cpf_hash_igual_sao_candidatas(conn, base_deputado_e_senador):
+    c = fusao.candidatas(conn)
+    assert len(c) == 1
+    assert {c[0].manter, c[0].absorver} == {base_deputado_e_senador.pid_camara,
+                                            base_deputado_e_senador.pid_senado}
+
+def test_cpf_hash_diferente_nunca_e_candidata(conn, base_dois_homonimos_cpf_diferente):
+    assert fusao.candidatas(conn) == []
+
+def test_candidatura_sem_cpf_hash_nao_gera_candidata(conn, base_2024_sem_cpf):
+    # 2024 traz -4 em 100% das linhas; sem cpf_hash nao ha elo
+    assert fusao.candidatas(conn) == []
+
+def test_fusao_move_os_fatos_e_nao_apaga_a_pessoa(conn, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    fusao.executar(conn, b.pid_camara, b.pid_senado, "cpf_hash")
+    with conn.cursor() as c:
+        c.execute("select count(*) from mandato where pessoa_id = %s", (b.pid_senado,))
+        assert c.fetchone()[0] == 0
+        c.execute("select count(*) from mandato where pessoa_id = %s", (b.pid_camara,))
+        assert c.fetchone()[0] == 2
+        c.execute("select fundida_em from pessoa where id = %s", (b.pid_senado,))
+        assert c.fetchone()[0] == b.pid_camara
+
+def test_fusao_registra_o_que_moveu(conn, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    fusao.executar(conn, b.pid_camara, b.pid_senado, "cpf_hash")
+    with conn.cursor(row_factory=dict_row) as c:
+        c.execute("select * from pessoa_fusao where absorvida = %s", (b.pid_senado,))
+        f = c.fetchone()
+    assert f["evidencia"] == "cpf_hash"
+    assert f["movidos"]["mandato"] == 2
+
+def test_pessoa_fundida_nao_pode_ser_fundida_de_novo(conn, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    fusao.executar(conn, b.pid_camara, b.pid_senado, "cpf_hash")
+    with pytest.raises(ValueError, match="ja fundida"):
+        fusao.executar(conn, b.pid_camara, b.pid_senado, "cpf_hash")
+
+def test_identificador_de_sistema_repetido_impede_a_fusao(conn, base_duas_camaras):
+    # as duas pessoas tem identificador 'camara': fundir violaria o indice unico parcial da 009
+    with pytest.raises(ValueError, match="identificador"):
+        fusao.executar(conn, base_duas_camaras.a, base_duas_camaras.b, "cpf_hash")
+
+def test_decisao_humana_sobre_a_absorvida_e_preservada(conn, base_fusao_com_revisor):
+    b = base_fusao_com_revisor
+    fusao.executar(conn, b.manter, b.absorver, "cpf_hash")
+    with conn.cursor() as c:
+        c.execute("select revisor from identidade_decisao where revisor is not null")
+        assert c.fetchone()[0] == "gabriel"
+```
+
+**Colisão com o índice de identificador da Tarefa 8.** A migração `009_identidade_decisao.sql`
+criou um índice único parcial em `pessoa_identificador (pessoa_id, sistema)` para `camara`, `senado`
+e `tse`. `fusao.executar` reaponta o identificador `camara` de uma pessoa para outra, e isso **viola
+esse índice** quando as duas já têm identificador do mesmo sistema: medido, dá
+`duplicate key value violates unique constraint "pessoa_identificador_pessoa_sistema_ux"`. E esse é
+justamente o caso central da tarefa, porque duplicata de cadastro no mesmo sistema é o que a fusão
+existe para resolver.
+
+Então decida e **documente** qual das três: reapontar e apagar o identificador da absorvida (ela
+deixa de ter identificador próprio, e `pessoa_fusao` guarda qual era); manter os dois e relaxar o
+índice para excluir pessoa com `fundida_em` preenchido; ou recusar a fusão nesse caso. A primeira é a
+que eu recomendo, porque preserva o índice como invariante e o registro do que havia fica em
+`pessoa_fusao`. O teste `test_identificador_de_sistema_repetido_impede_a_fusao` acima **pressupõe a
+terceira**: se você escolher outra, inverta esse teste e diga por quê.
+
+**Colisão com o índice de vaga da Tarefa 8.** A migração `011_candidatura_vaga_unica.sql` criou um
+índice único em `(pessoa_id, ano, cargo, turno)` sobre `candidatura` onde `pessoa_id` não é nulo.
+`fusao.executar` reatribui `candidatura.pessoa_id`, então se as duas pessoas tiverem candidatura na
+mesma vaga o índice recusa a fusão. **Isso é a constraint acertando, não um obstáculo:** o mesmo ser
+humano não disputa a mesma vaga duas vezes, logo uma das duas atribuições está errada, e o
+`cpf_hash` igual não diz qual. A fusão não pode escolher, e o caso é de julgamento humano.
+
+Trate a violação com mensagem própria em vez de deixar estourar `UniqueViolation` crua, nomeando as
+duas candidaturas em conflito e a vaga, e **não funda**. Teste abaixo.
+
+```python
+def test_vaga_disputada_pelas_duas_impede_a_fusao_e_nomeia_o_conflito(conn, base_fusao_mesma_vaga):
+    b = base_fusao_mesma_vaga
+    with pytest.raises(ValueError, match="mesma vaga"):
+        fusao.executar(conn, b.manter, b.absorver, "cpf_hash")
+    with conn.cursor() as c:
+        c.execute("select count(*) from pessoa_fusao")
+        assert c.fetchone()[0] == 0        # nada foi fundido
+        c.execute("select fundida_em from pessoa where id = %s", (b.absorver,))
+        assert c.fetchone()[0] is None
+```
+
+- [ ] **Step 2: Rodar e confirmar que falham**
+
+Run: `pytest tests/test_fusao.py -v`
+Expected: FAIL
+
+- [ ] **Step 3: Escrever `sql/013_pessoa_fusao.sql`**
+
+`pessoa.fundida_em bigint references pessoa(id)`, nula no caso normal. `pessoa_fusao` com
+`mantida`, `absorvida`, `evidencia`, `movidos jsonb`, `coleta_id not null`, `criado_em`, e unicidade
+em `absorvida` (uma pessoa é absorvida uma vez só).
+
+- [ ] **Step 4: Implementar `fusao.py`**
+
+`candidatas` agrupa por `candidatura.cpf_hash` as pessoas ligadas por decisão **ativa**, e devolve os
+grupos com mais de uma `pessoa` distinta. `manter` é a de menor `id` (a mais antiga), por ser
+determinístico. `executar` reatribui as chaves estrangeiras numa transação, marca `fundida_em`,
+grava `pessoa_fusao` com a contagem do que moveu, e **não apaga a linha absorvida**.
+
+- [ ] **Step 5: Rodar e confirmar que passam**
+
+Run: `pytest tests/test_fusao.py -v`
+Expected: PASS, 9 testes
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add sql/013_pessoa_fusao.sql src/portal/pipeline/fusao.py tests/test_fusao.py
+git commit -m "feat: fusao de pessoa pelo cpf_hash do TSE, nao destrutiva e auditavel"
+```
+
+---
+
 ## Task 9: Votações, votos e orientação de bancada
 
 **Files:**

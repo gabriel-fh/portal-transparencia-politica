@@ -7,9 +7,11 @@ outro ser humano, em site publico. Homonimo e comum na politica brasileira.
 
 Consequencia de projeto: o modulo erra para o lado da fila humana, nunca para o lado do aceite.
 Todo aceite automatico exige data de nascimento confirmada nos dois lados (Ruling 15), e qualquer
-ambiguidade rebaixa o par para revisao. Numeros medidos em 2026-11-04 (648 deputados da legislatura
-57 contra 15.606 candidatos a deputado federal de 2026): 77,6% de aceite automatico, todos com data
-igual, 8,8% na fila, 13,6% sem candidato no bloqueio.
+ambiguidade rebaixa o par para revisao. Numeros medidos em 2026-11-05 (648 deputados da legislatura
+57 contra 7.803 candidatos a deputado federal de 2026; o 15.606 que este texto trazia era o dobro, de
+somar o CSV agregado BRASIL aos CSV por UF): 77,8% de aceite automatico (504 de 648, todos com data
+igual), 4,8% na fila (31), 3,9% rejeitados (25), 13,6% sem candidato no bloqueio (88). A medicao de
+2026-11-04 deu 503 aceites; 504 e a que vale.
 
 `casar` e o unico caminho seguro de decisao. `decidir` devolve ACEITE_CONDICIONAL, nunca ACEITE
 (Ruling 19), e a escolha de qual candidato o humano enxerga prefere a data confirmada ao score

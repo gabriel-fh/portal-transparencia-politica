@@ -387,16 +387,16 @@ acusação.
 ### 6.1.1 Medição com dados reais
 
 Medido em 4 de novembro de 2026, casando os 648 deputados da legislatura 57 que têm data de
-nascimento em `deputados.csv` contra os 15.606 candidatos a deputado federal de 2026:
+nascimento em `deputados.csv` contra os 7.803 candidatos a deputado federal de 2026 (o 15.606 que constava era o dobro, pela soma do CSV agregado BRASIL; reconferido em 2026-11-05):
 
 | Métrica | Resultado |
 |---|---|
-| CPF preenchido no TSE | 100% dos 1.132 candidatos de SP conferidos |
+| CPF preenchido no TSE | 100% das 2.630 candidaturas de SP em 2026, nos 7 cargos, zero sentinela (reconferido em 2026-11-05 lendo só `consulta_cand_2026_SP.csv`). Os 1.132 que esta linha citava eram só os de deputado federal em SP, não o total do estado: o percentual estava certo e o denominador, errado |
 | Candidatos por deputado dentro do bloqueio | 2,66 em média |
-| Aceite automático, score maior ou igual a 0,95 | 503 de 648, ou 77,6% |
-| Destes, com data de nascimento exatamente igual | 503, ou 100% |
+| Aceite automático, score maior ou igual a 0,95 | 504 de 648, ou 77,8% (reconferido em 2026-11-05; a primeira medição, de 2026-11-04, deu 503) |
+| Destes, com data de nascimento exatamente igual | 504, ou 100% |
 | Aceites automáticos **sem** confirmação de data | 0 |
-| Fila de revisão humana | 57, ou 8,8% |
+| Fila de revisão humana, mais rejeição por score baixo | 31 na fila (4,8%) e 25 rejeitados (3,9%), 8,7% juntos |
 | Sem nenhum candidato no bloqueio | 88, ou 13,6% |
 
 Leitura dos resultados:
@@ -412,8 +412,9 @@ Leitura dos resultados:
   recandidataram, ou são suplentes que nunca constaram como candidatos naquele ano. Eles
   casam nas eras anteriores, e é por isso que a ordem de backfill da seção 7.1 percorre
   2026, 2022, 2018 e assim por diante.
-- A fila humana de 8,8% em 648 registros é cerca de 57 decisões, trabalho de algumas horas.
-  Confirma que a revisão de 100% da camada 1 é viável.
+- A fila humana de 4,8% em 648 registros são 31 decisões, trabalho de algumas horas. Confirma
+  que a revisão de 100% da camada 1 é viável. O número 57 que esta linha trazia somava fila e
+  rejeição; os rejeitados (25) não vão para a fila, porque o score abaixo de 0,70 já os descarta.
 
 Camadas 2 a 4: automático, com auditoria por amostragem aleatória de pelo menos 1% por era,
 registrada.

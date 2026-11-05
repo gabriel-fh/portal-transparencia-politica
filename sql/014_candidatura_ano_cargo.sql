@@ -1,0 +1,12 @@
+-- Escala: `resolver` consulta `where ano = %s and upper(btrim(cargo)) = %s` TRES vezes por rodada (o
+-- total do cargo no ano, o dicionario de candidaturas e as vagas ocupadas), e nenhum indice existente
+-- serve a expressao, entao sao tres varreduras sequenciais de `candidatura` por rodada. Em quinze eras
+-- a Tarefa 11 pagaria isso quarenta e cinco vezes.
+--
+-- Indice de EXPRESSAO, porque o pipeline sempre compara o cargo normalizado: o TSE publica
+-- "Deputado Federal " e "DEPUTADO FEDERAL" como o mesmo cargo, e um indice sobre `cargo` cru nao seria
+-- usado pelas consultas.
+--
+-- Numeracao: a 013 esta RESERVADA para `sql/013_pessoa_fusao.sql` no plano da Tarefa 8b, entao esta e
+-- a 014. Nenhuma migracao anterior foi editada.
+create index candidatura_ano_cargo_ix on candidatura (ano, upper(btrim(cargo)));

@@ -90,6 +90,10 @@ def _sentinela_para_nulo(coluna: str) -> pl.Expr:
     return pl.when((texto == "") | texto.is_in(list(tse.SENTINELAS))).then(None).otherwise(texto)
 
 
+ANO_NASCIMENTO_MINIMO = 1900
+IDADE_MINIMA_CANDIDATO = 16
+
+
 def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sg_ue, sq_candidato).
 
@@ -116,7 +120,25 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         situacao_turno=_sentinela_para_nulo("DS_SIT_TOT_TURNO"),
         cpf_hash=_vazio_para_nulo("CPF_HASH"),
         cpf_4=_vazio_para_nulo("CPF_4"),
+        nome_civil=_sentinela_para_nulo("NM_CANDIDATO"),
+        # medido: DD/MM/AAAA em 21014 das 21017 linhas de 2026, as 3 restantes vazias. Estrito: formato
+        # novo falha alto em vez de virar NULL, e NULL aqui fecha o portao da identidade em silencio
+        nascimento=_sentinela_para_nulo("DT_NASCIMENTO").str.to_date("%d/%m/%Y"),
     )
+    # Ruling 73: to_date aceita '01/02/90' como ano 0090 sem reclamar. Um formato novo de ano com dois
+    # digitos colapsaria a taxa de aceite em silencio, entao o ano de nascimento tem faixa. Piso 1900
+    # (126 anos em 2026: nenhum candidato) e teto ano da eleicao menos 16 (margem de dois anos sobre
+    # os 18 do minimo legal para vereador). Nao foi calibrada na fixture: pega ano truncado e invertido.
+    inplausivel = df.filter(
+        pl.col("nascimento").is_not_null()
+        & ((pl.col("nascimento").dt.year() < ANO_NASCIMENTO_MINIMO)
+           | (pl.col("nascimento").dt.year() > pl.col("ano") - IDADE_MINIMA_CANDIDATO))
+    )
+    if inplausivel.height:
+        raise ValueError(
+            f"DT_NASCIMENTO com ano implausivel em {inplausivel.height} candidaturas; exemplo: "
+            f"{inplausivel['nascimento'][0]} (ano da eleicao {inplausivel['ano'][0]}). Formato novo de data?"
+        )
     obrigatorias = ["ano", "cargo", "sq_candidato"]
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
     if vazias:
@@ -134,26 +156,29 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         conn.execute(
             "create temp table stage_tse_cand (ano int, turno int, cargo text, uf text, sg_ue text, municipio text, "
             "partido text, coligacao text, sq_candidato text, situacao_cand text, situacao_turno text, "
-            "cpf_hash text, cpf_4 text)"
+            "cpf_hash text, cpf_4 text, nome_civil text, nascimento date)"
         )
         with conn.cursor() as c, c.copy(
             "copy stage_tse_cand (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
-            "situacao_cand, situacao_turno, cpf_hash, cpf_4) from stdin"
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4, nome_civil, nascimento) from stdin"
         ) as copia:
             for registro in df.iter_rows():
                 copia.write_row(registro)
         gravadas = conn.execute(
             "insert into candidatura (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
-            "situacao_cand, situacao_turno, cpf_hash, cpf_4, coleta_id) "
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4, nome_civil, nascimento, coleta_id) "
             "select ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, situacao_cand, "
-            "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, %s from stage_tse_cand "
+            "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, nome_civil, nascimento, %s from stage_tse_cand "
             "on conflict (ano, turno, sg_ue, sq_candidato) do update set cargo = excluded.cargo, "
             "uf = excluded.uf, municipio = excluded.municipio, partido = excluded.partido, "
             "coligacao = excluded.coligacao, situacao_cand = excluded.situacao_cand, "
             "situacao_turno = excluded.situacao_turno, "
             # um CPF ja conhecido nao some se uma recoleta vier sem ele
             "cpf_hash = coalesce(excluded.cpf_hash, candidatura.cpf_hash), "
-            "cpf_4 = coalesce(excluded.cpf_4, candidatura.cpf_4), coleta_id = excluded.coleta_id",
+            "cpf_4 = coalesce(excluded.cpf_4, candidatura.cpf_4), "
+            # idem nome e nascimento: uma recoleta sem o campo nao apaga o que ja se sabe
+            "nome_civil = coalesce(excluded.nome_civil, candidatura.nome_civil), "
+            "nascimento = coalesce(excluded.nascimento, candidatura.nascimento), coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
