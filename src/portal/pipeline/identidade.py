@@ -51,6 +51,9 @@ class Resumo:
     sem_candidato: int
     ja_decididos: int = 0   # registros com decisao humana, saltados sem reavaliar
     reprovados: int = 0     # sem par porque o unico candidato do bloqueio foi reprovado por humano
+    # FORA da soma dos baldes: ids pedidos em `escopo` que nao casam com nenhum registro do sistema.
+    # Sinal de que quem chamou e o banco discordam (deputado que saiu, id errado); nunca silencioso.
+    escopo_nao_casado: int = 0
 
 
 def _chave_tse(ano: int, turno: int | None, sg_ue: str | None, sq_candidato: str) -> str:
@@ -77,7 +80,8 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
     `escopo` e uma colecao de `id_externo` (texto) do sistema; o padrao (None) e todos, que e o que um
     backfill quer. Com escopo, so esses registros entram no bloqueio, nas escritas, na poda da fila e
     no `Resumo`; a fila dos demais nao e tocada. Escopo que nao casa com nenhum registro do sistema
-    (vazio, inteiros, ids inexistentes) levanta ValueError: quem quer rodar tudo passa None.
+    (vazio, inteiros, ids inexistentes) levanta ValueError: quem quer rodar tudo passa None. Se so ALGUNS
+    nao casam, a rodada segue com os que casaram e `Resumo.escopo_nao_casado` conta os demais (Ruling 76).
 
     Falha alto se nao ha NENHUMA candidatura do cargo do sistema no ano pedido: isso e corpo errado ou
     ano sem eleicao desse cargo, nao "nenhum candidato".
@@ -104,6 +108,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
         "from pessoa_identificador i join pessoa p on p.id = i.pessoa_id "
         "where i.sistema = %s order by p.id, i.id_externo", (sistema,)
     ).fetchall()
+    nao_casados = 0
     if escopo is not None:
         nao_texto = [e for e in escopo if not isinstance(e, str)]
         if nao_texto:
@@ -114,6 +119,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             raise ValueError(
                 f"escopo pediu {len(pedidos)} id_externo e 0 casaram com o sistema {sistema!r}"
                 + ("; para rodar tudo passe escopo=None, nao uma lista vazia" if not pedidos else ""))
+        nao_casados = len(pedidos - casados)
         linhas = [linha for linha in linhas if linha[0] in casados]
 
     pessoa_de: dict[str, int] = {}
@@ -269,7 +275,7 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
                 "update candidatura set pessoa_id = %s where id = %s and (pessoa_id is null or pessoa_id = %s)",
                 [(p, cid, p) for p, cid in para_ligar],
             )
-    return Resumo(aceites, fila, rejeicoes, sem_candidato, com_humano, reprovados)
+    return Resumo(aceites, fila, rejeicoes, sem_candidato, com_humano, reprovados, nao_casados)
 
 
 def _exigir_revisor(revisor: str) -> str:

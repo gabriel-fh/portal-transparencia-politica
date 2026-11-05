@@ -568,6 +568,21 @@ def test_escopo_invalido_falha_alto(banco):
     assert _ids_tse(banco) == []   # nada foi escrito
 
 
+def test_escopo_parcial_resolve_os_que_casam_e_reporta_os_que_nao(banco):
+    # Ruling 76: nem aborta a rodada nem cala a discordancia entre quem chamou e o banco
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _pessoa(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "200")
+    _pessoa(banco, "PEDRO ALVES LIMA", date(1990, 3, 3), "300")   # fora do escopo
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    _candidatura(banco, "MARIA APARECIDA SOUZA", date(1980, 2, 2), "S2")
+    _candidatura(banco, "PEDRO ALVES LIMA", date(1990, 3, 3), "S3")
+    r = identidade.resolver(banco, "camara", 2026, escopo=["100", "200", "999"])
+    assert (r.aceites, r.escopo_nao_casado) == (2, 1)
+    assert r.aceites + r.fila + r.rejeicoes + r.sem_candidato + r.ja_decididos + r.reprovados == 2
+    assert [i[1] for i in _ids_tse(banco)] != [] and len(_ids_tse(banco)) == 2   # o 300 nao foi tocado
+    assert identidade.resolver(banco, "camara", 2026).escopo_nao_casado == 0
+
+
 def test_cargo_e_comparado_sem_diferenca_de_caixa_e_ausencia_total_falha_alto(banco):
     _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1", cargo="Deputado Federal ")
