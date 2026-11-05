@@ -15,9 +15,20 @@ from portal.db import registrar_coleta
 ARQUIVO = "dados.parquet"
 
 
+def agora() -> datetime:
+    """Instante real da coleta, em UTC. Ponto de injecao: testes substituem `raw.agora`."""
+    return datetime.now(UTC)
+
+
 def hoje() -> date:
-    """Data da coleta. Ponto de injecao: testes substituem `raw.hoje` para fixar a particao."""
-    return date.today()
+    """Dia da coleta, SEMPRE em UTC (nunca o dia local da maquina).
+
+    Particao em disco, indice unico de `coleta` e o dia dentro de `dt_coleta` precisam concordar, e
+    uma particao cujo significado muda com o fuso do host nao e reproduzivel (servidor pode rodar
+    em outra regiao). Consequencia aceita: uma coleta as 21h em Brasilia cai na particao do dia
+    UTC seguinte. Nao trocar por `date.today()`.
+    """
+    return agora().date()
 
 
 def caminho(fonte: str, recurso: str, dt_coleta: date) -> Path:
@@ -29,8 +40,8 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
 
     Ordem importa: uma linha em `coleta` afirma que a copia bruta existe.
     """
-    dia = hoje()
-    pasta = caminho(fonte, recurso, dia)
+    instante = agora()
+    pasta = caminho(fonte, recurso, instante.date())
     pasta.mkdir(parents=True, exist_ok=True)
     destino = pasta / ARQUIVO
     temporario = pasta / (ARQUIVO + ".tmp")
@@ -39,10 +50,9 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
         os.replace(temporario, destino)  # troca atomica: nunca fica Parquet pela metade
     finally:
         temporario.unlink(missing_ok=True)
-    # dt_coleta carrega o dia da particao (em UTC), para a unicidade em `coleta` casar com o arquivo
-    dt_coleta = datetime.combine(dia, datetime.now(UTC).timetz())
+    # dt_coleta e o instante real; o dia UTC dele e o da particao e o do indice unico
     return registrar_coleta(
-        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato, dt_coleta
+        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato, instante
     )
 
 

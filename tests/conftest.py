@@ -148,10 +148,13 @@ def tmp_raw(tmp_path, monkeypatch) -> Path:
 
 @pytest.fixture
 def congelar_data(monkeypatch):
-    """Devolve uma funcao que fixa a data de coleta usada por `raw.gravar` (via `raw.hoje`)."""
+    """Devolve uma funcao que fixa o dia (UTC) de coleta usado por `raw.gravar` (via `raw.agora`)."""
+    from datetime import UTC, datetime, time
+
     from portal import raw
 
     def _congelar(dia):
-        monkeypatch.setattr(raw, "hoje", lambda: dia)
+        instante = datetime.combine(dia, time(12, 0), tzinfo=UTC)
+        monkeypatch.setattr(raw, "agora", lambda: instante)
 
     return _congelar

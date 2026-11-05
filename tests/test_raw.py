@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -88,3 +88,17 @@ def test_falha_na_escrita_nao_registra_coleta(conn, tmp_raw):
 def test_ler_sem_coleta_levanta_erro_claro(tmp_raw):
     with pytest.raises(FileNotFoundError):
         raw.ler("inexistente", "rec")
+
+
+def test_dt_coleta_e_o_instante_real_e_o_dia_utc_bate_com_a_particao(conn, tmp_raw):
+    antes = datetime.now(UTC)
+    cid = raw.gravar(conn, "t", "inst", "u", pl.DataFrame({"v": ["1"]}))
+    depois = datetime.now(UTC)
+    gravado, dia_utc = conn.execute(
+        "select dt_coleta, (dt_coleta at time zone 'UTC')::date from coleta where id = %s", (cid,)
+    ).fetchone()
+    # metade 1: o instante e o real (sem deslocar o dia), e nao apenas o dia que bate
+    assert antes - timedelta(seconds=1) <= gravado <= depois + timedelta(seconds=1)
+    # metade 2: o dia UTC do instante e o da particao em disco
+    particao = next((tmp_raw / "t" / "inst").glob("dt_coleta=*")).name
+    assert particao == f"dt_coleta={dia_utc.isoformat()}"
