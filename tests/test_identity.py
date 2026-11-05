@@ -93,7 +93,13 @@ def test_homonimo_comum_nao_atinge_aceite():
 
 
 def test_limiares():
-    assert identity.decidir(0.95) is identity.Decisao.ACEITE
+    """Ruling 19: no lugar de ACEITE, o limiar devolve ACEITE_CONDICIONAL.
+
+    O roteiro pedia `decidir(0.95) is ACEITE`. Isso deixava a regra do Ruling 15 (aceite exige data
+    confirmada) morar so dentro de `casar`, e quem chamasse `decidir(pontuar(...))` a burlava em
+    silencio. Os outros tres limiares seguem iguais.
+    """
+    assert identity.decidir(0.95) is identity.Decisao.ACEITE_CONDICIONAL
     assert identity.decidir(0.94) is identity.Decisao.FILA
     assert identity.decidir(0.70) is identity.Decisao.FILA
     assert identity.decidir(0.69) is identity.Decisao.REJEICAO
@@ -273,6 +279,76 @@ def test_cpf_ausente_nao_agrupa_pessoas_distintas():
         Registro("tse", "2", "JOSE CARLOS DA SILVA", date(1970, 4, 12)),
     ])
     assert len({p.pessoa_chave for p in pares}) == 2
+
+
+def test_decidir_nunca_afirma_identidade_sozinho():
+    """Ruling 19: nenhum score faz `decidir` dizer ACEITE. Afirmar identidade e so de `casar`.
+
+    Protege o consumidor da Task 8 que escrevesse `decidir(pontuar(...))`: burlar a guarda de data
+    significa publicar condenacao contra um homonimo.
+    """
+    scores = [i / 100 for i in range(0, 101)]
+    assert all(identity.decidir(s) is not identity.Decisao.ACEITE for s in scores)
+    assert {identity.decidir(s) for s in scores} == {
+        identity.Decisao.ACEITE_CONDICIONAL, identity.Decisao.FILA, identity.Decisao.REJEICAO
+    }
+
+
+def test_candidato_com_data_confirmada_vence_o_homonimo_no_desempate():
+    """Ruling 17: com nomes identicos os dois empatam em 1,0, e quem decidia era o id do candidato.
+
+    O homonimo (data divergente) recebe 1,0 cru; o verdadeiro recebe min(1, 1*0,75+0,25), tambem
+    1,0. Com o desempate antigo, o id menor vencia e o par verdadeiro desaparecia do resultado: o
+    revisor recebia o nome do SER HUMANO ERRADO como unico candidato, e confirmar publicava o
+    homonimo. A ordem de entrada nao pode mudar o resultado.
+    """
+    nasc = date(1970, 4, 12)
+    verdadeiro = Registro("tse", "900", "JOSE CARLOS DA SILVA", nasc)
+    homonimo = Registro("tse", "100", "JOSE CARLOS DA SILVA", date(1971, 8, 30))
+    for candidatos in ([homonimo, verdadeiro], [verdadeiro, homonimo]):
+        pares = identity.casar([Registro("camara", "1", "JOSE CARLOS DA SILVA", nasc)], candidatos)
+        assert len(pares) == 1
+        assert pares[0].candidato.id_externo == "900", "o candidato de data confirmada tem de vencer"
+        assert pares[0].decisao is identity.Decisao.ACEITE
+
+
+def test_coincidencia_de_data_com_nome_alheio_nao_tira_o_melhor_nome_da_fila():
+    """Contrapeso do Ruling 17: data confirmada sobe na ordem, mas nao acima do limiar de rejeicao.
+
+    O indice de data exata junta duas pessoas quaisquer que fazem aniversario no mesmo dia. Se a
+    data confirmada vencesse sozinha, esse estranho (0,6679) viraria o melhor candidato, cairia em
+    REJEICAO por nome fraco e o homonimo de nome identico nem chegaria a fila: perda silenciosa.
+    """
+    nasc = date(1970, 4, 12)
+    estranho = Registro("tse", "100", "MARIA APARECIDA COSTA", nasc)
+    homonimo = Registro("tse", "900", "JOSE CARLOS DA SILVA", date(1971, 8, 30))
+    pares = identity.casar(
+        [Registro("camara", "1", "JOSE CARLOS DA SILVA", nasc)], [estranho, homonimo]
+    )
+    assert len(pares) == 1
+    assert pares[0].candidato.id_externo == "900"
+    assert pares[0].decisao is identity.Decisao.FILA
+
+
+def test_janela_de_bloqueio_e_de_um_ano_de_ponta_a_ponta():
+    """Ruling 18: a tolerancia de ano vale uma vez, nao nas duas pontas.
+
+    `test_bloqueio_usa_data_exata_e_tokens_com_ano_mais_menos_um` prende a lista de chaves, nao o
+    uso delas: replicando o ano ao indexar E ao consultar, a janela efetiva virava dois anos. Este
+    teste mede a janela por `casar`, que e onde ela importa. Dia e mes diferentes de proposito, para
+    que so a chave de token possa casar.
+    """
+    nasc = date(1980, 6, 15)
+
+    def casou(ano_candidato: int) -> bool:
+        return bool(identity.casar(
+            [Registro("camara", "1", "ANTONIO JOSE RIBEIRO", nasc)],
+            [Registro("tse", "9", "ANTONIO JOSE RIBEIRO", date(ano_candidato, 7, 20))],
+        ))
+
+    assert casou(1979) and casou(1980) and casou(1981), "um ano para cada lado tem de casar"
+    assert not casou(1978), "dois anos de diferenca esta fora da janela"
+    assert not casou(1982), "dois anos de diferenca esta fora da janela"
 
 
 def test_cpf_diferente_nao_agrupa():

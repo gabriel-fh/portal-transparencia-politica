@@ -6,10 +6,17 @@ produz relatorio de bug: atribui condenacao criminal, conta julgada irregular ou
 outro ser humano, em site publico. Homonimo e comum na politica brasileira.
 
 Consequencia de projeto: o modulo erra para o lado da fila humana, nunca para o lado do aceite.
-Todo aceite automatico exige data de nascimento confirmada nos dois lados, e qualquer ambiguidade
-rebaixa o par para revisao. Numeros medidos em 2026-11-04 (648 deputados da legislatura 57 contra
-15.606 candidatos a deputado federal de 2026): 77,6% de aceite automatico, todos com data igual,
-8,8% na fila, 13,6% sem candidato no bloqueio.
+Todo aceite automatico exige data de nascimento confirmada nos dois lados (Ruling 15), e qualquer
+ambiguidade rebaixa o par para revisao. Numeros medidos em 2026-11-04 (648 deputados da legislatura
+57 contra 15.606 candidatos a deputado federal de 2026): 77,6% de aceite automatico, todos com data
+igual, 8,8% na fila, 13,6% sem candidato no bloqueio.
+
+`casar` e o unico caminho seguro de decisao. `decidir` devolve ACEITE_CONDICIONAL, nunca ACEITE
+(Ruling 19), e a escolha de qual candidato o humano enxerga prefere a data confirmada ao score
+empatado (Ruling 17), porque o aceite e seguro mas a fila tambem publica, uma revisao depois.
+
+O cuidado nao e so com o aceite automatico: errar o candidato de uma linha da fila entrega ao
+revisor o nome do ser humano errado, e confirmar publica o homonimo.
 
 Logica pura: sem banco e sem rede. A persistencia (e a tabela que guarda a decisao humana) e da
 Task 8; `chave_par` e `casar(..., decididos_por_humano=...)` existem para que ela possa cumprir a
@@ -33,6 +40,9 @@ BONUS_DATA = 0.25
 
 class Decisao(Enum):
     ACEITE = "aceite"
+    # O limiar sozinho nunca afirma identidade (Ruling 19): `decidir` para aqui, e so `casar`
+    # promove para ACEITE, depois de confirmar a data. Nenhum `Par` sai com este valor.
+    ACEITE_CONDICIONAL = "aceite_condicional"
     FILA = "fila"
     REJEICAO = "rejeicao"
 
@@ -71,8 +81,18 @@ def pontuar(nome_a: str, nome_b: str, nasc_a: date | None, nasc_b: date | None) 
 
 
 def decidir(score: float) -> Decisao:
+    """Decisao que o LIMIAR permite, e nada mais. Nunca devolve ACEITE.
+
+    `casar` e o unico caminho seguro de decisao: um score alto apenas habilita o aceite
+    (ACEITE_CONDICIONAL), e quem promove e `casar`, depois de confirmar a data de nascimento nos
+    dois lados (Ruling 15) e de afastar ambiguidade e decisao humana anterior.
+
+    A funcao para em ACEITE_CONDICIONAL de proposito, em vez de documentar o cuidado necessario:
+    `decidir(pontuar(...))` e uma chamada que alguem vai escrever, e burlar a guarda de data
+    significa publicar condenacao criminal contra um homonimo (Ruling 19).
+    """
     if score >= ACEITE_MINIMO:
-        return Decisao.ACEITE
+        return Decisao.ACEITE_CONDICIONAL
     if score < REJEICAO_ABAIXO:
         return Decisao.REJEICAO
     return Decisao.FILA
@@ -87,6 +107,11 @@ def chaves_bloqueio(nome: str, nascimento: date | None) -> list[tuple]:
 
     Sem data nao ha chave: nome de um token (`TIRIRICA`) ou nome vazio tambem nao geram chave de
     token. Esses registros nao desaparecem; `casar` os leva a fila.
+
+    Estas sao as chaves de INDEXACAO, e a tolerancia de ano mora so aqui (Ruling 18): a consulta usa
+    `_chaves_consulta`, com o ano exato. Replicar nas duas pontas abria uma janela de dois anos, que
+    nao e insegura para o aceite (ele exige data igual) mas enche cada bloco de homonimo de data
+    divergente, e e justamente deles que vem o risco do Ruling 17.
     """
     if nascimento is None:
         return []
@@ -96,6 +121,21 @@ def chaves_bloqueio(nome: str, nascimento: date | None) -> list[tuple]:
         chaves += [
             ("tok", tokens[0], tokens[-1], nascimento.year + desvio) for desvio in (-1, 0, 1)
         ]
+    return chaves
+
+
+def _chaves_consulta(nome: str, nascimento: date | None) -> list[tuple]:
+    """Chaves com que um registro procura candidatos: data exata e (primeiro, ultimo, ano exato).
+
+    Contraparte de `chaves_bloqueio`. Candidato indexado em ano-1, ano e ano+1, consulta no ano
+    exato: a janela efetiva fica em um ano para cada lado, contada uma vez.
+    """
+    if nascimento is None:
+        return []
+    chaves: list[tuple] = [("nasc", nascimento)]
+    tokens = normalizar(nome).split()
+    if len(tokens) >= 2:
+        chaves.append(("tok", tokens[0], tokens[-1], nascimento.year))
     return chaves
 
 
@@ -123,6 +163,27 @@ def _data_confirmada(registro: Registro, candidato: Registro) -> bool:
         and candidato.nascimento is not None
         and registro.nascimento == candidato.nascimento
     )
+
+
+def _ordem_candidato(registro: Registro, score: float, candidato: Registro) -> tuple:
+    """Ordem de preferencia entre os candidatos de um registro: o melhor fica em primeiro.
+
+    A data confirmada vem ANTES do score (Ruling 17). Com nomes identicos os dois empatam em 1,0,
+    porque o verdadeiro recebe min(1, 1*0,75+0,25) e o homonimo de data divergente recebe 1,0 cru.
+    Decidir esse empate pelo id escolhia o candidato pela ordem alfabetica do identificador: o par
+    verdadeiro saia do resultado e o revisor recebia o nome do ser humano errado como unico
+    candidato, sem caminho para o outro. Aceite nao muda (exige data igual de todo jeito), mas quem
+    o humano ve, muda.
+
+    A preferencia por data confirmada vale so acima do limiar de rejeicao. O indice de data exata
+    junta duas pessoas quaisquer de mesmo aniversario; sem essa ressalva, um estranho de nome
+    completamente diferente viraria o melhor candidato, cairia em REJEICAO pelo nome fraco, e o
+    homonimo de nome identico nem chegaria a fila. Perda silenciosa no lugar de uma decisao.
+
+    Ultimo criterio e o id, para a mesma entrada dar sempre a mesma saida.
+    """
+    plausivel = _data_confirmada(registro, candidato) and score >= REJEICAO_ABAIXO
+    return (not plausivel, -score, candidato.sistema, candidato.id_externo)
 
 
 def _motivo_data(registro: Registro, candidato: Registro) -> str:
@@ -156,7 +217,7 @@ def _candidatos_de(registro: Registro, indice: tuple[dict, dict]) -> list[Regist
         tokens = normalizar(registro.nome).split()
         return list(sem_ano.get((tokens[0], tokens[-1]), [])) if len(tokens) >= 2 else []
     achados: dict[tuple[str, str], Registro] = {}
-    for chave in chaves_bloqueio(registro.nome, registro.nascimento):
+    for chave in _chaves_consulta(registro.nome, registro.nascimento):
         for candidato in por_chave.get(chave, ()):
             achados[(candidato.sistema, candidato.id_externo)] = candidato
     return list(achados.values())
@@ -173,10 +234,14 @@ def casar(
     Medido: 13,6% dos deputados nao tem candidato algum: nao disputaram o cargo naquele ano. Par
     ausente e resposta correta, e inventar um seria o erro caro.
 
-    Tres guardas rebaixam um aceite para a fila, porque errar aqui precisa ser alto, nao silencioso:
-    data nao confirmada nos dois lados, mais de um candidato no limiar de aceite, e registro que ja
-    tem decisao humana em outro candidato. Nenhuma delas mexe no score, so na decisao: o revisor ve
-    o numero cheio.
+    Unico caminho que pode dizer ACEITE. `decidir` para em ACEITE_CONDICIONAL (Ruling 19) e a
+    promocao acontece aqui, depois de tres guardas, porque errar aqui precisa ser alto, nao
+    silencioso: data nao confirmada nos dois lados (Ruling 15), mais de um candidato no limiar de
+    aceite, e registro que ja tem decisao humana em outro candidato. Nenhuma delas mexe no score, so
+    na decisao: o revisor ve o numero cheio.
+
+    A escolha de qual candidato representa o registro esta em `_ordem_candidato` e nao e detalhe de
+    apresentacao: e o nome que o revisor humano vai ler.
 
     `decididos_por_humano` recebe chaves de `chave_par`. Esses pares ficam fora do resultado, logo
     nenhuma rodada posterior produz linha capaz de sobrescrever a decisao humana.
@@ -190,15 +255,15 @@ def casar(
         achados = [c for c in achados if chave_par(registro, c) not in decididos]
         if not achados:
             continue
-        # desempate estavel: maior score, depois id, para a mesma entrada dar sempre a mesma saida
         avaliados = sorted(
             ((pontuar(registro.nome, c.nome, registro.nascimento, c.nascimento), c) for c in achados),
-            key=lambda par: (-par[0], par[1].sistema, par[1].id_externo),
+            key=lambda par: _ordem_candidato(registro, par[0], par[1]),
         )
         score, melhor = avaliados[0]
         decisao = decidir(score)
         motivos = [f"score {score:.4f}", f"{len(achados)} candidato(s) no bloqueio"]
-        if decisao is Decisao.ACEITE:
+        if decisao is Decisao.ACEITE_CONDICIONAL:
+            # promover e exclusividade daqui (Ruling 19): o limiar habilita, as guardas confirmam
             aceitaveis = [c for s, c in avaliados if s >= ACEITE_MINIMO and _data_confirmada(registro, c)]
             if not _data_confirmada(registro, melhor):
                 decisao = Decisao.FILA
@@ -209,6 +274,8 @@ def casar(
             elif ja_decidido:
                 decisao = Decisao.FILA
                 motivos.append("decisao humana registrada para outro candidato deste registro")
+            else:
+                decisao = Decisao.ACEITE
         pares.append(Par(registro, melhor, score, decisao, f"{decisao.value}; " + "; ".join(motivos)))
     return pares
 
