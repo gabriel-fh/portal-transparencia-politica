@@ -227,3 +227,98 @@ def coletar_detalhe(conn, cliente: Cliente, codigo: str) -> int:
     df = parse_detalhe(cliente.obter(url))
     validar_detalhe(df, codigo)
     return raw.gravar(conn, FONTE, _recurso_detalhe(codigo), url, df)
+
+
+# ---------------------------------------------------------------------------------------------
+# Tarefa 9: votacoes nominais e secretas, e as janelas de exercicio do mandato.
+#
+# Medido em 2026-11-05 em `GET /dadosabertos/votacao` (o endpoint atual; `/senador/{codigo}/votacoes` esta
+# DEPRECATED na especificacao e nao e usado):
+# - aceita `dataInicio` e `dataFim` no formato AAAA-MM-DD, e SEM os dois a fonte devolve 400. O intervalo
+#   vai ate 1 ano: 2025-01-01 a 2026-01-01 respondeu 200, a 2026-01-02 respondeu 400 ("Limite o periodo a 1
+#   ano"), e 2024-01-01 a 2025-01-01 (366 dias) respondeu 200, entao o limite e de calendario.
+# - o corpo e uma LISTA JSON (sem envelope), um item por votacao, com `votos` (lista) dentro. Janela sem
+#   votacao (recesso) devolve `[]` com 200.
+# - 128 votacoes em 2025, `codigoSessaoVotacao` distinto em todas. `votacaoSecreta` 'S' em 72 e 'N' em 56.
+#   Em votacao secreta a lista `votos` traz so presenca ("Votou", "P-NRV"...), nunca o voto.
+# - `siglaVotoParlamentar` em votacao nominal: Sim, Não, Abstenção, "Presidente (art. 51 RISF)" e as
+#   ausencias/presencas P-NRV, AP, MIS, LS, LP, NCom, NA.
+# ---------------------------------------------------------------------------------------------
+RECURSO_VOTACOES_PREFIXO = "votacoes_"
+COLUNAS_VOTACOES_ESPERADAS = frozenset({"codigoSessaoVotacao", "dataSessao", "votacaoSecreta", "votos"})
+# Votar de verdade. O resto de `siglaVotoParlamentar` em votacao nominal e presenca ou ausencia (ver
+# VOTO_SEM_VOTO) e nao entra em `voto`: ausencia nao e "como votou".
+VOTOS_DO_SENADO = frozenset({"Sim", "Não", "Abstenção", "Presidente (art. 51 RISF)"})
+# Presenca e ausencia que a fonte coloca no mesmo campo. Vocabulario FECHADO: sigla nova falha alto.
+VOTO_SEM_VOTO = frozenset({"P-NRV", "AP", "MIS", "LS", "LP", "NCom", "NA"})
+# Medido: o teto do intervalo e de um ano de calendario (ver o cabecalho).
+def _um_ano_depois(dia):
+    try:
+        return dia.replace(year=dia.year + 1)
+    except ValueError:    # 29 de fevereiro: o limite da fonte nesse caso nao foi medido, fica o conservador
+        return dia.replace(year=dia.year + 1, day=28)
+
+
+def recurso_votacoes(inicio, fim) -> str:
+    return f"{RECURSO_VOTACOES_PREFIXO}{inicio:%Y%m%d}_{fim:%Y%m%d}"
+
+
+def parse_votacoes(payload: bytes) -> pl.DataFrame:
+    """Um registro por votacao; `votos` e `informeLegislativo` ficam como texto JSON (nada e descartado)."""
+    itens = json.loads(payload)
+    if not isinstance(itens, list):
+        raise ValueError("envelope inesperado: a fonte devolve uma lista de votacoes")
+    if not all(isinstance(i, dict) for i in itens):
+        raise ValueError("envelope inesperado: item de votacao que nao e objeto")
+    if not itens:
+        # janela sem votacao (recesso): zero linhas, mas com as colunas, para a carga ler o Parquet
+        return pl.DataFrame(schema={c: pl.String for c in sorted(COLUNAS_VOTACOES_ESPERADAS)})
+    return pl.from_dicts([_plano(i) for i in itens], infer_schema_length=None).cast(pl.String)
+
+
+def validar_votacoes(df: pl.DataFrame, *, minimo_linhas: int = 1) -> None:
+    """Recusa corpo que nao e a lista de votacoes (JSON de erro, janela vazia, item sem as colunas da carga)."""
+    if df.height < minimo_linhas:
+        raise ValueError(f"lista de votacoes implausivel: {df.height} itens (minimo {minimo_linhas})")
+    faltando = sorted(COLUNAS_VOTACOES_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a lista de votacoes: faltam colunas {faltando}")
+    for campo in ("codigoSessaoVotacao", "dataSessao", "votacaoSecreta"):
+        if df[campo].is_null().any():
+            raise ValueError(f"votacao sem {campo}")
+    repetidos = df.filter(pl.col("codigoSessaoVotacao").is_duplicated())["codigoSessaoVotacao"].unique().to_list()
+    if repetidos:
+        raise ValueError(f"lista de votacoes com codigoSessaoVotacao repetido: {sorted(repetidos)[:10]}")
+
+
+def coletar_votacoes(conn, cliente: Cliente, inicio, fim, *, minimo_linhas: int = 1) -> int:
+    """Baixa as votacoes de [inicio, fim] em `GET /votacao`, valida, grava o bruto e devolve o `coleta.id`.
+
+    O piso padrao e 1: uma janela sem votacao (recesso, medido: `[]` com 200) e INDISTINGUIVEL de
+    corpo vazio por defeito, e `coleta` com `ok` tem de significar copia valida. Quem coleta recesso
+    de proposito passa `minimo_linhas=0`. O limite de 1 ano e da fonte e e conferido antes da rede.
+    """
+    if inicio > fim:
+        raise ValueError(f"intervalo invertido: {inicio} depois de {fim}")
+    if fim > _um_ano_depois(inicio):
+        raise ValueError(f"intervalo de {inicio} a {fim} passa de 1 ano: a fonte recusa com 400")
+    url = f"{BASE}/votacao"
+    df = parse_votacoes(cliente.obter(url, params={"dataInicio": inicio.isoformat(), "dataFim": fim.isoformat()}))
+    validar_votacoes(df, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, recurso_votacoes(inicio, fim), url, df)
+
+
+def exercicios_do_mandato(texto: str | None) -> list[dict]:
+    """Janelas de exercicio de um mandato, do texto JSON de `Exercicios` no Parquet bruto.
+
+    Medido em 2026-11-05 (suplente 6358): `{"Exercicio": [{CodigoExercicio, DataInicio, DataFim?,
+    SiglaCausaAfastamento?, ...}]}`, em que `DataFim` ausente e a janela aberta. Exercicio sem
+    `CodigoExercicio` ou `DataInicio` e corpo defeituoso.
+    """
+    if texto is None or not texto.strip():
+        return []
+    itens = _como_lista((json.loads(texto) or {}).get("Exercicio"))
+    for item in itens:
+        if not item.get("CodigoExercicio") or not item.get("DataInicio"):
+            raise ValueError(f"exercicio sem CodigoExercicio ou DataInicio: {item}")
+    return itens

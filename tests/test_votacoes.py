@@ -1,0 +1,776 @@
+"""Tarefa 9: votacoes, votos nominais, orientacao de bancada e o mandato dos deputados.
+
+As fixtures sao fatias de dados REAIS medidos em 2026-11-05 (ver tests/fixtures): votos, votacoes e
+orientacoes da Camara de 2025, o cadastro dos 120 deputados que votam nelas, a listagem da API por
+legislatura e tres votacoes nominais mais uma secreta do Senado.
+"""
+import json
+import socket
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
+import polars as pl
+import psycopg
+import pytest
+from psycopg.rows import dict_row
+
+from portal import db, raw
+from portal.http import Cliente, FonteIndisponivel
+from portal.pipeline import load
+from portal.sources import camara, senado
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+# Votos medidos nas fixtures (CSV de 130 linhas): 5 tem `voto` vazio (todos da votacao 2576389-4,
+# cujo arquivo inteiro, 421 linhas, vem sem o campo), e 125 sao votos.
+VOTOS_NA_FIXTURE = 125
+VOTOS_VAZIOS_NA_FIXTURE = 5
+VOTACOES_CAMARA_NA_FIXTURE = 11
+NOMINAIS_CAMARA_NA_FIXTURE = 2
+# Orientacoes: 26 linhas, 4 com orientacao vazia (a bancada nao orientou, e nao e uma orientacao).
+ORIENTACOES_NA_FIXTURE = 22
+
+DEPUTADO_PL_CONTRA = 133810      # Marcelo Moraes (PL): votou Nao contra o Sim do PL em 2524984-33
+DEPUTADO_PT_FEDERACAO = 141470   # Jose Guimaraes (PT): orientado pela federacao "Fdr PT-PCdoB-PV"
+DEPUTADO_PRESIDINDO = 204426     # Carlos Veras (PT): "Artigo 17" em 2524984-33, nao e voto
+
+
+@pytest.fixture
+def banco(conn, sql_dir):
+    db.migrate(conn, sql_dir)
+    return conn
+
+
+def _ler(nome: str) -> bytes:
+    return (FIXTURES / nome).read_bytes()
+
+
+def _gravar(conn, fonte, recurso, df, url="http://fixture"):
+    return raw.gravar(conn, fonte, recurso, url, df)
+
+
+@pytest.fixture
+def base_votos(banco, tmp_raw):
+    """Camara e Senado carregados de ponta a ponta com as fixtures reais.
+
+    Ordem de dependencia: pessoa antes de mandato, mandato antes de exercicio, votacao antes de voto.
+    """
+    c = banco
+    ids = SimpleNamespace()
+    # ---- Camara
+    ids.deputados = _gravar(c, camara.FONTE, camara.RECURSO, camara.parse_deputados(_ler("camara_deputados_votantes.csv")))
+    load.carregar_camara_deputados(c, ids.deputados)
+    ids.legislaturas = _gravar(c, camara.FONTE, camara.RECURSO_LEGISLATURAS,
+                               camara.parse_csv(_ler("camara_legislaturas.csv")))
+    ids.lista_leg57 = _gravar(c, camara.FONTE_API, camara.recurso_deputados_legislatura(57),
+                              camara.parse_deputados_legislatura(_ler("camara_deputados_leg57.json")))
+    load.carregar_camara_mandatos(c, ids.lista_leg57, ids.legislaturas)
+    ids.votacoes = _gravar(c, camara.FONTE, camara.recurso_votacoes(2025), camara.parse_csv(_ler("camara_votacoes_amostra.csv")))
+    load.carregar_camara_votacoes(c, ids.votacoes)
+    ids.votos = _gravar(c, camara.FONTE, camara.recurso_votos(2025), camara.parse_csv(_ler("camara_votos_amostra.csv")))
+    load.carregar_votos(c, ids.votos)
+    ids.orientacoes = _gravar(c, camara.FONTE, camara.recurso_orientacoes(2025),
+                              camara.parse_csv(_ler("camara_orientacoes_amostra.csv")))
+    load.carregar_orientacoes(c, ids.orientacoes)
+    # ---- Senado
+    ids.senadores = _gravar(c, senado.FONTE, senado.RECURSO_SENADORES, senado.parse_lista_atual(_ler("senado_lista_atual.json")))
+    load.carregar_senado_senadores(c, ids.senadores)
+    ids.mandatos_senado = []
+    for codigo in ("5672", "6358"):
+        cid = _gravar(c, senado.FONTE, f"mandatos_{codigo}", senado.parse_mandatos(_ler(f"senado_mandatos_{codigo}.json")))
+        load.carregar_senado_mandatos(c, cid)
+        load.carregar_senado_exercicios(c, cid)
+        ids.mandatos_senado.append(cid)
+    ids.votacoes_senado = _gravar(c, senado.FONTE, "votacoes_20250401_20251231",
+                                  senado.parse_votacoes(_ler("senado_votacao_amostra.json")))
+    load.carregar_senado_votos(c, ids.votacoes_senado)
+    return ids
+
+
+def _pessoa_camara(conn, id_externo) -> int:
+    return conn.execute("select pessoa_id from pessoa_identificador where sistema = 'camara' and id_externo = %s",
+                        (str(id_externo),)).fetchone()[0]
+
+
+def _infidelidade(conn, id_camara):
+    pid = _pessoa_camara(conn, id_camara)
+    with conn.cursor(row_factory=dict_row) as c:
+        c.execute("select * from vw_infidelidade where pessoa_id = %s", (pid,))
+        return c.fetchone()
+
+
+# Mesma pergunta do plano, com tres acrescimos: o voto tem de casar com mandato do CARGO da casa em que
+# votou; o senador tem de estar em EXERCICIO (nao so no termo de 8 anos) na data; e o teste que usa esta
+# consulta confere antes que existam votos, senao "zero orfaos" seria verdade vazia.
+VOTOS_SEM_MANDATO_ATIVO = """
+select v.id from voto v join votacao vo on vo.id = v.votacao_id
+where not exists (
+    select 1 from mandato m
+    where m.pessoa_id = v.pessoa_id
+      and m.cargo = case vo.casa when 'camara' then 'deputado_federal' else 'senador' end
+      and vo.data between m.inicio and coalesce(m.fim, '9999-12-31')
+      and (vo.casa = 'camara' or exists (
+            select 1 from mandato_exercicio e where e.mandato_id = m.id
+              and vo.data between e.inicio and coalesce(e.fim, '9999-12-31'))))
+"""
+
+
+# ------------------------------------------------------------------ os tres testes do plano
+
+def test_voto_exige_mandato_ativo_na_data(banco, base_votos):
+    por_casa = dict(banco.execute(
+        "select vo.casa, count(*) from voto v join votacao vo on vo.id = v.votacao_id group by 1").fetchall())
+    # sem isto a asserção abaixo seria verdade vazia: precisa haver voto das DUAS casas
+    assert por_casa["camara"] == VOTOS_NA_FIXTURE and por_casa["senado"] >= 5
+    assert banco.execute(VOTOS_SEM_MANDATO_ATIVO).fetchall() == []
+
+
+def test_voto_atribuido_a_pessoa_sem_mandato_na_data_e_detectado(banco, base_votos):
+    """O teste acima so vale se a consulta consegue ENCONTRAR um voto grudado na pessoa errada."""
+    # deputada de outra legislatura (sem mandato em 2025) recebe um voto de 2025: o erro de identidade tipico
+    velha = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('HOMONIMO DE OUTRA LEGISLATURA', %s) returning id",
+        (base_votos.deputados,)).fetchone()[0]
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) values "
+        "(%s, 'deputado_federal', 'SP', '2003-02-01', '2007-01-31', %s)", (velha, base_votos.deputados))
+    votacao = banco.execute("select id from votacao where casa = 'camara' and nominal limit 1").fetchone()[0]
+    banco.execute("insert into voto (votacao_id, pessoa_id, voto, coleta_id) values (%s, %s, 'Sim', %s)",
+                  (votacao, velha, base_votos.votos))
+    assert len(banco.execute(VOTOS_SEM_MANDATO_ATIVO).fetchall()) == 1
+
+
+def test_mandato_de_outro_cargo_nao_vale_para_o_voto_da_camara(banco, base_votos):
+    """Ex-deputada que hoje e senadora: o voto da Camara dela precisa de mandato de DEPUTADO, nao de qualquer um."""
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    banco.execute("delete from mandato where pessoa_id = %s", (pid,))
+    banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) values "
+                  "(%s, 'senador', 'RS', '2019-02-01', '2027-01-31', %s)", (pid, base_votos.deputados))
+    assert len(banco.execute(VOTOS_SEM_MANDATO_ATIVO).fetchall()) == 1
+
+
+def test_senador_fora_do_exercicio_e_detectado_mesmo_dentro_do_termo(banco, base_votos):
+    """Este e o custo do termo: o suplente 6358 tem mandato de 2023 a 2031 mas exercicio so em janelas.
+
+    Medido na fixture: 2025-05-21 esta dentro das duas janelas dela; o voto aqui e datado de
+    2026-08-15, que esta dentro do TERMO (ate 2031) e FORA do exercicio (a janela de 2024-02-21 a
+    2026-07-30 ja fechou e a seguinte so abre em 2026-10-06).
+    """
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '6358'"
+                        ).fetchone()[0]
+    votacao = banco.execute(
+        "insert into votacao (casa, id_externo, data, nominal, coleta_id) values ('senado', 'sintetica', "
+        "'2026-08-15', true, %s) returning id", (base_votos.votacoes_senado,)).fetchone()[0]
+    banco.execute("insert into voto (votacao_id, pessoa_id, voto, coleta_id) values (%s, %s, 'Sim', %s)",
+                  (votacao, pid, base_votos.votacoes_senado))
+    achados = banco.execute(VOTOS_SEM_MANDATO_ATIVO).fetchall()
+    assert len(achados) == 1
+    # e a janela do TERMO, sozinha, nao pegaria: e o que o plano original escrevia
+    so_termo = banco.execute(
+        "select count(*) from voto v join votacao vo on vo.id = v.votacao_id join mandato m on m.pessoa_id = v.pessoa_id "
+        "where vo.id = %s and vo.data between m.inicio and coalesce(m.fim, '9999-12-31')", (votacao,)).fetchone()[0]
+    assert so_termo >= 1
+
+
+def test_infidelidade_cruza_voto_com_orientacao(banco, base_votos):
+    linha = _infidelidade(banco, DEPUTADO_PL_CONTRA)
+    assert linha["votos_contra_orientacao"] <= linha["votos_com_orientacao_definida"]
+    # exato, nao so a desigualdade do plano (que 0 <= 0 e 5 <= 5 satisfazem): um voto, contra o PL
+    assert (linha["votos_com_orientacao_definida"], linha["votos_contra_orientacao"]) == (1, 1)
+
+
+def test_infidelidade_segue_a_orientacao_da_federacao_do_partido(banco, base_votos):
+    """PT nunca orienta sozinho: a orientacao vem de "Fdr PT-PCdoB-PV". Sem isto 90% dos votos ficam sem par."""
+    linha = _infidelidade(banco, DEPUTADO_PT_FEDERACAO)
+    assert (linha["votos_com_orientacao_definida"], linha["votos_contra_orientacao"]) == (2, 0)
+
+
+def test_infidelidade_casa_partido_e_bancada_sem_distinguir_caixa(banco, base_votos):
+    """A fonte escreve "NOVO" no partido do deputado e "Novo" na bancada (medido: Novo/NOVO, UNIÃO/União, Podemos/PODE)."""
+    linha = _infidelidade(banco, 156190)   # Marcel van Hattem (NOVO): votou Não, o Novo orientou Não
+    assert (linha["votos_com_orientacao_definida"], linha["votos_contra_orientacao"]) == (1, 0)
+
+
+def test_infidelidade_ignora_artigo_17_e_orientacao_liberado(banco, base_votos):
+    # presidindo a sessao ("Artigo 17") nao e votar: nem conta como voto com orientacao, nem como contra
+    assert _infidelidade(banco, DEPUTADO_PRESIDINDO) is None
+    # Liberado: o partido nao orientou, entao o voto sai da base. Muda a orientacao do PL para Liberado
+    banco.execute("update orientacao set orientacao = 'Liberado' where bancada = 'PL'")
+    assert _infidelidade(banco, DEPUTADO_PL_CONTRA) is None
+
+
+def test_votacao_nao_nominal_nao_gera_voto(banco, base_votos):
+    nao_nominais = banco.execute("select count(*) from votacao where not nominal").fetchone()[0]
+    # a fixture tem de ter votacao nao nominal, ou o teste nao prova nada
+    assert nao_nominais >= 9
+    assert banco.execute(
+        "select count(*) from voto v join votacao vo on vo.id = v.votacao_id where not vo.nominal").fetchone()[0] == 0
+
+
+def test_o_banco_recusa_voto_em_votacao_nao_nominal(banco, base_votos):
+    nao_nominal = banco.execute("select id from votacao where not nominal limit 1").fetchone()[0]
+    pid = _pessoa_camara(banco, DEPUTADO_PL_CONTRA)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with banco.transaction():
+            banco.execute("insert into voto (votacao_id, pessoa_id, voto, coleta_id) values (%s, %s, 'Sim', %s)",
+                          (nao_nominal, pid, base_votos.votos))
+
+
+def test_votacao_so_vira_nominal_quando_tem_voto_e_o_banco_impede_desfazer(banco, base_votos):
+    assert banco.execute("select count(*) from votacao where casa = 'camara' and nominal").fetchone()[0] == NOMINAIS_CAMARA_NA_FIXTURE
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with banco.transaction():
+            banco.execute("update votacao set nominal = false where casa = 'camara' and nominal")
+
+
+# ------------------------------------------------------------------ carga da Camara
+
+def test_votacao_sem_voto_publicado_fica_nao_nominal(banco, base_votos):
+    """2576389-4 tem 421 votos individuais no arquivo, todos com `voto` vazio: nao ha voto a publicar."""
+    linha = banco.execute("select nominal from votacao where casa = 'camara' and id_externo = '2576389-4'").fetchone()
+    assert linha == (False,)
+
+
+def test_votos_vazios_sao_contados_e_nao_viram_voto(banco, tmp_raw, base_votos, caplog):
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2031), df)
+    with caplog.at_level("WARNING"):
+        load.carregar_votos(banco, cid)
+    assert f"{VOTOS_VAZIOS_NA_FIXTURE} voto(s) com campo vazio" in caplog.text
+    assert banco.execute("select count(*) from voto v join votacao vo on vo.id = v.votacao_id "
+                         "where vo.id_externo = '2576389-4'").fetchone()[0] == 0
+
+
+def test_voto_guarda_partido_e_uf_do_momento_e_a_hora(banco, base_votos):
+    linha = banco.execute(
+        "select v.voto, v.partido, v.uf, v.data_hora from voto v join votacao vo on vo.id = v.votacao_id "
+        "where vo.id_externo = '2524984-33' and v.pessoa_id = %s", (_pessoa_camara(banco, DEPUTADO_PL_CONTRA),)).fetchone()
+    assert linha[:3] == ("Não", "PL", "RS")
+    assert linha[3].date() == date(2025, 11, 26)
+
+
+def test_artigo_17_fica_como_voto_da_fonte(banco, base_votos):
+    n = banco.execute("select count(*) from voto where voto = 'Artigo 17'").fetchone()[0]
+    assert n == 1
+
+
+def test_carregar_votos_e_idempotente(banco, base_votos):
+    antes = banco.execute("select count(*), count(distinct (votacao_id, pessoa_id)) from voto").fetchone()
+    assert load.carregar_votos(banco, base_votos.votos) == VOTOS_NA_FIXTURE
+    assert banco.execute("select count(*), count(distinct (votacao_id, pessoa_id)) from voto").fetchone() == antes
+
+
+def test_recarga_com_voto_corrigido_atualiza_o_voto_e_o_partido(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))   # outro dia de particao: o recurso e um so por dia
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv")).with_columns(
+        voto=pl.when(pl.col("deputado_id") == str(DEPUTADO_PL_CONTRA)).then(pl.lit("Sim")).otherwise(pl.col("voto")),
+        deputado_siglaPartido=pl.when(pl.col("deputado_id") == str(DEPUTADO_PL_CONTRA)).then(pl.lit("NOVO")).otherwise(
+            pl.col("deputado_siglaPartido")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2025), df)
+    assert load.carregar_votos(banco, cid) == VOTOS_NA_FIXTURE
+    linha = banco.execute(
+        "select v.voto, v.partido, v.coleta_id from voto v join votacao vo on vo.id = v.votacao_id "
+        "where vo.id_externo = '2524984-33' and v.pessoa_id = %s", (_pessoa_camara(banco, DEPUTADO_PL_CONTRA),)).fetchone()
+    assert linha == ("Sim", "NOVO", cid)
+    assert banco.execute("select count(*) from voto").fetchone()[0] == VOTOS_NA_FIXTURE + 5   # 5 do Senado
+
+
+def test_carregar_votacoes_e_orientacoes_sao_idempotentes(banco, base_votos):
+    nv = banco.execute("select count(*) from votacao").fetchone()[0]
+    no = banco.execute("select count(*) from orientacao").fetchone()[0]
+    assert nv == VOTACOES_CAMARA_NA_FIXTURE + 4 and no == ORIENTACOES_NA_FIXTURE
+    load.carregar_camara_votacoes(banco, base_votos.votacoes)
+    load.carregar_orientacoes(banco, base_votos.orientacoes)
+    assert banco.execute("select count(*) from votacao").fetchone()[0] == nv
+    assert banco.execute("select count(*) from orientacao").fetchone()[0] == no
+    # recarregar a lista de votacoes NAO rebaixa `nominal` (o banco recusaria: ha voto apontando para ela)
+    assert banco.execute("select count(*) from votacao where casa = 'camara' and nominal").fetchone()[0] == NOMINAIS_CAMARA_NA_FIXTURE
+
+
+def test_votacao_guarda_data_e_hora_de_registro_quando_a_fonte_traz(banco, base_votos):
+    nominal = banco.execute("select data, data_hora from votacao where id_externo = '2524984-33'").fetchone()
+    assert nominal[0] == date(2025, 11, 26) and nominal[1] is not None
+    sem_hora = banco.execute("select count(*) from votacao where casa = 'camara' and data_hora is null").fetchone()[0]
+    assert sem_hora == 8   # as 8 votacoes nao nominais da fixture vem sem dataHoraRegistro (medido: 67 em 2025)
+
+
+def test_orientacao_vazia_nao_e_gravada_e_liberado_e(banco, base_votos):
+    assert banco.execute("select count(*) from orientacao where orientacao = ''").fetchone()[0] == 0
+    assert banco.execute("select count(*) from orientacao where orientacao = 'Liberado'").fetchone()[0] == 3
+
+
+def test_carregar_votos_com_deputado_desconhecido_falha_e_nao_grava(banco, tmp_raw, base_votos):
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv")).with_columns(
+        deputado_id=pl.when(pl.col("deputado_id") == str(DEPUTADO_PL_CONTRA)).then(pl.lit("999999")).otherwise(pl.col("deputado_id")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2032), df)
+    banco.execute("delete from voto")
+    with pytest.raises(ValueError, match="999999"):
+        load.carregar_votos(banco, cid)
+    assert banco.execute("select count(*) from voto").fetchone()[0] == 0
+
+
+def test_carregar_votos_com_votacao_desconhecida_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv")).with_columns(idVotacao=pl.lit("0-0"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2033), df)
+    with pytest.raises(ValueError, match="0-0"):
+        load.carregar_votos(banco, cid)
+
+
+def test_carregar_votos_com_voto_fora_do_vocabulario_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv")).with_columns(
+        voto=pl.when(pl.col("voto") == "Sim").then(pl.lit("Talvez")).otherwise(pl.col("voto")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_votos(2034), df)
+    with pytest.raises(ValueError, match="Talvez"):
+        load.carregar_votos(banco, cid)
+
+
+def test_carregar_orientacoes_com_valor_fora_do_vocabulario_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).with_columns(
+        orientacao=pl.when(pl.col("orientacao") == "Sim").then(pl.lit("Quem sabe")).otherwise(pl.col("orientacao")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2034), df)
+    with pytest.raises(ValueError, match="Quem sabe"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_carregar_orientacoes_de_votacao_desconhecida_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).with_columns(idVotacao=pl.lit("0-0"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2035), df)
+    with pytest.raises(ValueError, match="0-0"):
+        load.carregar_orientacoes(banco, cid)
+
+
+def test_cargas_recusam_coleta_de_outro_recurso(banco, base_votos):
+    with pytest.raises(LookupError):
+        load.carregar_votos(banco, base_votos.votacoes)
+    with pytest.raises(LookupError):
+        load.carregar_camara_votacoes(banco, base_votos.votos)
+    with pytest.raises(LookupError):
+        load.carregar_orientacoes(banco, base_votos.votos)
+    with pytest.raises(LookupError):
+        load.carregar_senado_votos(banco, base_votos.votos)
+    with pytest.raises(LookupError):
+        load.carregar_senado_exercicios(banco, base_votos.votos)
+
+
+def test_carga_nao_faz_chamada_de_rede(banco, base_votos, bloquear_rede):
+    # o teste so prova algo se a rede de fato esta bloqueada
+    with pytest.raises(RuntimeError, match="rede bloqueada"):
+        socket.socket()
+    assert load.carregar_votos(banco, base_votos.votos) == VOTOS_NA_FIXTURE
+    load.carregar_camara_votacoes(banco, base_votos.votacoes)
+    load.carregar_orientacoes(banco, base_votos.orientacoes)
+    load.carregar_camara_mandatos(banco, base_votos.lista_leg57, base_votos.legislaturas)
+    load.carregar_senado_votos(banco, base_votos.votacoes_senado)
+
+
+# ------------------------------------------------------------------ mandato de deputado
+
+def test_mandato_do_deputado_tem_o_termo_da_legislatura(banco, base_votos):
+    with banco.cursor(row_factory=dict_row) as c:
+        c.execute("select * from mandato where cargo = 'deputado_federal' and pessoa_id = %s",
+                  (_pessoa_camara(banco, DEPUTADO_PL_CONTRA),))
+        m = c.fetchall()
+    assert len(m) == 1
+    assert (m[0]["inicio"], m[0]["fim"], m[0]["legislatura"], m[0]["uf"]) == (date(2023, 2, 1), date(2027, 1, 31), 57, "RS")
+    assert m[0]["condicao"] is None   # so `/deputados/{id}/historico` traz titular ou suplente (Tarefa 13)
+    assert m[0]["partido"] is None    # a listagem repete o deputado por partido: o partido do voto vive em voto.partido
+    assert m[0]["coleta_id"] == base_votos.lista_leg57
+
+
+def test_mandato_do_deputado_uma_linha_por_deputado_apesar_da_listagem_repetir(banco, base_votos):
+    """A API lista o deputado uma vez por partido (medido: 882 itens, 648 ids distintos em 2026-11-05)."""
+    n = banco.execute("select count(*) from mandato where cargo = 'deputado_federal'").fetchone()[0]
+    assert n == 120
+    assert raw.ler(camara.FONTE_API, camara.recurso_deputados_legislatura(57)).height == 163
+
+
+def test_mandato_do_deputado_e_idempotente(banco, base_votos):
+    antes = banco.execute("select count(*) from mandato").fetchone()[0]
+    load.carregar_camara_mandatos(banco, base_votos.lista_leg57, base_votos.legislaturas)
+    assert banco.execute("select count(*) from mandato").fetchone()[0] == antes
+
+
+def test_mandato_do_deputado_sem_pessoa_carregada_falha_e_nao_grava(banco, tmp_raw, base_votos):
+    df = camara.parse_deputados_legislatura(_ler("camara_deputados_leg57.json")).with_columns(
+        id=pl.when(pl.col("id") == str(DEPUTADO_PL_CONTRA)).then(pl.lit("999999")).otherwise(pl.col("id")))
+    cid = _gravar(banco, camara.FONTE_API, camara.recurso_deputados_legislatura(56), df)
+    banco.execute("delete from mandato where cargo = 'deputado_federal'")
+    with pytest.raises(ValueError, match="999999"):
+        load.carregar_camara_mandatos(banco, cid, base_votos.legislaturas)
+    assert banco.execute("select count(*) from mandato where cargo = 'deputado_federal'").fetchone()[0] == 0
+
+
+def test_mandato_do_deputado_em_legislatura_sem_datas_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_deputados_legislatura(_ler("camara_deputados_leg57.json")).with_columns(idLegislatura=pl.lit("9999"))
+    cid = _gravar(banco, camara.FONTE_API, camara.recurso_deputados_legislatura(9999), df)
+    with pytest.raises(ValueError, match="9999"):
+        load.carregar_camara_mandatos(banco, cid, base_votos.legislaturas)
+
+
+def test_mandato_do_deputado_sem_data_de_inicio_falha_alto(banco, tmp_raw, base_votos, congelar_data):
+    congelar_data(date(2030, 1, 1))   # outro dia de particao: o recurso de legislaturas e um so por dia
+    legs = camara.parse_csv(_ler("camara_legislaturas.csv")).with_columns(
+        dataInicio=pl.when(pl.col("idLegislatura") == "57").then(pl.lit("")).otherwise(pl.col("dataInicio")))
+    cid = _gravar(banco, camara.FONTE, camara.RECURSO_LEGISLATURAS, legs)
+    with pytest.raises(ValueError, match="57"):
+        load.carregar_camara_mandatos(banco, base_votos.lista_leg57, cid)
+
+
+def test_deputado_com_duas_siglas_de_uf_na_listagem_falha(banco, tmp_raw, base_votos):
+    df = camara.parse_deputados_legislatura(_ler("camara_deputados_leg57.json"))
+    df = pl.concat([df, df.head(1).with_columns(siglaUf=pl.lit("ZZ"))])
+    cid = _gravar(banco, camara.FONTE_API, camara.recurso_deputados_legislatura(55), df)
+    with pytest.raises(ValueError, match="UF"):
+        load.carregar_camara_mandatos(banco, cid, base_votos.legislaturas)
+
+
+# ------------------------------------------------------------------ Senado
+
+def test_senado_votacao_secreta_nao_gera_voto_e_nao_e_nominal(banco, base_votos):
+    linha = banco.execute("select nominal from votacao where casa = 'senado' and id_externo = '6930'").fetchone()
+    assert linha == (False,)
+    assert banco.execute(
+        "select count(*) from voto v join votacao vo on vo.id = v.votacao_id where vo.id_externo = '6930'"
+    ).fetchone()[0] == 0
+
+
+def test_senado_so_voto_de_verdade_vira_voto(banco, base_votos):
+    """Sim, Nao, Abstencao e Presidente sao voto. P-NRV, AP, MIS, LS, LP, NCom e NA sao presenca/ausencia."""
+    linhas = banco.execute(
+        "select vo.id_externo, v.voto from voto v join votacao vo on vo.id = v.votacao_id "
+        "where vo.casa = 'senado' order by 1, 2").fetchall()
+    assert linhas == [("6926", "Sim"), ("6935", "Não"), ("6935", "Sim"), ("7007", "Sim"), ("7007", "Sim")]
+
+
+def test_senado_nominal_e_o_que_a_fonte_declara_e_nao_o_que_ha_de_voto(banco, tmp_raw, base_votos):
+    """Para o Senado o `nominal` vem de `votacaoSecreta = 'N'`: votacao nominal em que todos faltaram segue nominal."""
+    assert banco.execute("select count(*) from votacao where casa = 'senado' and nominal").fetchone()[0] == 3
+    itens = json.loads(_ler("senado_votacao_amostra.json"))[:1]
+    for v in itens[0]["votos"]:
+        v["siglaVotoParlamentar"] = "AP"
+    itens[0]["codigoSessaoVotacao"] = 8888
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250304", senado.parse_votacoes(json.dumps(itens).encode()))
+    load.carregar_senado_votos(banco, cid)
+    assert banco.execute("select nominal from votacao where casa = 'senado' and id_externo = '8888'").fetchone() == (True,)
+    assert banco.execute("select count(*) from voto v join votacao vo on vo.id = v.votacao_id where vo.id_externo = '8888'"
+                         ).fetchone()[0] == 0
+
+
+def test_senado_voto_de_senador_sem_pessoa_falha_nomeando_o_codigo(banco, tmp_raw, base_votos):
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    itens[0]["votos"][0]["codigoParlamentar"] = 99999
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250301", senado.parse_votacoes(json.dumps(itens).encode()))
+    with pytest.raises(ValueError, match="99999"):
+        load.carregar_senado_votos(banco, cid)
+
+
+def test_senado_voto_fora_do_vocabulario_falha(banco, tmp_raw, base_votos):
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    itens[0]["votos"][0]["siglaVotoParlamentar"] = "XYZ"
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250302", senado.parse_votacoes(json.dumps(itens).encode()))
+    with pytest.raises(ValueError, match="XYZ"):
+        load.carregar_senado_votos(banco, cid)
+
+
+def test_senado_votacao_secreta_com_sigla_desconhecida_nao_falha(banco, tmp_raw, base_votos):
+    """Em votacao secreta a sigla nao vira voto, entao nao ha vocabulario a conferir."""
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    for item in itens:
+        if item["votacaoSecreta"] == "S":
+            item["votos"][0]["siglaVotoParlamentar"] = "XYZ"
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250303", senado.parse_votacoes(json.dumps(itens).encode()))
+    load.carregar_senado_votos(banco, cid)
+
+
+def test_senado_carga_e_idempotente(banco, base_votos):
+    antes = (banco.execute("select count(*) from votacao").fetchone()[0], banco.execute("select count(*) from voto").fetchone()[0])
+    load.carregar_senado_votos(banco, base_votos.votacoes_senado)
+    assert (banco.execute("select count(*) from votacao").fetchone()[0], banco.execute("select count(*) from voto").fetchone()[0]) == antes
+
+
+def test_exercicios_do_senado_vem_do_parquet_bruto(banco, base_votos):
+    """6358 e suplente: 3 janelas de exercicio dentro do termo de 8 anos, a ultima aberta."""
+    pid = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'senado' and id_externo = '6358'").fetchone()[0]
+    linhas = banco.execute(
+        "select e.codigo_exercicio, e.inicio, e.fim from mandato_exercicio e join mandato m on m.id = e.mandato_id "
+        "where m.pessoa_id = %s order by e.inicio", (pid,)).fetchall()
+    assert linhas == [("3038", date(2023, 2, 2), date(2024, 1, 31)), ("3057", date(2024, 2, 21), date(2026, 7, 30)),
+                      ("3111", date(2026, 10, 6), None)]
+
+
+def test_exercicios_sao_idempotentes(banco, base_votos):
+    antes = banco.execute("select count(*) from mandato_exercicio").fetchone()[0]
+    assert antes == 4
+    for cid in base_votos.mandatos_senado:
+        load.carregar_senado_exercicios(banco, cid)
+    assert banco.execute("select count(*) from mandato_exercicio").fetchone()[0] == antes
+
+
+def test_exercicio_sem_mandato_carregado_falha(banco, tmp_raw, base_votos):
+    banco.execute("delete from mandato_exercicio")
+    banco.execute("delete from mandato where cargo = 'senador'")
+    with pytest.raises(ValueError, match="5672"):
+        load.carregar_senado_exercicios(banco, base_votos.mandatos_senado[0])
+
+
+# ------------------------------------------------------------------ esquema
+
+@pytest.mark.parametrize("tabela", ["votacao", "voto", "orientacao", "mandato_exercicio", "mandato"])
+def test_tabela_de_fato_exige_coleta_id(banco, tabela):
+    linha = banco.execute(
+        "select is_nullable, (select count(*) from pg_constraint c where c.contype = 'f' and c.conrelid = %s::regclass "
+        "and c.confrelid = 'coleta'::regclass) from information_schema.columns "
+        "where table_name = %s and column_name = 'coleta_id'", (tabela, tabela)).fetchone()
+    assert linha == ("NO", 1)
+
+
+# ------------------------------------------------------------------ coleta da Camara
+
+def _csv_para_servidor(servidor, caminho, nome):
+    servidor.responder(caminho, tipo="application/octet-stream", corpo=_ler(nome))
+
+
+def test_coletar_votos_baixa_valida_grava_e_registra(banco, tmp_raw, servidor_falso, monkeypatch):
+    _csv_para_servidor(servidor_falso, "/votos-2025.csv", "camara_votos_amostra.csv")
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        cid = camara.coletar_votos(banco, cliente, 2025, minimo_linhas=130)
+    linha = banco.execute("select fonte, recurso, status, registros, url from coleta where id = %s", (cid,)).fetchone()
+    assert linha == (camara.FONTE, "votos_2025", "ok", 130, servidor_falso.url("/votos-2025.csv"))
+    assert raw.ler(camara.FONTE, "votos_2025").height == 130
+
+
+def test_coletar_orientacoes_e_votacoes_registram_o_recurso_do_ano(banco, tmp_raw, servidor_falso, monkeypatch):
+    _csv_para_servidor(servidor_falso, "/orient-2025.csv", "camara_orientacoes_amostra.csv")
+    _csv_para_servidor(servidor_falso, "/votacoes-2025.csv", "camara_votacoes_amostra.csv")
+    monkeypatch.setattr(camara, "URL_ORIENTACOES", servidor_falso.url("/orient-{ano}.csv"))
+    monkeypatch.setattr(camara, "URL_VOTACOES", servidor_falso.url("/votacoes-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        a = camara.coletar_orientacoes(banco, cliente, 2025, minimo_linhas=26)
+        b = camara.coletar_votacoes(banco, cliente, 2025, minimo_linhas=11)
+    recursos = dict(banco.execute("select id, recurso from coleta where id = any(%s)", ([a, b],)).fetchall())
+    assert recursos == {a: "orientacoes_2025", b: "votacoes_2025"}
+
+
+def test_coletar_votos_recusa_corpo_que_nao_e_o_arquivo_de_votos(banco, tmp_raw, servidor_falso, monkeypatch):
+    # o CSV de votacoes servido no lugar do de votos: faltam colunas, e nada pode virar `ok`
+    _csv_para_servidor(servidor_falso, "/votos-2025.csv", "camara_votacoes_amostra.csv")
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="faltam colunas"):
+        camara.coletar_votos(banco, cliente, 2025, minimo_linhas=1)
+    assert banco.execute("select count(*) from coleta where recurso = 'votos_2025'").fetchone()[0] == 0
+
+
+def test_coletar_votos_recusa_volume_implausivel_no_piso_de_producao(banco, tmp_raw, servidor_falso, monkeypatch):
+    _csv_para_servidor(servidor_falso, "/votos-2025.csv", "camara_votos_amostra.csv")
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="implausivel"):
+        camara.coletar_votos(banco, cliente, 2025)   # piso padrao: a amostra de 130 linhas nao passa
+    assert banco.execute("select count(*) from coleta where recurso = 'votos_2025'").fetchone()[0] == 0
+
+
+def test_pisos_de_producao_vem_da_fonte_real_e_nao_da_fixture():
+    """Medidos em 2026-11-05 em todos os anos de 2003 a 2026 (os anos de 2001 e 2002 nao tem orientacao)."""
+    # a menor contagem real foi 12380 votos (2003), 396 orientacoes (2003) e 1493 votacoes (2020)
+    assert camara.MINIMO_VOTOS_PRODUCAO < 12_380 and camara.MINIMO_ORIENTACOES_PRODUCAO < 396
+    assert camara.MINIMO_VOTACOES_PRODUCAO < 1_493
+    # e a amostra das fixtures NAO alcanca os pisos: se alcancasse, o piso teria sido calibrado nela
+    assert camara.parse_csv(_ler("camara_votos_amostra.csv")).height < camara.MINIMO_VOTOS_PRODUCAO
+    assert camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).height < camara.MINIMO_ORIENTACOES_PRODUCAO
+    assert camara.parse_csv(_ler("camara_votacoes_amostra.csv")).height < camara.MINIMO_VOTACOES_PRODUCAO
+
+
+def test_coletar_votos_recusa_deputado_repetido_na_mesma_votacao(banco, tmp_raw, servidor_falso, monkeypatch):
+    df = camara.parse_csv(_ler("camara_votos_amostra.csv"))
+    corpo = pl.concat([df, df.head(1)])
+    servidor_falso.responder("/votos-2025.csv", tipo="application/octet-stream",
+                             corpo=_csv_bytes(corpo))
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="repetido"):
+        camara.coletar_votos(banco, cliente, 2025, minimo_linhas=1)
+
+
+def _csv_bytes(df: pl.DataFrame) -> bytes:
+    import io
+    buf = io.StringIO()
+    df.write_csv(buf, separator=";", quote_style="always")
+    return b"\xef\xbb\xbf" + buf.getvalue().encode()
+
+
+@pytest.mark.parametrize("ano", [2002, 1999, 3000, 2025.5, "2025"])
+def test_coletar_votos_recusa_ano_fora_do_que_a_fonte_publica_sem_chamar_a_rede(banco, tmp_raw, servidor_falso, monkeypatch, ano):
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="ano"):
+        camara.coletar_votos(banco, cliente, ano)
+    assert servidor_falso.chamadas("/votos-2002.csv") == 0 and servidor_falso.chamadas("/votos-1999.csv") == 0
+
+
+def test_ano_corrente_vem_do_relogio_utc_de_raw_e_nao_da_data_local(banco, tmp_raw, servidor_falso, monkeypatch):
+    """Com o relogio de `raw` em 2025-12-31 23:00 UTC, 2026 ainda nao existe; a data local da maquina (2026) diria que sim."""
+    from datetime import UTC, datetime
+    monkeypatch.setattr(raw, "agora", lambda: datetime(2025, 12, 31, 23, 0, tzinfo=UTC))
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="ano"):
+        camara.coletar_votos(banco, cliente, 2026)
+    assert servidor_falso.chamadas("/votos-2026.csv") == 0
+
+
+def test_coletar_votos_propaga_fonte_indisponivel_sem_gravar(banco, tmp_raw, servidor_falso, monkeypatch):
+    servidor_falso.responder("/votos-2025.csv", status=404, tipo="text/html", corpo=b"<html>nao existe</html>")
+    monkeypatch.setattr(camara, "URL_VOTOS", servidor_falso.url("/votos-{ano}.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(FonteIndisponivel):
+        camara.coletar_votos(banco, cliente, 2025)
+    assert banco.execute("select count(*) from coleta where recurso = 'votos_2025'").fetchone()[0] == 0
+
+
+def test_coletar_legislaturas(banco, tmp_raw, servidor_falso, monkeypatch):
+    _csv_para_servidor(servidor_falso, "/legislaturas.csv", "camara_legislaturas.csv")
+    monkeypatch.setattr(camara, "URL_LEGISLATURAS", servidor_falso.url("/legislaturas.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        cid = camara.coletar_legislaturas(banco, cliente)
+    assert banco.execute("select recurso, registros from coleta where id = %s", (cid,)).fetchone() == ("legislaturas", 58)
+
+
+def test_coletar_legislaturas_recusa_corpo_sem_as_datas(banco, tmp_raw, servidor_falso, monkeypatch):
+    _csv_para_servidor(servidor_falso, "/legislaturas.csv", "camara_votos_amostra.csv")
+    monkeypatch.setattr(camara, "URL_LEGISLATURAS", servidor_falso.url("/legislaturas.csv"))
+    with Cliente("camara_arquivos") as cliente, pytest.raises(ValueError, match="faltam colunas"):
+        camara.coletar_legislaturas(banco, cliente)
+
+
+def _pagina(itens, proxima=None):
+    links = [{"rel": "self", "href": "x"}] + ([{"rel": "next", "href": proxima}] if proxima else [])
+    return json.dumps({"dados": itens, "links": links}).encode()
+
+
+def test_coletar_deputados_da_legislatura_segue_a_paginacao(banco, tmp_raw, servidor_falso, monkeypatch):
+    itens = json.loads(_ler("camara_deputados_leg57.json"))["dados"]
+    servidor_falso.responder("/deputados", corpo=_pagina(itens[:100], servidor_falso.url("/deputados2")))
+    servidor_falso.responder("/deputados2", corpo=_pagina(itens[100:]))
+    monkeypatch.setattr(camara, "URL_DEPUTADOS_API", servidor_falso.url("/deputados"))
+    with Cliente("camara_api") as cliente:
+        cid = camara.coletar_deputados_legislatura(banco, cliente, 57, minimo_linhas=163)
+    assert banco.execute("select fonte, recurso, registros from coleta where id = %s", (cid,)).fetchone() == (
+        "camara_api", "deputados_legislatura_57", 163)
+    assert servidor_falso.chamadas("/deputados") == 1 and servidor_falso.chamadas("/deputados2") == 1
+
+
+def test_paginacao_recusa_proxima_pagina_em_outro_servidor(banco, tmp_raw, servidor_falso, monkeypatch):
+    itens = json.loads(_ler("camara_deputados_leg57.json"))["dados"]
+    servidor_falso.responder("/deputados", corpo=_pagina(itens[:100], "http://outro-servidor.invalid/deputados2"))
+    monkeypatch.setattr(camara, "URL_DEPUTADOS_API", servidor_falso.url("/deputados"))
+    with Cliente("camara_api") as cliente, pytest.raises(ValueError, match="outro servidor"):
+        camara.coletar_deputados_legislatura(banco, cliente, 57, minimo_linhas=1)
+    assert banco.execute("select count(*) from coleta where fonte = 'camara_api'").fetchone()[0] == 0
+
+
+def test_paginacao_recusa_ciclo(banco, tmp_raw, servidor_falso, monkeypatch):
+    itens = json.loads(_ler("camara_deputados_leg57.json"))["dados"]
+    servidor_falso.responder("/deputados", corpo=_pagina(itens[:100], servidor_falso.url("/deputados")))
+    monkeypatch.setattr(camara, "URL_DEPUTADOS_API", servidor_falso.url("/deputados"))
+    with Cliente("camara_api") as cliente, pytest.raises(ValueError, match="ciclo"):
+        camara.coletar_deputados_legislatura(banco, cliente, 57, minimo_linhas=1)
+    # pego na PRIMEIRA repeticao: sem esta contagem, o teto de paginas tambem levantaria e o teste passaria
+    assert servidor_falso.chamadas("/deputados") == 1
+
+
+def test_deputados_da_legislatura_recusam_envelope_sem_dados_e_volume_implausivel(banco, tmp_raw, servidor_falso, monkeypatch):
+    monkeypatch.setattr(camara, "URL_DEPUTADOS_API", servidor_falso.url("/deputados"))
+    servidor_falso.responder("/deputados", corpo=b'{"erro": "x"}')
+    with Cliente("camara_api") as cliente, pytest.raises(ValueError, match="envelope"):
+        camara.coletar_deputados_legislatura(banco, cliente, 57)
+    itens = json.loads(_ler("camara_deputados_leg57.json"))["dados"]
+    servidor_falso.responder("/deputados", corpo=_pagina(itens))
+    with Cliente("camara_api") as cliente, pytest.raises(ValueError, match="implausivel"):
+        camara.coletar_deputados_legislatura(banco, cliente, 57)   # 163 linhas < piso de 480
+    assert banco.execute("select count(*) from coleta where fonte = 'camara_api'").fetchone()[0] == 0
+
+
+# ------------------------------------------------------------------ coleta do Senado
+
+class _Espiao(Cliente):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.pedidos = []
+
+    def obter(self, url, *, tipo_esperado="application/json", params=None):
+        self.pedidos.append((url, params))
+        return super().obter(url, tipo_esperado=tipo_esperado, params=params)
+
+
+def test_senado_coletar_votacoes_pede_o_intervalo_no_endpoint_atual(banco, tmp_raw, servidor_falso, monkeypatch):
+    servidor_falso.responder("/votacao", corpo=_ler("senado_votacao_amostra.json"))
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with _Espiao("senado_api") as cliente:
+        cid = senado.coletar_votacoes(banco, cliente, date(2025, 4, 1), date(2025, 12, 31))
+    assert cliente.pedidos == [(servidor_falso.url("/votacao"), {"dataInicio": "2025-04-01", "dataFim": "2025-12-31"})]
+    assert banco.execute("select fonte, recurso, registros, status from coleta where id = %s", (cid,)).fetchone() == (
+        "senado_api", "votacoes_20250401_20251231", 4, "ok")
+    assert "/senador/" not in cliente.pedidos[0][0]   # nunca o endpoint DEPRECATED
+
+
+@pytest.mark.parametrize("inicio, fim", [(date(2025, 1, 1), date(2027, 1, 2)), (date(2025, 5, 2), date(2025, 5, 1))])
+def test_senado_coletar_votacoes_recusa_intervalo_invalido_sem_chamar_a_rede(banco, tmp_raw, servidor_falso, monkeypatch, inicio, fim):
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente, pytest.raises(ValueError, match="intervalo"):
+        senado.coletar_votacoes(banco, cliente, inicio, fim)
+    assert servidor_falso.chamadas("/votacao") == 0
+
+
+def test_senado_coletar_votacoes_aceita_um_ano_de_calendario_e_recusa_um_dia_a_mais(banco, tmp_raw, servidor_falso, monkeypatch):
+    """Medido: 2025-01-01 a 2026-01-01 deu 200 e a 2026-01-02 deu 400; 2024-01-01 a 2025-01-01 (366 dias) deu 200."""
+    servidor_falso.responder("/votacao", corpo=_ler("senado_votacao_amostra.json"))
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente:
+        senado.coletar_votacoes(banco, cliente, date(2025, 1, 1), date(2026, 1, 1))
+        senado.coletar_votacoes(banco, cliente, date(2024, 1, 1), date(2025, 1, 1))
+        with pytest.raises(ValueError, match="intervalo"):
+            senado.coletar_votacoes(banco, cliente, date(2025, 1, 1), date(2026, 1, 2))
+
+
+def test_senado_coletar_votacoes_recusa_json_de_erro_e_lista_vazia(banco, tmp_raw, servidor_falso, monkeypatch):
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    for corpo in (b'{"detail": "Invalid request content.", "status": 400}', b"[]"):
+        servidor_falso.responder("/votacao", corpo=corpo)
+        with Cliente("senado_api") as cliente, pytest.raises(ValueError):
+            senado.coletar_votacoes(banco, cliente, date(2025, 4, 1), date(2025, 12, 31))
+    assert banco.execute("select count(*) from coleta where fonte = 'senado_api' and recurso like 'votacoes_%'").fetchone()[0] == 0
+
+
+def test_senado_janela_de_recesso_so_e_aceita_quando_pedida_e_carrega_zero_linhas(banco, tmp_raw, servidor_falso, monkeypatch):
+    """Medido: janela sem votacao devolve `[]` com 200 (2025-07-20 a 2025-07-30). Aceitar so com minimo_linhas=0."""
+    servidor_falso.responder("/votacao", corpo=b"[]")
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente:
+        with pytest.raises(ValueError, match="implausivel"):
+            senado.coletar_votacoes(banco, cliente, date(2025, 7, 20), date(2025, 7, 30))
+        cid = senado.coletar_votacoes(banco, cliente, date(2025, 7, 20), date(2025, 7, 30), minimo_linhas=0)
+    assert banco.execute("select registros, status from coleta where id = %s", (cid,)).fetchone() == (0, "ok")
+    assert load.carregar_senado_votos(banco, cid) == 0
+
+
+def test_senado_coletar_votacoes_recusa_item_sem_as_colunas_da_carga(banco, tmp_raw, servidor_falso, monkeypatch):
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    for item in itens:
+        del item["codigoSessaoVotacao"]
+    servidor_falso.responder("/votacao", corpo=json.dumps(itens).encode())
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente, pytest.raises(ValueError, match="faltam colunas"):
+        senado.coletar_votacoes(banco, cliente, date(2025, 4, 1), date(2025, 12, 31))
+
+
+def test_senado_votacoes_guarda_votos_e_informe_como_json_no_bruto(tmp_raw):
+    df = senado.parse_votacoes(_ler("senado_votacao_amostra.json"))
+    assert df.height == 4 and set(df.schema.values()) == {pl.String}
+    votos = json.loads(df.filter(pl.col("codigoSessaoVotacao") == "7007")["votos"][0])
+    assert [v["codigoParlamentar"] for v in votos] == [5672, 6358]
+    assert "Plenário" in df["informeLegislativo"][0]
+
+
+def test_senado_votacao_sem_lista_de_votos_e_aceita_como_secreta_ou_vazia(tmp_raw):
+    """`votos` ausente ou nulo vira lista vazia, nao quebra o parse."""
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    itens[3]["votos"] = None
+    df = senado.parse_votacoes(json.dumps(itens).encode())
+    assert df.height == 4
