@@ -102,14 +102,14 @@ def test_validar_recusa_colunas_faltando(amostra_lista):
 
 
 def test_validar_recusa_captura_truncada(amostra_lista):
-    df = senado.parse_lista_atual(amostra_lista).head(senado.MINIMO_SENADORES_PRODUCAO - 1)
+    df = senado.parse_lista_atual(amostra_lista).head(69)  # literal: o piso real e 70, nao a constante do modulo
     with pytest.raises(ValueError, match="implausivel"):
         senado.validar_senadores(df)
 
 
 def test_validar_aceita_composicao_com_vaga_aberta(amostra_lista):
     # o piso e 70, nao 81: uma cadeira vaga ou licenciada sem suplente nao pode derrubar a coleta
-    df = senado.parse_lista_atual(amostra_lista).head(senado.MINIMO_SENADORES_PRODUCAO)
+    df = senado.parse_lista_atual(amostra_lista).head(70)  # literal, pelo mesmo motivo
     senado.validar_senadores(df)
 
 
@@ -118,12 +118,6 @@ def test_validar_recusa_codigo_repetido(amostra_lista):
     df = pl.concat([df, df.head(1)])
     with pytest.raises(ValueError, match="repetido"):
         senado.validar_senadores(df)
-
-
-def test_piso_de_producao_nao_e_calibrado_na_fixture():
-    # o piso vem da fonte (composicao minima plausivel do Senado), nao do tamanho da amostra
-    assert senado.MINIMO_SENADORES_PRODUCAO == 70
-    assert senado.MINIMO_SENADORES_PRODUCAO < EM_EXERCICIO_MEDIDO
 
 
 # ---------------------------------------------------------------- lista atual: coleta
@@ -728,3 +722,13 @@ def test_carga_do_detalhe_rejeita_coleta_de_outro_recurso(banco, tmp_raw, amostr
         load.carregar_senado_detalhe(banco, cid)
     with pytest.raises(LookupError):
         load.carregar_senado_detalhe(banco, 999_999)
+
+
+def test_carga_do_detalhe_sem_data_nao_apaga_nascimento_existente(banco, tmp_raw, amostra_lista, amostra_detalhe):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    load.carregar_senado_detalhe(banco, _gravar_detalhe(banco, amostra_detalhe))
+    vazio = senado.parse_detalhe(amostra_detalhe).with_columns(pl.lit("").alias("DataNascimento"))
+    load.carregar_senado_detalhe(banco, _gravar_detalhe(banco, amostra_detalhe, df=vazio))
+    assert banco.execute(
+        "select p.nascimento from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
+        "where i.sistema = 'senado' and i.id_externo = '5672'").fetchone() == (date(1976, 10, 23),)
