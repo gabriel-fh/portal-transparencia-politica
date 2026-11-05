@@ -578,7 +578,7 @@ O semáforo só acende com fonte oficial e status jurídico definido:
 | Amarelo | Contas irregulares sem trânsito em julgado | TCU `responsaveis-contas-irregulares` |
 | Amarelo | Sanção já expirada | mesmas bases, `data_final` no passado |
 | Verde | Nenhum registro | todas as acima |
-| Cinza | **Não foi possível consultar**: a pessoa não tem CPF conhecido, então as bases que exigem CPF nunca foram perguntadas | ausência de CPF |
+| Cinza | **Não foi possível consultar**: o dado que o critério exige não foi publicado pela fonte, então a pergunta nunca foi feita | ausência de CPF; `situacao_cand` nula |
 
 O quarto estado não é detalhe de interface: sem CPF não houve consulta, e pintar isso de
 verde afirmaria ausência de condenação sem nunca ter perguntado.

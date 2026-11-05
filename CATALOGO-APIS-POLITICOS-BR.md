@@ -30,7 +30,7 @@ Legenda de status:
 
 ## 1. Poder Legislativo
 
-### 1.1 Câmara dos Deputados, API de Dados Abertos v2 — OK
+### 1.1 Câmara dos Deputados, API de Dados Abertos v2 , OK
 
 - Base: `https://dadosabertos.camara.leg.br/api/v2/`
 - Spec OpenAPI: `https://dadosabertos.camara.leg.br/api/v2/api-docs` (versão 0.4.347, 26/10/2026)
@@ -93,7 +93,7 @@ e `/partidos/{id}/lideres` dão a bancada ao longo do tempo. `/blocos`, `/frente
 `/referencias/*` são tabelas de domínio (tipos de proposição, situações de tramitação,
 tipos de despesa da cota, UFs, temas). Carregue uma vez e guarde em cache.
 
-### 1.2 Câmara, arquivos em lote — OK
+### 1.2 Câmara, arquivos em lote , OK
 
 Base: `https://dadosabertos.camara.leg.br/arquivos/{conjunto}/{formato}/{arquivo}`
 Formatos: `csv`, `json`, `xlsx`, `xml`, `ods`, `parquet`.
@@ -115,7 +115,7 @@ Outros conjuntos: `deputadosOcupacoes`, `deputadosProfissoes`, `orgaosDeputados-
 `licitacoes-{ano}`, `licitacoesContratos`, `licitacoesItens`, `licitacoesPropostas`,
 `tecadTermos`, `tecadCategorias`.
 
-### 1.3 Câmara, Cota Parlamentar (CEAP) consolidada — OK
+### 1.3 Câmara, Cota Parlamentar (CEAP) consolidada , OK
 
 `https://www.camara.leg.br/cotas/Ano-{ano}.csv.zip`
 
@@ -125,7 +125,7 @@ Traz todo reembolso de cota: tipo de despesa, fornecedor com CNPJ ou CPF, valor 
 documento, valor glosado, valor líquido, número da nota fiscal e link para a imagem do
 documento. É a base de gasto público por parlamentar com mais granularidade que existe.
 
-### 1.4 Senado Federal, API de Dados Abertos — OK
+### 1.4 Senado Federal, API de Dados Abertos , OK
 
 - Base: `https://legis.senado.leg.br/dadosabertos/`
 - Spec OpenAPI 3.1: `https://legis.senado.leg.br/dadosabertos/v3/api-docs`
@@ -223,7 +223,7 @@ emenda orçamentária na origem.
 
 `/discurso/texto-integral/{codigo}`, `/discurso/texto-binario/{codigo}`.
 
-### 1.5 Senado, API de Dados Abertos Administrativos — OK
+### 1.5 Senado, API de Dados Abertos Administrativos , OK
 
 Esta API não estava na primeira versão deste catálogo. Ela existe, está documentada e
 resolve a lacuna de despesas do Senado que eu havia reportado.
@@ -329,7 +329,7 @@ Vetos, sessões conjuntas e medidas provisórias saem pela API do Senado (os end
 
 ## 2. Poder Executivo
 
-### 2.1 Portal da Transparência (CGU) — CHAVE
+### 2.1 Portal da Transparência (CGU) , CHAVE
 
 - Base: `https://api.portaldatransparencia.gov.br/api-de-dados/`
 - Spec OpenAPI: `https://api.portaldatransparencia.gov.br/v3/api-docs`
@@ -432,7 +432,7 @@ BPC, Garantia-Safra, Seguro Defeso e PETI, com busca por CPF ou NIS e por munic�
 investigar político, servem como medida de política pública no território dele, não como
 dado pessoal. `GET /api-de-dados/orgaos-siafi` e `/orgaos-siape` são as tabelas de órgãos.
 
-### 2.2 Compras.gov.br — OK
+### 2.2 Compras.gov.br , OK
 
 - Base: `https://dadosabertos.compras.gov.br/`
 - Spec OpenAPI 3.1: `https://dadosabertos.compras.gov.br/v3/api-docs`
@@ -447,7 +447,7 @@ registro de preço, inclusive adesões e empenhos por item), `modulo-fornecedor`
 `modulo-fornecedor/1_consultarFornecedor` é o que liga CNPJ a histórico de fornecimento ao
 governo federal.
 
-### 2.3 PNCP, Portal Nacional de Contratações Públicas — OK
+### 2.3 PNCP, Portal Nacional de Contratações Públicas , OK
 
 - Base: `https://pncp.gov.br/api/consulta/`
 - Spec: `https://pncp.gov.br/api/consulta/v3/api-docs`
@@ -463,7 +463,7 @@ Diferencial sobre o Portal da Transparência: o PNCP cobre **todos os entes fede
 não só a União. Serve para rastrear o político que passou por prefeitura ou governo
 estadual.
 
-### 2.4 Transferegov.br — OK
+### 2.4 Transferegov.br , OK
 
 - Portal de APIs: `https://api-publica.transferegov.gestao.gov.br/`
 - Tecnologia PostgREST, então aceita filtros, seleção de colunas e ordenação por query
@@ -484,7 +484,7 @@ Cinco módulos:
 O módulo de Transferências Especiais é a melhor fonte para ligar "este parlamentar
 direcionou dinheiro para este município".
 
-### 2.5 Tesouro Nacional, apidatalake — OK
+### 2.5 Tesouro Nacional, apidatalake , OK
 
 - Base: `https://apidatalake.tesouro.gov.br/ords/`
 - Verificado: `/ords/siconfi/tt/rreo` respondeu 200.
@@ -494,14 +494,14 @@ Entrega SICONFI (contas de estados e municípios), RREO, RGF, DCA, Matriz de Sal
 Contábeis e dívida pública. Relevante para avaliar a gestão fiscal de quem foi prefeito ou
 governador.
 
-### 2.6 SIOP, orçamento federal — LOTE
+### 2.6 SIOP, orçamento federal , LOTE
 
 `siop.planejamento.gov.br` redireciona. O SIOP publica dados abertos de orçamento e
 emendas, mas em download e painel, não em API REST estável. Para emendas, prefira o
 Portal da Transparência (`/api-de-dados/emendas`) e o Transferegov. O Senado ainda mantém
 o Siga Brasil em `www12.senado.leg.br/orcamento/sigabrasil`, que responde 200 mas é painel.
 
-### 2.7 e-Agendas (CGU), agenda de autoridades — CHAVE
+### 2.7 e-Agendas (CGU), agenda de autoridades , CHAVE
 
 - Base: `https://eagendas.cgu.gov.br/api/v2`
 - Ambiente de treinamento: `https://eagendastreinamento.cgu.gov.br/api/v2`
@@ -514,7 +514,7 @@ Entrega os compromissos oficiais de autoridades do Executivo federal: com quem a
 se reuniu, quando, com que objetivo e quem participou. É a fonte para mapear contato entre
 autoridade e setor privado, ou seja, lobby registrado.
 
-### 2.8 Diário Oficial da União — LOTE / INSTÁVEL
+### 2.8 Diário Oficial da União , LOTE / INSTÁVEL
 
 - INLABS: `https://inlabs.in.gov.br/` (estava em manutenção programada na verificação).
   Entrega o DOU completo em XML diário, por seção. Exige cadastro gratuito.
@@ -524,14 +524,14 @@ autoridade e setor privado, ou seja, lobby registrado.
 Valor para o portal: nomeação, exoneração, designação e portaria. É como se rastreia quem
 o político nomeou e para onde, ou seja, a rede de cargos.
 
-### 2.9 SIORG, estrutura organizacional — SOAP
+### 2.9 SIORG, estrutura organizacional , SOAP
 
 `https://api.siorg.gov.br/` redireciona para
 `https://api.siorg.gov.br/ConsultarEstruturaWSImpl?wsdl`. É webservice SOAP, não REST.
 Entrega a estrutura de órgãos do Executivo federal e os cargos comissionados. Use para
 resolver códigos de órgão e mapear hierarquia.
 
-### 2.10 dados.gov.br, catálogo central — CHAVE
+### 2.10 dados.gov.br, catálogo central , CHAVE
 
 - CKAN clássico: `https://dados.gov.br/api/3/action/*`
 - API nova: `https://dados.gov.br/api/publico/*` retornou 401, exige chave.
@@ -540,7 +540,7 @@ resolver códigos de órgão e mapear hierarquia.
 É catálogo de metadados, não fonte primária. Serve para descobrir conjuntos que você não
 conhece, inclusive os três do TCU.
 
-### 2.11 Receita Federal, CNPJ e quadro societário — LOTE
+### 2.11 Receita Federal, CNPJ e quadro societário , LOTE
 
 Não existe API oficial da Receita para CNPJ. O que existe é o dump de dados abertos do CNPJ,
 publicado periodicamente, com três arquivos centrais: empresas, estabelecimentos e **sócios
@@ -558,7 +558,7 @@ sócio, e daí para contratos, licitações, CEIS e CNEP dessas empresas.
 
 ## 3. Controle externo e Judiciário
 
-### 3.1 TCU — OK, e é aqui que mora o "ficha limpa"
+### 3.1 TCU , OK, e é aqui que mora o "ficha limpa"
 
 Webservices verificados em `sites.tcu.gov.br/dados-abertos/webservices-tcu/`.
 
@@ -605,7 +605,7 @@ o ponto de ancoragem de identidade mais confiável do lado do controle.
 
 Aviso do próprio TCU: alguns serviços podem ficar indisponíveis entre 20h e 21h.
 
-### 3.2 CNJ, API Pública do DataJud — CHAVE, e com limitação séria
+### 3.2 CNJ, API Pública do DataJud , CHAVE, e com limitação séria
 
 - Base: `https://api-publica.datajud.cnj.jus.br/{alias}/_search`
 - É uma API **Elasticsearch**: você manda query DSL no corpo do POST.
@@ -637,7 +637,7 @@ de quem é réu ou autor.** Portanto o DataJud **não serve** para responder "qu
 este político tem". Serve para, tendo o número do processo por outra via, acompanhar o
 andamento dele.
 
-### 3.3 CNJ, improbidade administrativa e inelegibilidade (CNIA) — SEM API
+### 3.3 CNJ, improbidade administrativa e inelegibilidade (CNIA) , SEM API
 
 `https://www.cnj.jus.br/improbidade_adm/consultar_requerido.php` responde 200 mas é
 formulário. É o Cadastro Nacional de Condenações Cíveis por Ato de Improbidade
@@ -645,7 +645,7 @@ Administrativa e Inelegibilidade, e é a fonte mais direta de inelegibilidade po
 improbidade. Não há API documentada. Exige raspagem, com os cuidados que isso implica, ou
 pedido via Lei de Acesso à Informação.
 
-### 3.4 STF — SEM API
+### 3.4 STF , SEM API
 
 Verificado: `portal.stf.jus.br/dadosabertos/` responde 200 na raiz mas as páginas internas
 dão 404, e `transparencia.stf.jus.br` retornou 403 para cliente automatizado. O que existe:
@@ -659,7 +659,7 @@ dão 404, e `transparencia.stf.jus.br` retornou 403 para cliente automatizado. O
 Para um portal, a saída prática é o painel Corte Aberta via extração própria, ou pedido
 LAI. Não conte com API estável do STF.
 
-### 3.5 Ministério Público — parcial
+### 3.5 Ministério Público , parcial
 
 CNMP e MPF publicam dados abertos de atuação e de transparência administrativa, mas não há
 API pública consolidada que ligue pessoa física a inquérito ou ação de improbidade. Essa é
@@ -669,7 +669,7 @@ uma lacuna real.
 
 ## 4. Justiça Eleitoral
 
-### 4.1 TSE, Portal de Dados Abertos — OK
+### 4.1 TSE, Portal de Dados Abertos , OK
 
 - API CKAN: `https://dadosabertos.tse.jus.br/api/3/action/*`
 - Sem autenticação. Verificado: **190 conjuntos de dados**, em 12 grupos.
@@ -693,7 +693,7 @@ O dataset `candidatos-2026`, verificado, contém:
 
 | Recurso | Entrega |
 |---|---|
-| Candidatos | Cadastro completo, com **situação da candidatura** e, nos anos em que o TSE o publica, o **CPF do candidato**. Medido em 04/11/2026: 2026 traz CPF (3 ausentes em 21.017); **2024 suprime o CPF em 100% das 463.914 linhas**, com `-4` no lugar |
+| Candidatos | Cadastro completo, com, **nos anos em que o TSE os publica**, o CPF do candidato e a situação da candidatura. Medido em 04/11/2026: `DS_SITUACAO_CANDIDATURA` é `#NE` em **100% das linhas de 2026**, ou seja o campo que detecta candidatura indeferida não vem preenchido na eleição geral mais recente. Medido em 04/11/2026: 2026 traz CPF (3 ausentes em 21.017); **2024 suprime o CPF em 100% das 463.914 linhas**, com `-4` no lugar |
 | Candidatos, informações complementares | Dados adicionais |
 | **Bens de candidatos** | Declaração de bens item a item. Comparando anos, dá evolução patrimonial |
 | Coligações | Alianças |
@@ -720,7 +720,7 @@ Arquivos em CSV, encoding Latin-1, separador ponto e vírgula.
 2. As sentinelas reais são `-4` (CPF suprimido) e `#NE` (campo não existente na eleição), sem
    o `#` final que a documentação sugere.
 
-### 4.2 DivulgaCandContas — API não documentada
+### 4.2 DivulgaCandContas , API não documentada
 
 - Base observada: `https://divulgacandcontas.tse.jus.br/divulga/rest/v1/`
 - Verificado: retornou **403** para cliente automatizado. Funciona pelo navegador, com os
@@ -734,7 +734,7 @@ contas parcial e final atualizada por hora, certidões criminais e proposta de g
 Para um portal em produção, use o Portal de Dados Abertos como fonte de verdade e trate o
 DivulgaCandContas como enriquecimento opcional, ciente de que pode mudar sem aviso.
 
-### 4.3 Filiação partidária — SEM API
+### 4.3 Filiação partidária , SEM API
 
 A consulta de filiados do TSE é por tela. Não há API pública. Para histórico de filiação,
 as melhores fontes programáticas são `/senador/{codigo}/filiacoes` no Senado,
@@ -744,19 +744,19 @@ as melhores fontes programáticas são `/senador/{codigo}/filiacoes` no Senado,
 
 ## 5. Bases de apoio
 
-### 5.1 IBGE — OK
+### 5.1 IBGE , OK
 
 `https://servicodados.ibge.gov.br/api/v1/localidades/*`. Sem chave. Municípios, estados,
 mesorregiões, malhas geográficas e agregados estatísticos. Indispensável para normalizar
 código de município entre bases que usam códigos diferentes (TSE, IBGE e SIAFI divergem).
 
-### 5.2 LexML — OK
+### 5.2 LexML , OK
 
 `https://www.lexml.gov.br/busca/SRU?operation=searchRetrieve&query=...`. Protocolo SRU.
 Entrega legislação federal com URN padronizada, o que permite ligar proposição aprovada a
 norma publicada.
 
-### 5.3 Banco Central — OK
+### 5.3 Banco Central , OK
 
 `dadosabertos.bcb.gov.br`. Indicadores e séries temporais. Útil para deflacionar valores
 quando você compara gasto ao longo de anos.
