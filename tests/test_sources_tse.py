@@ -1,3 +1,4 @@
+from datetime import date, datetime
 import hashlib
 import hmac
 import io
@@ -392,3 +393,56 @@ def test_validar_recusa_arquivo_de_outro_ano(zip_amostra):
 def test_parse_recusa_zip_sem_csv():
     with pytest.raises(ValueError, match="csv"):
         tse.parse_candidatos(_zip_com({"leiame.pdf": b""}))
+
+
+# ---------------------------------------------------------------- Tarefa 8: nome e nascimento da candidatura
+
+def test_nascimento_do_tse_e_lido_como_dia_mes_ano(banco, tmp_raw, zip_amostra):
+    # medido na amostra real: DT_NASCIMENTO vem como DD/MM/AAAA em 400 de 400 linhas. A primeira
+    # linha, 29/09/1957, tem dia > 12: so a leitura dia-mes-ano a transforma em data valida.
+    df = tse.parse_candidatos(zip_amostra)
+    assert df["DT_NASCIMENTO"][0] == "29/09/1957"
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    gravado = dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall())
+    esperado = {sq: datetime.strptime(d, "%d/%m/%Y").date()
+                for sq, d in zip(df["SQ_CANDIDATO"], df["DT_NASCIMENTO"])}
+    assert gravado == esperado
+    assert gravado[df["SQ_CANDIDATO"][0]] == date(1957, 9, 29)
+
+
+def test_nascimento_sentinela_ou_vazio_vira_nulo(banco, tmp_raw, zip_amostra):
+    df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
+        DT_NASCIMENTO=pl.Series(["#NULO", "", "01/02/1990"]))
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    gravado = dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall())
+    assert [gravado[sq] for sq in df["SQ_CANDIDATO"]] == [None, None, date(1990, 2, 1)]
+
+
+def test_formato_novo_de_data_falha_alto_e_nao_grava_nada(banco, tmp_raw, zip_amostra):
+    df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
+        DT_NASCIMENTO=pl.Series(["1957-09-29", "01/02/1990", "01/02/1990"]))
+    with pytest.raises(pl.exceptions.PolarsError):
+        load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+
+
+def test_nome_civil_da_candidatura_vem_de_nm_candidato(banco, tmp_raw, zip_amostra):
+    df = tse.parse_candidatos(zip_amostra)
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    gravado = dict(banco.execute("select sq_candidato, nome_civil from candidatura").fetchall())
+    assert gravado == dict(zip(df["SQ_CANDIDATO"], df["NM_CANDIDATO"]))
+    assert any(not n.isascii() for n in gravado.values())   # a amostra tem acento de verdade
+
+
+def test_recarga_sem_nascimento_preserva_o_ja_conhecido(banco, tmp_raw, zip_amostra):
+    df = tse.parse_candidatos(zip_amostra)
+    load.carregar_tse_candidatos(banco, _gravar(banco, df))
+    antes = dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall())
+    assert all(v is not None for v in antes.values())
+    sem = df.with_columns(DT_NASCIMENTO=pl.lit("#NULO"))
+    cid2 = _gravar(banco, sem)
+    load.carregar_tse_candidatos(banco, cid2)
+    assert dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall()) == antes
+    # e a mesma coleta duas vezes tambem mantem
+    load.carregar_tse_candidatos(banco, cid2)
+    assert dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall()) == antes
