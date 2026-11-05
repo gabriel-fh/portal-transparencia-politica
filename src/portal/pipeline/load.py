@@ -1,6 +1,7 @@
 """Carga `raw` -> nucleo. Le so do Parquet da coleta pedida: nenhuma chamada de rede aqui."""
 import polars as pl
 
+from portal.sources import tse
 from portal.sources.camara import FONTE, RECURSO
 
 
@@ -68,3 +69,82 @@ def carregar_camara_deputados(conn, coleta_id: int) -> int:
         # `on commit drop` nao serve: dentro de transacao externa (savepoint) a tabela sobreviveria
         conn.execute("drop table stage_camara")
     return inseridas
+
+
+def _sentinela_para_nulo(coluna: str) -> pl.Expr:
+    """Vazio e sentinelas do TSE viram NULL: nunca chegam ao banco como texto."""
+    texto = pl.col(coluna).str.strip_chars()
+    return pl.when((texto == "") | texto.is_in(list(tse.SENTINELAS))).then(None).otherwise(texto)
+
+
+def carregar_tse_candidatos(conn, coleta_id: int) -> int:
+    """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sg_ue, sq_candidato).
+
+    Idempotente; uma recarga com resultado novo atualiza a situacao e a proveniencia. `pessoa_id`
+    fica nulo (a resolucao de identidade e outra etapa) e nunca e tocado aqui. Devolve as linhas
+    gravadas.
+    """
+    linha = conn.execute(
+        "select caminho_raw, fonte, recurso from coleta where id = %s", (coleta_id,)
+    ).fetchone()
+    if linha is None or linha[1] != tse.FONTE or not linha[2].startswith("consulta_cand_"):
+        raise LookupError(f"coleta {coleta_id} nao e um arquivo de candidatos do TSE")
+    df = pl.read_parquet(linha[0]).select(
+        # estrito: valor que nao e inteiro falha alto em vez de virar NULL
+        ano=_sentinela_para_nulo("ANO_ELEICAO").cast(pl.Int32),
+        turno=_sentinela_para_nulo("NR_TURNO").cast(pl.Int32),
+        cargo=_sentinela_para_nulo("DS_CARGO"),
+        uf=_sentinela_para_nulo("SG_UF"),
+        sg_ue=_sentinela_para_nulo("SG_UE"),
+        # NM_UE e o estado nas eleicoes gerais; so na municipal e um municipio
+        municipio=pl.when(pl.col("TP_ABRANGENCIA").str.strip_chars() == "MUNICIPAL")
+        .then(_sentinela_para_nulo("NM_UE")),
+        partido=_sentinela_para_nulo("SG_PARTIDO"),
+        coligacao=_sentinela_para_nulo("NM_COLIGACAO"),
+        sq_candidato=_sentinela_para_nulo("SQ_CANDIDATO"),
+        situacao_cand=_sentinela_para_nulo("DS_SITUACAO_CANDIDATURA"),
+        situacao_turno=_sentinela_para_nulo("DS_SIT_TOT_TURNO"),
+        cpf_hash=_vazio_para_nulo("CPF_HASH"),
+        cpf_4=_vazio_para_nulo("CPF_4"),
+    )
+    obrigatorias = ["ano", "cargo", "sq_candidato"]
+    vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
+    if vazias:
+        raise ValueError(f"candidatura sem campo obrigatorio: {vazias}")
+    repetidas = df.group_by("ano", "turno", "sg_ue", "sq_candidato").len().filter(pl.col("len") > 1)
+    if repetidas.height:
+        # medido: em 2012 o SQ colide entre candidatos de municipios diferentes; fundir ou descartar
+        # em silencio atribuiria uma candidatura a pessoa errada
+        raise ValueError(
+            f"chave (ano, turno, sg_ue, sq_candidato) repetida em {repetidas.height} grupos; "
+            f"exemplo: {repetidas.row(0)[:4]}"
+        )
+
+    with conn.transaction():
+        conn.execute(
+            "create temp table stage_tse_cand (ano int, turno int, cargo text, uf text, sg_ue text, municipio text, "
+            "partido text, coligacao text, sq_candidato text, situacao_cand text, situacao_turno text, "
+            "cpf_hash text, cpf_4 text)"
+        )
+        with conn.cursor() as c, c.copy(
+            "copy stage_tse_cand (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4) from stdin"
+        ) as copia:
+            for registro in df.iter_rows():
+                copia.write_row(registro)
+        gravadas = conn.execute(
+            "insert into candidatura (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
+            "situacao_cand, situacao_turno, cpf_hash, cpf_4, coleta_id) "
+            "select ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, situacao_cand, "
+            "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, %s from stage_tse_cand "
+            "on conflict (ano, turno, sg_ue, sq_candidato) do update set cargo = excluded.cargo, "
+            "uf = excluded.uf, municipio = excluded.municipio, partido = excluded.partido, "
+            "coligacao = excluded.coligacao, situacao_cand = excluded.situacao_cand, "
+            "situacao_turno = excluded.situacao_turno, "
+            # um CPF ja conhecido nao some se uma recoleta vier sem ele
+            "cpf_hash = coalesce(excluded.cpf_hash, candidatura.cpf_hash), "
+            "cpf_4 = coalesce(excluded.cpf_4, candidatura.cpf_4), coleta_id = excluded.coleta_id",
+            (coleta_id,),
+        ).rowcount
+        conn.execute("drop table stage_tse_cand")
+    return gravadas

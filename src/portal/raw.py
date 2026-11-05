@@ -6,6 +6,7 @@ rejeite a coleta. `ler` so le do disco (a transformacao deve rodar sem rede).
 import os
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Literal
 
 import polars as pl
 
@@ -30,10 +31,15 @@ def caminho(fonte: str, recurso: str, dt_coleta: date) -> Path:
     return Settings().raw_dir / fonte / recurso / f"dt_coleta={dt_coleta.isoformat()}"
 
 
-def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: date | None = None) -> int:
+def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: date | None = None,
+           status: Literal["ok", "parcial", "erro"] = "ok") -> int:
     """Grava o Parquet da particao do dia (substituindo o anterior) e so entao registra em `coleta`.
 
     Ordem importa: uma linha em `coleta` afirma que a copia bruta existe.
+
+    `status` descreve a validacao que o CHAMADOR ja fez ('ok' = corpo validado, 'parcial' = validacao
+    mais fraca); `gravar` nao tem como verificar isso. Todo o invariante de que `ok` significa copia
+    valida (Ruling 27) depende de o chamador validar ANTES de chamar esta funcao.
 
     O dia da particao, o dia do indice unico de `coleta` e o dia dentro de `dt_coleta` saem todos do
     mesmo instante UTC (`agora()`), para concordarem. Nunca derivar o dia da data local.
@@ -50,7 +56,7 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
         temporario.unlink(missing_ok=True)
     # dt_coleta e o instante real; o dia UTC dele e o da particao e o do indice unico
     return registrar_coleta(
-        conn, fonte, recurso, url, destino.as_posix(), "ok", df.height, dt_fato, instante
+        conn, fonte, recurso, url, destino.as_posix(), status, df.height, dt_fato, instante
     )
 
 

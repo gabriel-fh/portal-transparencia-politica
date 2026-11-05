@@ -180,3 +180,28 @@ def bloquear_rede(monkeypatch):
 def amostra_camara() -> bytes:
     """Bytes das 50 primeiras linhas reais de deputados.csv (utf-8-sig, separador ';')."""
     return (Path(__file__).resolve().parent / "fixtures" / "camara_deputados_amostra.csv").read_bytes()
+
+
+PEPPER_TESTE = "pepper-somente-de-teste"
+
+
+@pytest.fixture(autouse=True)
+def pepper_do_cpf(monkeypatch):
+    """Todo teste roda com um pepper conhecido; o real nunca entra no repositorio."""
+    monkeypatch.setenv("PORTAL_CPF_PEPPER", PEPPER_TESTE)
+    return PEPPER_TESTE
+
+
+@pytest.fixture
+def zip_amostra() -> bytes:
+    """Zip no formato do TSE: leiame.pdf vazio e um CSV por UF (SP e RJ, 200 linhas cada), latin-1.
+
+    Dados reais de consulta_cand_2026 (2026-11-04), exceto CPF, titulo e e-mail, que sao sinteticos.
+    """
+    return (Path(__file__).resolve().parent / "fixtures" / "tse_cand_amostra.zip").read_bytes()
+
+
+@pytest.fixture
+def zip_com_linha_ragged() -> bytes:
+    """Zip com um CSV de 4 linhas cuja terceira tem dois campos a mais que o cabecalho."""
+    return (Path(__file__).resolve().parent / "fixtures" / "tse_cand_ragged.zip").read_bytes()

@@ -26,7 +26,7 @@
 - O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
 - Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
 - `test_migrate_aplica_em_ordem_e_é_idempotente` NUNCA lista nomes de arquivo à mão. Ele compara o retorno de `migrate` com `sorted(p.name for p in sql_dir.glob("*.sql"))` e verifica que a segunda execução devolve `[]`. Lista fixa obrigaria as sete tarefas que criam migração a editar o mesmo teste, sem provar ordenação de verdade.
-- `candidatura` tem chave natural `(ano, turno, sq_candidato)`, nunca `(ano, sq_candidato)`. Medido no arquivo do TSE de 2026: 56 `SQ_CANDIDATO` aparecem duas vezes, todos em GOVERNADOR, VICE-GOVERNADOR, PRESIDENTE e VICE-PRESIDENTE, sempre com turnos 1 e 2, ou seja exatamente os cargos de segundo turno.
+- `candidatura` tem chave natural `(ano, turno, sg_ue, sq_candidato)`, nunca `(ano, sq_candidato)`. `sg_ue` entra porque em 2012 municípios diferentes reusam o mesmo `SQ_CANDIDATO`. Medido no arquivo do TSE de 2026: 56 `SQ_CANDIDATO` aparecem duas vezes, todos em GOVERNADOR, VICE-GOVERNADOR, PRESIDENTE e VICE-PRESIDENTE, sempre com turnos 1 e 2, ou seja exatamente os cargos de segundo turno.
 - `mandato` e `filiacao` têm chave natural declarada antes de qualquer carga: `unique nulls not distinct (pessoa_id, cargo, inicio)` e `unique nulls not distinct (pessoa_id, partido, inicio)`. O `NULLS NOT DISTINCT` é necessário porque `inicio` é nullable e, no padrão do Postgres, cada NULL seria distinto e a idempotência quebraria em silêncio.
 - `coleta.status = 'ok'` só é gravado depois de validar que o corpo baixado tem as colunas esperadas e uma contagem de linhas plausível. Corpo de erro servido como `application/octet-stream` não pode virar coleta `ok`.
 - Cada migração tem prefixo numérico único. `001_coleta`, `002_coleta_unicidade` já existem; a numeração seguinte foi deslocada para não repetir prefixo.
@@ -487,7 +487,7 @@ git commit -m "feat: schema do nucleo e carga do cadastro de deputados"
   - `tse.coletar_candidatos(conn, cliente, ano: int) -> int`
   - `tse.parse_candidatos(zip_bytes: bytes) -> polars.DataFrame`
   - `load.carregar_tse_candidatos(conn, coleta_id: int) -> int`
-  - `tse.SENTINELAS = {"#NULO#", "-1", "-3", "#NE#"}`
+  - `tse.SENTINELAS` com as formas reais medidas: `-4` (CPF suprimido), `#NE` (campo inexistente na eleição), `#NULO`, `-1`, `-3`
 
 **Formato real, verificado em 4 de novembro de 2026:** o zip contém **um CSV por UF** (`consulta_cand_{ano}_{UF}.csv`) mais um `leiame.pdf`. Encoding `latin-1`, separador `;`, 50 colunas. `consulta_cand_2026.zip` tem 3.286.724 bytes.
 
@@ -527,7 +527,7 @@ def test_chave_unica_ano_turno_sq_candidato(conn, tmp_raw, zip_amostra):
     load.carregar_tse_candidatos(conn, cid)
     load.carregar_tse_candidatos(conn, cid)   # idempotente
     with conn.cursor() as c:
-        c.execute("select count(*) from (select ano, turno, sq_candidato from candidatura group by 1,2,3 having count(*)>1) x")
+        c.execute("select count(*) from (select ano, turno, sg_ue, sq_candidato from candidatura group by 1,2,3,4 having count(*)>1) x")
         assert c.fetchone()[0] == 0
 ```
 
@@ -549,7 +549,7 @@ Expected: FAIL
 
 - [ ] **Step 4: Implementar `tse.py` e a carga**
 
-`parse_candidatos` itera os membros `.csv` do zip, lê cada um com `pl.read_csv(..., separator=";", encoding="latin-1", infer_schema_length=0, truncate_ragged_lines=True)` e concatena. A carga converte `SENTINELAS` para `NULL`, grava `cpf_hash = sha256(cpf)` e `cpf_4`, e usa `ON CONFLICT (ano, turno, sq_candidato)` para ser idempotente.
+`parse_candidatos` itera os membros `.csv` do zip, lê cada um com `pl.read_csv(..., separator=";", encoding="latin-1", infer_schema_length=0, truncate_ragged_lines=True)` e concatena. A carga converte `SENTINELAS` para `NULL`, grava `cpf_hash = sha256(cpf)` e `cpf_4`, e usa `ON CONFLICT (ano, turno, sg_ue, sq_candidato)` para ser idempotente.
 
 - [ ] **Step 5: Rodar e confirmar que passam**
 

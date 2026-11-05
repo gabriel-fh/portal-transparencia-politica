@@ -239,7 +239,7 @@ candidatura (
   situacao_cand   text,    -- deferido | indeferido | inelegivel | ...
   situacao_turno  text,    -- eleito | nao eleito | suplente | ...
   coleta_id       bigint not null references coleta(id),
-  unique nulls not distinct (ano, turno, sq_candidato)
+  unique nulls not distinct (ano, turno, sg_ue, sq_candidato)
 )
 
 filiacao (
@@ -328,7 +328,13 @@ em 4 de novembro de 2026: o arquivo `deputados.csv` da Câmara **tem** a coluna 
 está vazia em todos os 7.889 registros, inclusive nos 648 da legislatura 57. A ficha do
 senador não tem campo de CPF. O TSE expõe `NR_CPF_CANDIDATO`.
 
-Portanto o TSE é o pivô obrigatório, e o casamento é probabilístico.
+Portanto o TSE é o pivô, e o casamento é probabilístico. Com uma ressalva medida em
+04/11/2026: **o TSE nem sempre publica o CPF.** A divulgação municipal de 2024 traz `-4` em
+100% das 463.914 linhas, e foi a eleição que elegeu os vereadores e prefeitos em exercício.
+Onde o CPF não existe, a identidade roda sobre nome e data de nascimento, e os vínculos que
+dependem de CPF (TCU, CGU, PEP, QSA da Receita) ficam indisponíveis para aquela pessoa, a
+menos que ela apareça em outro ano com CPF publicado. Daí o estado Cinza do semáforo na
+seção 11.2.
 
 ### 6.1 Algoritmo
 
@@ -566,12 +572,16 @@ O semáforo só acende com fonte oficial e status jurídico definido:
 |---|---|---|
 | Vermelho | Contas julgadas irregulares, transitadas, dentro do prazo de oito anos | TCU `responsaveis-fins-eleitorais` |
 | Vermelho | Inabilitado ou inidôneo com `data_final` futura | TCU `responsaveis-inabilitados`, `responsaveis-inidoneos` |
-| Vermelho | Candidatura indeferida, ou mandato cassado | TSE `consulta_cand`, `motivo_cassacao` |
+| Vermelho | Candidatura indeferida, ou mandato cassado | TSE `consulta_cand`, `motivo_cassacao`. **`situacao_cand` nula significa não publicado, nunca deferida**: em 2026 o TSE traz `#NE` em 100% das linhas, então o critério acende Cinza e não Verde |
 | Vermelho | Expulso da administração federal | CGU `ceaf` |
 | Vermelho | Sócio de empresa em CEIS ou CNEP | CGU mais QSA da Receita |
 | Amarelo | Contas irregulares sem trânsito em julgado | TCU `responsaveis-contas-irregulares` |
 | Amarelo | Sanção já expirada | mesmas bases, `data_final` no passado |
 | Verde | Nenhum registro | todas as acima |
+| Cinza | **Não foi possível consultar**: o dado que o critério exige não foi publicado pela fonte, então a pergunta nunca foi feita | ausência de CPF; `situacao_cand` nula |
+
+O quarto estado não é detalhe de interface: sem CPF não houve consulta, e pintar isso de
+verde afirmaria ausência de condenação sem nunca ter perguntado.
 
 **O verde não diz "ficha limpa".** Diz "nenhum registro nas bases X, Y e Z em DD/MM/AAAA".
 Ausência nessas bases não é prova de ficha limpa, e afirmar que é seria falso e
