@@ -25,6 +25,8 @@
 - Mensagens de interface para cargo sem o dado dizem que o dado não existe para aquele cargo. Nunca `0`, nunca vazio.
 - O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
 - Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
+- `test_migrate_aplica_em_ordem_e_é_idempotente` NUNCA lista nomes de arquivo à mão. Ele compara o retorno de `migrate` com `sorted(p.name for p in sql_dir.glob("*.sql"))` e verifica que a segunda execução devolve `[]`. Lista fixa obrigaria as sete tarefas que criam migração a editar o mesmo teste, sem provar ordenação de verdade.
+- Cada migração tem prefixo numérico único. `001_coleta`, `002_coleta_unicidade` já existem; a numeração seguinte foi deslocada para não repetir prefixo.
 - Aceite automático de identidade exige score maior ou igual a 0,95 **E** data de nascimento confirmada entre as duas bases. Sem data confirmada, vai para a fila humana qualquer que seja o score. Motivo medido: duas pessoas distintas com nome civil idêntico pontuam 1,0 e seriam aceitas automaticamente, que é o cenário de difamação que o processo existe para impedir.
 - Toda data de coleta e toda partição da camada bruta derivam de UTC, nunca da data local da máquina. `coleta.dt_coleta` guarda o instante real, sem ajuste. Medido: com a máquina em UTC-3, derivar a partição da data local e o índice do dia UTC produz `dt_coleta` 24 horas errado entre 21h e meia-noite.
 
@@ -399,7 +401,7 @@ git commit -m "feat: resolucao de identidade com bloqueio por nome e data"
 ## Task 5: Schema do núcleo e fonte Câmara, cadastro
 
 **Files:**
-- Create: `sql/002_pessoa.sql`, `sql/003_mandato_candidatura.sql`
+- Create: `sql/003_pessoa.sql`, `sql/004_mandato_candidatura.sql`
 - Create: `src/portal/sources/camara.py`
 - Create: `src/portal/pipeline/load.py`
 - Create: `tests/fixtures/camara_deputados_amostra.csv`
@@ -633,7 +635,7 @@ git commit -m "feat: coleta e carga do cadastro de senadores"
 ## Task 8: Pipeline de identidade e fila de revisão
 
 **Files:**
-- Create: `sql/004_fila_identidade.sql`
+- Create: `sql/005_fila_identidade.sql`
 - Modify: `src/portal/pipeline/load.py`
 - Create: `src/portal/pipeline/identidade.py`
 - Test: `tests/test_pipeline_identidade.py`
@@ -685,7 +687,7 @@ def test_uma_pessoa_nao_tem_dois_identificadores_do_mesmo_sistema(conn, base_leg
 Run: `pytest tests/test_pipeline_identidade.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: Implementar `identidade.py` e `sql/004_fila_identidade.sql`**
+- [ ] **Step 3: Implementar `identidade.py` e `sql/005_fila_identidade.sql`**
 
 `resolver` monta os índices de bloqueio em memória a partir das candidaturas do ano, percorre os registros do sistema pedido, pontua e grava: aceite vira `pessoa_identificador` com `metodo='nome_nascimento'`; fila vira linha em `fila_identidade` com `estado='pendente'`. Antes de gravar qualquer aceite, salta os `id_externo` que já têm `pessoa_identificador` com `revisor` não nulo.
 
@@ -697,7 +699,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add sql/004_fila_identidade.sql src/portal/pipeline/identidade.py tests
+git add sql/005_fila_identidade.sql src/portal/pipeline/identidade.py tests
 git commit -m "feat: pipeline de identidade com fila de revisao humana imutavel"
 ```
 
@@ -706,7 +708,7 @@ git commit -m "feat: pipeline de identidade com fila de revisao humana imutavel"
 ## Task 9: Votações, votos e orientação de bancada
 
 **Files:**
-- Create: `sql/005_legislativo.sql`
+- Create: `sql/006_legislativo.sql`
 - Modify: `src/portal/sources/camara.py`, `src/portal/sources/senado.py`, `src/portal/pipeline/load.py`
 - Test: `tests/test_votacoes.py`
 
@@ -755,7 +757,7 @@ def test_votacao_nao_nominal_nao_gera_voto(conn, base_votos):
 Run: `pytest tests/test_votacoes.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: Escrever `sql/005_legislativo.sql` e implementar a carga**
+- [ ] **Step 3: Escrever `sql/006_legislativo.sql` e implementar a carga**
 
 Inclui a view `vw_infidelidade`, que agrega por `pessoa_id` as colunas `votos_com_orientacao_definida` e `votos_contra_orientacao`, ignorando orientação `Liberado`.
 
@@ -767,7 +769,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add sql/005_legislativo.sql src/portal tests/test_votacoes.py
+git add sql/006_legislativo.sql src/portal tests/test_votacoes.py
 git commit -m "feat: votacoes, votos nominais e orientacao de bancada"
 ```
 
@@ -776,7 +778,7 @@ git commit -m "feat: votacoes, votos nominais e orientacao de bancada"
 ## Task 10: Eventos, presença e proposições
 
 **Files:**
-- Modify: `sql/005_legislativo.sql` ou criar `sql/006_presenca_proposicao.sql`
+- Modify: `sql/006_legislativo.sql` ou criar `sql/007_presenca_proposicao.sql`
 - Modify: `src/portal/sources/camara.py`, `src/portal/sources/senado.py`, `src/portal/pipeline/load.py`
 - Test: `tests/test_presenca.py`, `tests/test_proposicoes.py`
 
@@ -843,7 +845,7 @@ git commit -m "feat: eventos, presenca por tipo e proposicoes com autoria"
 
 **Files:**
 - Create: `src/portal/pipeline/backfill.py`, `src/portal/cli.py`
-- Create: `sql/007_backfill_estado.sql`
+- Create: `sql/008_backfill_estado.sql`
 - Test: `tests/test_backfill.py`
 
 **Interfaces:**
@@ -901,7 +903,7 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/portal/pipeline/backfill.py src/portal/cli.py sql/007_backfill_estado.sql tests
+git add src/portal/pipeline/backfill.py src/portal/cli.py sql/008_backfill_estado.sql tests
 git commit -m "feat: backfill retomavel por era, freshness e cli"
 ```
 
@@ -976,7 +978,7 @@ git commit -m "feat: portal com busca, perfil e linha do tempo"
 Cobre os requisitos 5 e 10 da seção 3.1 da spec, que as tarefas anteriores deixaram sem carga.
 
 **Files:**
-- Create: `sql/008_orgao_lideranca.sql`
+- Create: `sql/009_orgao_lideranca.sql`
 - Modify: `src/portal/sources/camara.py`, `src/portal/sources/senado.py`, `src/portal/pipeline/load.py`
 - Test: `tests/test_orgaos.py`
 
@@ -1042,7 +1044,7 @@ def test_orgao_extinto_sem_membros_carrega_sem_erro(conn, base_comissoes):
 Run: `pytest tests/test_orgaos.py -v`
 Expected: FAIL
 
-- [ ] **Step 3: Escrever `sql/008_orgao_lideranca.sql` e implementar as coletas e cargas**
+- [ ] **Step 3: Escrever `sql/009_orgao_lideranca.sql` e implementar as coletas e cargas**
 
 `vw_trocas_partido` agrega `filiacao` por `pessoa_id`, junta os partidos distintos em ordem
 cronológica no array `partidos` e devolve `trocas = cardinality(partidos) - 1`.
@@ -1055,7 +1057,7 @@ Expected: PASS, 5 testes
 - [ ] **Step 5: Commit**
 
 ```bash
-git add sql/008_orgao_lideranca.sql src/portal tests/test_orgaos.py
+git add sql/009_orgao_lideranca.sql src/portal tests/test_orgaos.py
 git commit -m "feat: filiacoes, liderancas e composicao de comissoes"
 ```
 
@@ -1066,7 +1068,7 @@ git commit -m "feat: filiacoes, liderancas e composicao de comissoes"
 Cobre o requisito 9 da seção 3.1 da spec.
 
 **Files:**
-- Create: `sql/009_discurso.sql`
+- Create: `sql/010_discurso.sql`
 - Modify: `src/portal/sources/camara.py`, `src/portal/sources/senado.py`, `src/portal/pipeline/load.py`
 - Modify: `web/app/politico/[id]/page.tsx`, `web/lib/queries.ts`
 - Test: `tests/test_discursos.py`, `web/tests/busca-discurso.spec.ts`
@@ -1135,7 +1137,7 @@ test("busca por palavra dentro do discurso devolve o trecho com a fonte", async 
 Run: `pytest tests/test_discursos.py -v`, depois `cd web && npx playwright test busca-discurso`
 Expected: FAIL
 
-- [ ] **Step 3: Escrever `sql/009_discurso.sql` e implementar**
+- [ ] **Step 3: Escrever `sql/010_discurso.sql` e implementar**
 
 `texto_tsv` é coluna gerada:
 `GENERATED ALWAYS AS (to_tsvector('portuguese', coalesce(texto, sumario, ''))) STORED`,
@@ -1150,7 +1152,7 @@ Expected: PASS, 5 testes Python e 1 Playwright
 - [ ] **Step 5: Commit**
 
 ```bash
-git add sql/009_discurso.sql src/portal web tests/test_discursos.py
+git add sql/010_discurso.sql src/portal web tests/test_discursos.py
 git commit -m "feat: discursos com busca de texto integral em portugues"
 ```
 
