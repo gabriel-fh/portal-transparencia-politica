@@ -17,7 +17,7 @@
 - Todo cliente HTTP envia `User-Agent` próprio e identificável, com meio de contato. Sem isso o WAF do Portal da Transparência responde 403.
 - Toda tabela de fato tem coluna `coleta_id bigint NOT NULL REFERENCES coleta(id)`.
 - A transformação (`raw` para `core`) não faz nenhuma chamada de rede. Teste obrigatório.
-- CPF: armazenar `sha256` em `cpf_hash bytea` e os quatro últimos dígitos em `cpf_4 char(4)`. Nunca armazenar nem exibir o CPF completo.
+- CPF: armazenar `HMAC-SHA256(pepper, cpf)` em `cpf_hash bytea` e os quatro últimos dígitos em `cpf_4 char(4)`. Nunca armazenar nem exibir o CPF completo, e nunca guardar o pepper no banco: ele vem de `PORTAL_CPF_PEPPER`. `sha256` puro não serve, porque o espaço de CPF válido é da ordem de 10^9 e todo hash de um dump vazado é invertível em minutos (Ruling 35).
 - `pessoa_identificador` com `revisor` preenchido é imutável para o algoritmo. Nenhuma rodada sobrescreve decisão humana.
 - Fonte indisponível não falha a rodada: grava `coleta.status = 'erro'`, atualiza `freshness` e segue.
 - CSV do TSE: encoding `latin-1`, separador `;`. CSV da Câmara: `utf-8-sig`, separador `;`.

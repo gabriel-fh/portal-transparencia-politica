@@ -44,6 +44,11 @@ def gravar(conn, fonte: str, recurso: str, url: str, df: pl.DataFrame, dt_fato: 
     O dia da particao, o dia do indice unico de `coleta` e o dia dentro de `dt_coleta` saem todos do
     mesmo instante UTC (`agora()`), para concordarem. Nunca derivar o dia da data local.
     """
+    if status == "erro":
+        # `erro` = nenhum corpo chegou: gravar um DataFrame contradiz isso e sobrescreveria no disco a
+        # copia boa do dia (a guarda de `registrar_coleta` so protege a linha, nao o arquivo).
+        raise ValueError("raw.gravar nao aceita status='erro': registre a falha com "
+                         "db.registrar_coleta(..., caminho_raw=None, status='erro')")
     instante = agora()
     pasta = caminho(fonte, recurso, instante.date())
     pasta.mkdir(parents=True, exist_ok=True)
