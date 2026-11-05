@@ -72,14 +72,17 @@ def test_bloquear_rede_realmente_bloqueia(bloquear_rede):
 
 
 def test_todo_registro_tem_coleta_id(banco, tmp_raw, amostra_camara):
+    # uma coleta anterior consome o primeiro id: o id da carga nao pode ser "1" por acaso
+    db.registrar_coleta(banco, "outra_fonte", "outro", "u", "p", "ok", 0, None)
     cid = _gravar_amostra(banco, amostra_camara)
+    outra = db.registrar_coleta(banco, "camara_arquivos", "outro_recurso", "u", "p", "ok", 0, None)
+    assert len({cid, outra}) == 2 and cid != 1
     load.carregar_camara_deputados(banco, cid)
-    assert banco.execute("select count(*) from pessoa where coleta_id is null").fetchone()[0] == 0
-    # nao basta nao ser nulo: precisa ser a coleta de onde veio
-    assert banco.execute("select count(*) from pessoa where coleta_id <> %s", (cid,)).fetchone()[0] == 0
-    assert banco.execute(
-        "select count(*) from pessoa_identificador where coleta_id <> %s", (cid,)
-    ).fetchone()[0] == 0
+    for tabela in ("pessoa", "pessoa_identificador"):
+        total = banco.execute(f"select count(*) from {tabela}").fetchone()[0]
+        da_coleta = banco.execute(f"select count(*) from {tabela} where coleta_id = %s", (cid,)).fetchone()[0]
+        assert total == 50, tabela  # sem isto, "nenhuma linha errada" seria verdade com zero linhas
+        assert da_coleta == total, tabela
 
 
 def test_carregar_grava_os_campos_da_pessoa(banco, tmp_raw, amostra_camara):
@@ -183,3 +186,74 @@ def test_nome_civil_ausente_falha_alto_e_nao_grava_nada(banco, tmp_raw, amostra_
         load.carregar_camara_deputados(banco, cid)
     assert banco.execute("select count(*) from pessoa").fetchone()[0] == 0
     assert banco.execute("select count(*) from pessoa_identificador").fetchone()[0] == 0
+
+
+def test_coletar_corpo_de_erro_como_octet_stream_nao_deixa_coleta_ok(
+        banco, tmp_raw, servidor_falso, monkeypatch):
+    # octet-stream e tipo guarda-chuva: pagina de erro de CDN passa pelo content-type
+    servidor_falso.responder("/deputados.csv", tipo="application/octet-stream",
+                             corpo=b"<html><body>Service Unavailable</body></html>")
+    monkeypatch.setattr(camara, "URL_DEPUTADOS", servidor_falso.url("/deputados.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        with pytest.raises(ValueError):
+            camara.coletar_deputados(banco, cliente)
+    assert banco.execute("select count(*) from coleta where status = 'ok'").fetchone()[0] == 0
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+    assert not (tmp_raw / "camara_arquivos").exists()
+
+
+def test_coletar_corpo_truncado_nao_deixa_coleta_ok(banco, tmp_raw, servidor_falso, amostra_camara, monkeypatch):
+    # cabecalho certo, mas so 3 linhas: captura truncada, nao um cadastro plausivel
+    truncado = b"\n".join(amostra_camara.splitlines()[:4])
+    servidor_falso.responder("/deputados.csv", tipo="application/octet-stream", corpo=truncado)
+    monkeypatch.setattr(camara, "URL_DEPUTADOS", servidor_falso.url("/deputados.csv"))
+    with Cliente("camara_arquivos") as cliente:
+        with pytest.raises(ValueError, match="linhas"):
+            camara.coletar_deputados(banco, cliente)
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+def test_candidatura_chave_natural_inclui_turno(banco):
+    cid = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
+    ins = "insert into candidatura (ano, turno, cargo, sq_candidato, coleta_id) values (2026, %s, 'GOVERNADOR', '9', %s)"
+    banco.execute(ins, (1, cid))
+    banco.execute(ins, (2, cid))  # mesmo SQ no segundo turno: legitimo (medido no TSE 2026)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute(ins, (2, cid))
+    # turno nulo tambem nao pode duplicar
+    ins_nulo = "insert into candidatura (ano, cargo, sq_candidato, coleta_id) values (2026, 'X', '8', %s)"
+    banco.execute(ins_nulo, (cid,))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute(ins_nulo, (cid,))
+
+
+def test_mandato_e_filiacao_sao_idempotentes_mesmo_com_inicio_nulo(banco):
+    cid = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
+    pid = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('A', %s) returning id", (cid,)).fetchone()[0]
+    mandato = "insert into mandato (pessoa_id, cargo, inicio, coleta_id) values (%s, 'deputado_federal', %s, %s)"
+    banco.execute(mandato, (pid, date(2023, 2, 1), cid))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with banco.transaction():
+            banco.execute(mandato, (pid, date(2023, 2, 1), cid))
+    filiacao = "insert into filiacao (pessoa_id, partido, inicio, coleta_id) values (%s, 'XYZ', %s, %s)"
+    banco.execute(filiacao, (pid, None, cid))
+    with pytest.raises(psycopg.errors.UniqueViolation):  # NULLS NOT DISTINCT: NULL conta como igual
+        with banco.transaction():
+            banco.execute(filiacao, (pid, None, cid))
+    banco.execute(filiacao, (pid, date(2020, 1, 1), cid))  # inicio diferente e outro registro
+
+
+def test_confianca_fora_de_0_a_1_e_recusada(banco):
+    cid = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
+    pid = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('A', %s) returning id", (cid,)).fetchone()[0]
+    ins = "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "           "values (%s, 'camara', %s, %s, 'humano', %s)"
+    banco.execute(ins, (pid, "1", 1, cid))
+    banco.execute(ins, (pid, "2", 0, cid))
+    for i, valor in enumerate((1.5, -0.1)):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with banco.transaction():
+                banco.execute(ins, (pid, f"x{i}", valor, cid))

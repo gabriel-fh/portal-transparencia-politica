@@ -10,7 +10,9 @@ create table mandato (
     inicio      date not null,
     fim         date,
     condicao    text,                           -- 'titular' | 'suplente' | 'substituto'
-    coleta_id   bigint not null references coleta(id)
+    coleta_id   bigint not null references coleta(id),
+    -- chave natural para cargas idempotentes; NULLS NOT DISTINCT porque o inicio pode faltar
+    unique nulls not distinct (pessoa_id, cargo, inicio)
 );
 create index mandato_pessoa_ix on mandato (pessoa_id);
 
@@ -28,7 +30,8 @@ create table candidatura (
     situacao_cand  text,                           -- deferido | indeferido | inelegivel | ...
     situacao_turno text,                           -- eleito | nao eleito | suplente | ...
     coleta_id      bigint not null references coleta(id),
-    unique (ano, sq_candidato)
+    -- o mesmo SQ aparece nos dois turnos de governador e presidente (medido no TSE 2026)
+    unique nulls not distinct (ano, turno, sq_candidato)
 );
 create index candidatura_pessoa_ix on candidatura (pessoa_id) where pessoa_id is not null;
 
@@ -37,6 +40,7 @@ create table filiacao (
     partido   text not null,
     inicio    date,
     fim       date,
-    coleta_id bigint not null references coleta(id)
+    coleta_id bigint not null references coleta(id),
+    unique nulls not distinct (pessoa_id, partido, inicio)
 );
 create index filiacao_pessoa_ix on filiacao (pessoa_id);

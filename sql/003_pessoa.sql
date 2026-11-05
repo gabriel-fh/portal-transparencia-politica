@@ -27,7 +27,7 @@ create table pessoa_identificador (
     pessoa_id   bigint not null references pessoa(id),
     sistema     text not null,                  -- 'camara' | 'senado' | 'tse' | 'tcu' | 'cgu'
     id_externo  text not null,
-    confianca   numeric(4,3) not null,
+    confianca   numeric(4,3) not null check (confianca between 0 and 1),
     metodo      text not null,                  -- 'fonte_direta' | 'cpf_exato' | 'nome_nascimento' | 'humano'
     revisor     text,                           -- preenchido quando revisado por pessoa
     revisado_em timestamptz,

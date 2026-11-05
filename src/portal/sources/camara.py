@@ -16,6 +16,12 @@ RECURSO = "deputados"
 URL_DEPUTADOS = "https://dadosabertos.camara.leg.br/arquivos/deputados/csv/deputados.csv"
 # O servidor responde este CSV como octet-stream (medido em 2026-11-04), nao como text/csv.
 TIPO_CSV = "application/octet-stream"
+# Colunas lidas pela carga; sem elas o corpo nao e este cadastro.
+COLUNAS_ESPERADAS = frozenset({"uri", "nome", "nomeCivil", "cpf", "siglaSexo", "dataNascimento",
+                               "ufNascimento", "municipioNascimento"})
+# Piso de plausibilidade (a fonte tem 7889 linhas; a amostra de contrato tem 50). Pega captura
+# truncada de forma grosseira, nao uma perda parcial.
+MINIMO_LINHAS = 50
 
 
 def parse_deputados(conteudo: bytes) -> pl.DataFrame:
@@ -24,7 +30,22 @@ def parse_deputados(conteudo: bytes) -> pl.DataFrame:
     return pl.read_csv(io.StringIO(texto), separator=";", infer_schema=False)
 
 
+def validar_deputados(df: pl.DataFrame) -> None:
+    """Recusa corpo que nao e um cadastro de deputados (pagina de erro, captura truncada).
+
+    octet-stream e tipo guarda-chuva: o content-type nao basta. Uma linha `ok` em `coleta` tem de
+    significar copia valida da fonte, entao a validacao vem ANTES de `raw.gravar`.
+    """
+    faltando = sorted(COLUNAS_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e o cadastro de deputados: faltam colunas {faltando}")
+    if df.height < MINIMO_LINHAS:
+        raise ValueError(f"cadastro de deputados implausivel: {df.height} linhas (minimo {MINIMO_LINHAS})")
+
+
 def coletar_deputados(conn, cliente: Cliente) -> int:
-    """Baixa o cadastro, grava o Parquet bruto e devolve o `coleta.id`."""
+    """Baixa o cadastro, valida, grava o Parquet bruto e devolve o `coleta.id`."""
     conteudo = cliente.obter(URL_DEPUTADOS, tipo_esperado=TIPO_CSV)
-    return raw.gravar(conn, FONTE, RECURSO, URL_DEPUTADOS, parse_deputados(conteudo))
+    df = parse_deputados(conteudo)
+    validar_deputados(df)
+    return raw.gravar(conn, FONTE, RECURSO, URL_DEPUTADOS, df)
