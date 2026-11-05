@@ -156,9 +156,10 @@ _SEXO_SENADO = {"Masculino": "M", "Feminino": "F"}
 def _coleta_do_senado(conn, coleta_id: int, esperado) -> str:
     """Devolve o caminho do Parquet se a coleta e do recurso esperado do Senado; senao LookupError."""
     linha = conn.execute(
-        "select caminho_raw, fonte, recurso from coleta where id = %s", (coleta_id,)
+        "select caminho_raw, fonte, recurso, status from coleta where id = %s", (coleta_id,)
     ).fetchone()
-    if linha is None or linha[1] != senado.FONTE or not esperado(linha[2]):
+    # coleta `erro` nao tem Parquet: nunca e carregada como se fosse dado
+    if linha is None or linha[1] != senado.FONTE or not esperado(linha[2]) or linha[3] == "erro":
         raise LookupError(f"coleta {coleta_id} nao e do recurso esperado do Senado")
     return linha[0]
 
@@ -290,3 +291,41 @@ def carregar_senado_mandatos(conn, coleta_id: int) -> int:
         ).rowcount
         conn.execute("drop table stage_senado_mandato")
     return gravadas
+
+
+def carregar_senado_detalhe(conn, coleta_id: int) -> int:
+    """Preenche nascimento, uf_nascimento e municipio_nasc da pessoa ja criada pela lista de senadores.
+
+    Nao cria pessoa: senador sem identificador ('senado', codigo) falha alto. Idempotente. Um campo
+    que a fonte omite (8 de 81 sem naturalidade) nunca apaga valor ja gravado. Devolve as linhas
+    atualizadas. A proveniencia da data e a `coleta` do detalhe (`url` de /senador/{codigo}).
+    """
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith("detalhe_"))
+    df = pl.read_parquet(caminho).select(
+        codigo=_vazio_para_nulo("CodigoParlamentar"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        nascimento=_vazio_para_nulo("DataNascimento").str.to_date("%Y-%m-%d"),
+        uf_nascimento=_vazio_para_nulo("UfNaturalidade"),
+        municipio_nasc=_vazio_para_nulo("Naturalidade"),
+    )
+    if df["codigo"].null_count():
+        raise ValueError("detalhe de senador sem CodigoParlamentar")
+    codigos = df["codigo"].to_list()
+    conhecidos = {r[0] for r in conn.execute(
+        "select id_externo from pessoa_identificador where sistema = 'senado' and id_externo = any(%s)",
+        (codigos,),
+    )}
+    sem_pessoa = sorted(set(codigos) - conhecidos)
+    if sem_pessoa:
+        raise ValueError(f"detalhe de senador sem pessoa carregada (CodigoParlamentar {', '.join(sem_pessoa)})")
+    atualizadas = 0
+    with conn.transaction():
+        for codigo, nascimento, uf, municipio in df.iter_rows():
+            atualizadas += conn.execute(
+                "update pessoa set nascimento = coalesce(%s, nascimento), "
+                "uf_nascimento = coalesce(%s, uf_nascimento), municipio_nasc = coalesce(%s, municipio_nasc) "
+                "from pessoa_identificador i where i.pessoa_id = pessoa.id and i.sistema = 'senado' "
+                "and i.id_externo = %s",
+                (nascimento, uf, municipio, codigo),
+            ).rowcount
+    return atualizadas

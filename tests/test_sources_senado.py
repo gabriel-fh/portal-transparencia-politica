@@ -517,7 +517,7 @@ def test_mandato_so_vai_para_a_pessoa_do_sistema_senado_quando_o_id_colide(banco
 
 def test_mandatos_bruto_preserva_exercicios_como_json(amostra_mandatos_suplente):
     df = senado.parse_mandatos(amostra_mandatos_suplente)
-    exercicios = json.loads(df["Exercicios"][0])
+    exercicios = json.loads(df["Exercicios"][0])["Exercicio"]
     # 6358 serviu em tres exercicios: e isso que apertaria a janela de 8 anos na Tarefa 9
     assert [e["DataInicio"] for e in exercicios] == ["2026-10-06", "2024-02-21", "2023-02-02"]
     assert json.loads(df["Titular"][0])["CodigoParlamentar"] == "4605"

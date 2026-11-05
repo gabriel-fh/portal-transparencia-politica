@@ -15,8 +15,8 @@ import json
 
 import polars as pl
 
-from portal import raw
-from portal.http import Cliente
+from portal import db, raw
+from portal.http import Cliente, FonteIndisponivel
 
 FONTE = "senado_api"
 RECURSO_SENADORES = "senadores_em_exercicio"
@@ -28,12 +28,29 @@ COLUNAS_ESPERADAS = frozenset({"CodigoParlamentar", "NomeParlamentar", "NomeComp
 # cadeiras. 70 recusa captura truncada e aceita composicao com cadeira vaga ou licenciada.
 MINIMO_SENADORES_PRODUCAO = 70
 
-COLUNAS_MANDATOS = ("CodigoParlamentar", "NomeParlamentar", "CodigoMandato", "UfParlamentar",
-                    "NumeroLegislatura", "DataInicio", "DataFim", "DescricaoParticipacao")
+# Subconjunto que a carga de mandatos le. O Parquet bruto guarda TODO campo da fonte; so isto e exigido.
+COLUNAS_MANDATOS_ESPERADAS = ("CodigoParlamentar", "NomeParlamentar", "CodigoMandato", "UfParlamentar",
+                              "NumeroLegislatura", "DataInicio", "DataFim", "DescricaoParticipacao")
+COLUNAS_DETALHE_ESPERADAS = frozenset({"CodigoParlamentar", "DataNascimento"})
+# Presentes sempre no bruto do detalhe (nulas quando a fonte omite: 8 de 81 sem naturalidade em 2026-11-05).
+COLUNAS_DETALHE_BASE = ("DataNascimento", "Naturalidade", "UfNaturalidade")
 
 
 def _recurso_mandatos(codigo: str) -> str:
     return f"mandatos_{codigo}"
+
+
+def _recurso_detalhe(codigo: str) -> str:
+    return f"detalhe_{codigo}"
+
+
+def _plano(registro: dict) -> dict:
+    """Campos escalares como estao; aninhados (dict ou lista) serializados em texto JSON.
+
+    A camada bruta e a copia inteira da fonte: nenhum campo e descartado, so achatado.
+    """
+    return {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+            for k, v in registro.items()}
 
 
 def _como_lista(valor) -> list:
@@ -59,7 +76,8 @@ def parse_lista_atual(payload: bytes) -> pl.DataFrame:
     """Um registro por parlamentar, com os campos escalares de `IdentificacaoParlamentar`."""
     itens = _como_lista(_desce(payload, "ListaParlamentarEmExercicio", "Parlamentares", "Parlamentar"))
     registros = [
-        {k: v for k, v in item["IdentificacaoParlamentar"].items() if not isinstance(v, (dict, list))}
+        _plano(item["IdentificacaoParlamentar"])
+        | _plano({k: v for k, v in item.items() if k != "IdentificacaoParlamentar"})
         for item in itens
     ]
     if not registros:
@@ -110,19 +128,18 @@ def parse_mandatos(payload: bytes) -> pl.DataFrame:
         linhas.append({
             "CodigoParlamentar": parlamentar.get("Codigo"),
             "NomeParlamentar": parlamentar.get("Nome"),
-            "CodigoMandato": m["CodigoMandato"],
-            "UfParlamentar": m.get("UfParlamentar"),
             "NumeroLegislatura": primeira.get("NumeroLegislatura"),
             "DataInicio": primeira.get("DataInicio"),
             "DataFim": ultima.get("DataFim"),
-            "DescricaoParticipacao": m.get("DescricaoParticipacao"),
-        })
-    return pl.DataFrame(linhas, schema={c: pl.String for c in COLUNAS_MANDATOS})
+        } | _plano(m))  # todo campo do Mandato (Exercicios, Partidos, Suplentes...) segue no bruto
+    if not linhas:
+        return pl.DataFrame(schema={c: pl.String for c in COLUNAS_MANDATOS_ESPERADAS})
+    return pl.from_dicts(linhas, infer_schema_length=None).cast(pl.String)
 
 
 def validar_mandatos(df: pl.DataFrame, codigo: str) -> None:
     """Recusa corpo vazio ou de outro parlamentar: a copia `ok` tem de ser a pedida."""
-    faltando = sorted(set(COLUNAS_MANDATOS) - set(df.columns))
+    faltando = sorted(set(COLUNAS_MANDATOS_ESPERADAS) - set(df.columns))
     if faltando:
         raise ValueError(f"corpo nao e a lista de mandatos: faltam colunas {faltando}")
     if df.height == 0:
@@ -137,3 +154,56 @@ def coletar_mandatos(conn, cliente: Cliente, codigo: str) -> int:
     df = parse_mandatos(cliente.obter(url))
     validar_mandatos(df, codigo)
     return raw.gravar(conn, FONTE, _recurso_mandatos(codigo), url, df)
+
+
+def parse_detalhe(payload: bytes) -> pl.DataFrame:
+    """Uma linha: `IdentificacaoParlamentar` e `DadosBasicosParlamentar` achatados, o resto em JSON.
+
+    Medido em 2026-11-05 (81 de 81 senadores): `DataNascimento` sempre presente; `Naturalidade` e
+    `UfNaturalidade` ausentes em 8.
+    """
+    parlamentar = _desce(payload, "DetalheParlamentar", "Parlamentar")
+    if not isinstance(parlamentar.get("IdentificacaoParlamentar"), dict):
+        raise ValueError("envelope inesperado: falta DetalheParlamentar.Parlamentar.IdentificacaoParlamentar")
+    registro = (
+        {c: None for c in COLUNAS_DETALHE_BASE}
+        | _plano(parlamentar["IdentificacaoParlamentar"])
+        | _plano(parlamentar.get("DadosBasicosParlamentar") or {})
+        | _plano({k: v for k, v in parlamentar.items()
+                  if k not in ("IdentificacaoParlamentar", "DadosBasicosParlamentar")})
+    )
+    return pl.from_dicts([registro], infer_schema_length=None).cast(pl.String)
+
+
+def validar_detalhe(df: pl.DataFrame, codigo: str) -> None:
+    """Recusa corpo que nao e o detalhe do parlamentar pedido."""
+    faltando = sorted(COLUNAS_DETALHE_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e o detalhe de senador: faltam colunas {faltando}")
+    if df.height != 1 or df["CodigoParlamentar"][0] != codigo:
+        raise ValueError(f"corpo do detalhe nao e do senador {codigo}: {df['CodigoParlamentar'].to_list()}")
+
+
+def coletar_detalhe(conn, cliente: Cliente, codigo: str) -> int:
+    """Baixa `/senador/{codigo}` (fonte do nascimento), valida, grava o bruto e devolve o `coleta.id`.
+
+    Fonte fora do ar para este senador nao derruba a rodada: grava uma coleta `erro` (sem Parquet) e
+    segue. Corpo que chega mas e defeituoso levanta ValueError. Se o dia ja tem copia `ok`, ela e
+    preservada e o erro nao a sobrescreve.
+    """
+    url = f"{BASE}/senador/{codigo}"
+    recurso = _recurso_detalhe(codigo)
+    try:
+        conteudo = cliente.obter(url)
+    except FonteIndisponivel:
+        instante = raw.agora()
+        boa = conn.execute(
+            "select id from coleta where fonte = %s and recurso = %s and status = 'ok' "
+            "and (dt_coleta at time zone 'UTC')::date = %s", (FONTE, recurso, instante.date()),
+        ).fetchone()
+        if boa:
+            return boa[0]
+        return db.registrar_coleta(conn, FONTE, recurso, url, "", "erro", 0, None, instante)
+    df = parse_detalhe(conteudo)
+    validar_detalhe(df, codigo)
+    return raw.gravar(conn, FONTE, recurso, url, df)
