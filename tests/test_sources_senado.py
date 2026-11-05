@@ -8,7 +8,7 @@ import psycopg
 import pytest
 
 from portal import db, raw
-from portal.http import Cliente
+from portal.http import Cliente, FonteIndisponivel
 from portal.pipeline import load
 from portal.sources import senado
 
@@ -622,31 +622,88 @@ def test_coletar_detalhe_de_outro_parlamentar_nao_deixa_coleta_ok(banco, tmp_raw
     assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
 
 
-def test_fonte_fora_do_ar_grava_erro_e_a_rodada_segue(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
+def test_fonte_fora_do_ar_propaga_e_nao_grava_coleta(banco, tmp_raw, servidor_falso, monkeypatch):
+    # Ruling 57: todo coletor propaga; gravar `erro` e freshness sao do orquestrador (Tarefa 11)
     servidor_falso.responder("/senador/6358", status=503, tipo="application/problem+json",
                              corpo=b'{"detail":"Recurso de dados indisponivel.","status":503}')
-    servidor_falso.responder("/senador/5672", corpo=amostra_detalhe)
     monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
     with Cliente("senado", tentativas=1, espera_base=0) as cliente:
-        ids = {c: senado.coletar_detalhe(banco, cliente, c) for c in ("6358", "5672")}  # nao levanta
-    linhas = dict(banco.execute("select recurso, status from coleta").fetchall())
-    assert linhas == {"detalhe_6358": "erro", "detalhe_5672": "ok"}
-    assert ids["6358"] != ids["5672"]
-    assert banco.execute("select url, registros from coleta where id = %s", (ids["6358"],)).fetchone() == (
-        servidor_falso.url("/senador/6358"), 0)
-    # uma coleta `erro` nao pode ser carregada como se fosse dado
-    with pytest.raises(LookupError):
-        load.carregar_senado_detalhe(banco, ids["6358"])
+        with pytest.raises(FonteIndisponivel):
+            senado.coletar_detalhe(banco, cliente, "6358")
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+    assert not (tmp_raw / "senado_api").exists()
 
 
-def test_erro_do_dia_nao_apaga_a_copia_boa_do_mesmo_dia(banco, tmp_raw, servidor_falso, amostra_detalhe, monkeypatch):
-    servidor_falso.responder("/senador/5672", corpo=amostra_detalhe)
+def test_os_tres_coletores_do_senado_propagam_fonte_fora_do_ar(banco, tmp_raw, servidor_falso, monkeypatch):
+    # um contrato so no modulo: nenhum coletor engole FonteIndisponivel
+    for caminho in ("/senador/lista/atual", "/senador/5672/mandatos", "/senador/5672"):
+        servidor_falso.responder(caminho, status=503, tipo="application/problem+json", corpo=b"{}")
     monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
-    with Cliente("senado", tentativas=1, espera_base=0) as cliente:
-        bom = senado.coletar_detalhe(banco, cliente, "5672")
-        servidor_falso.responder("/senador/5672", status=503, tipo="application/problem+json", corpo=b"{}")
-        senado.coletar_detalhe(banco, cliente, "5672")
-    assert banco.execute("select id, status from coleta").fetchall() == [(bom, "ok")]
+    with Cliente("senado", tentativas=1, espera_base=0, falhas_para_abrir=99) as cliente:
+        for chamada in (lambda: senado.coletar_senadores(banco, cliente),
+                        lambda: senado.coletar_mandatos(banco, cliente, "5672"),
+                        lambda: senado.coletar_detalhe(banco, cliente, "5672")):
+            with pytest.raises(FonteIndisponivel):
+                chamada()
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+def test_coleta_erro_sem_corpo_tem_caminho_nulo_e_ok_sem_caminho_e_recusada(banco):
+    # Ruling 57: o schema sabe dizer "nao chegou corpo", mas so para `erro`
+    db.registrar_coleta(banco, "senado_api", "detalhe_1", "u", None, "erro", 0, None)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with banco.transaction():
+            db.registrar_coleta(banco, "senado_api", "detalhe_2", "u", None, "ok", 0, None)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with banco.transaction():
+            db.registrar_coleta(banco, "senado_api", "detalhe_3", "u", None, "parcial", 0, None)
+
+
+def test_carga_de_coleta_erro_falha_claro_e_nao_le_parquet(banco, tmp_raw):
+    cid = db.registrar_coleta(banco, "senado_api", "detalhe_6358", "u", None, "erro", 0, None)
+    with pytest.raises(LookupError, match="esperado"):
+        load.carregar_senado_detalhe(banco, cid)
+
+
+def test_nascimento_aponta_para_a_coleta_do_detalhe_e_o_deputado_fica_nulo(
+        banco, tmp_raw, amostra_lista, amostra_detalhe, amostra_camara):
+    from portal.sources import camara
+    cid_dep = raw.gravar(banco, "camara_arquivos", "deputados", camara.URL_DEPUTADOS,
+                         camara.parse_deputados(amostra_camara))
+    load.carregar_camara_deputados(banco, cid_dep)
+    cid_lista = _gravar_lista(banco, amostra_lista)
+    load.carregar_senado_senadores(banco, cid_lista)
+    cid_det = _gravar_detalhe(banco, amostra_detalhe)
+    load.carregar_senado_detalhe(banco, cid_det)
+    # senador: coleta_id segue sendo a da lista (de onde vem o nome); o nascimento vem do detalhe
+    linha = banco.execute(
+        "select p.coleta_id, p.nascimento_coleta_id, c.url from pessoa p "
+        "join pessoa_identificador i on i.pessoa_id = p.id and i.sistema = 'senado' and i.id_externo = '5672' "
+        "join coleta c on c.id = coalesce(p.nascimento_coleta_id, p.coleta_id)").fetchone()
+    assert linha == (cid_lista, cid_det, senado.BASE + "/senador/5672")
+    # os outros senadores nao foram tocados; deputados nunca tem a coluna preenchida
+    assert banco.execute("select count(*) from pessoa where nascimento_coleta_id is not null").fetchone()[0] == 1
+    assert banco.execute(
+        "select count(*) from pessoa p join pessoa_identificador i on i.pessoa_id = p.id and i.sistema = 'camara' "
+        "where p.nascimento_coleta_id is not null").fetchone()[0] == 0
+    assert banco.execute("select count(*) from pessoa_identificador where sistema = 'camara'").fetchone()[0] == 50
+
+
+def test_detalhe_sem_nenhum_campo_nao_move_a_proveniencia(banco, tmp_raw, amostra_lista, amostra_detalhe):
+    load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
+    primeiro = _gravar_detalhe(banco, amostra_detalhe)
+    load.carregar_senado_detalhe(banco, primeiro)
+    vazio = senado.parse_detalhe(amostra_detalhe).with_columns(
+        pl.lit("").alias("DataNascimento"), pl.lit("").alias("UfNaturalidade"), pl.lit("").alias("Naturalidade"))
+    segundo = _gravar_detalhe(banco, amostra_detalhe, df=vazio, codigo="5672x")  # outra particao de coleta
+    load.carregar_senado_detalhe(banco, segundo)
+    assert banco.execute("select nascimento_coleta_id from pessoa where nascimento is not null").fetchone() == (primeiro,)
+
+
+def test_validar_senadores_exige_so_o_subconjunto_da_carga(amostra_lista):
+    # campo novo e colunas aninhadas a menos nao derrubam a coleta (Ruling 54)
+    df = senado.parse_lista_atual(amostra_lista).drop("Telefones", "Bloco", "Mandato", "EmailParlamentar")
+    senado.validar_senadores(df.with_columns(pl.lit("x").alias("CampoNovoDaFonte")))
 
 
 # ---------------------------------------------------------------- detalhe: carga

@@ -298,7 +298,8 @@ def carregar_senado_detalhe(conn, coleta_id: int) -> int:
 
     Nao cria pessoa: senador sem identificador ('senado', codigo) falha alto. Idempotente. Um campo
     que a fonte omite (8 de 81 sem naturalidade) nunca apaga valor ja gravado. Devolve as linhas
-    atualizadas. A proveniencia da data e a `coleta` do detalhe (`url` de /senador/{codigo}).
+    atualizadas. A proveniencia vai em `pessoa.nascimento_coleta_id` (a `coleta` do detalhe, com a `url`
+    de /senador/{codigo}); vale para nascimento, uf_nascimento e municipio_nasc, que vem do mesmo corpo.
     """
     caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith("detalhe_"))
     df = pl.read_parquet(caminho).select(
@@ -323,9 +324,12 @@ def carregar_senado_detalhe(conn, coleta_id: int) -> int:
         for codigo, nascimento, uf, municipio in df.iter_rows():
             atualizadas += conn.execute(
                 "update pessoa set nascimento = coalesce(%s, nascimento), "
-                "uf_nascimento = coalesce(%s, uf_nascimento), municipio_nasc = coalesce(%s, municipio_nasc) "
+                "uf_nascimento = coalesce(%s, uf_nascimento), municipio_nasc = coalesce(%s, municipio_nasc), "
+                # proveniencia por campo: so muda quando este detalhe de fato trouxe algum dos tres
+                "nascimento_coleta_id = case when %s::date is not null or %s::text is not null "
+                "or %s::text is not null then %s else nascimento_coleta_id end "
                 "from pessoa_identificador i where i.pessoa_id = pessoa.id and i.sistema = 'senado' "
                 "and i.id_externo = %s",
-                (nascimento, uf, municipio, codigo),
+                (nascimento, uf, municipio, nascimento, uf, municipio, coleta_id, codigo),
             ).rowcount
     return atualizadas

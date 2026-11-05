@@ -15,8 +15,8 @@ import json
 
 import polars as pl
 
-from portal import db, raw
-from portal.http import Cliente, FonteIndisponivel
+from portal import raw
+from portal.http import Cliente
 
 FONTE = "senado_api"
 RECURSO_SENADORES = "senadores_em_exercicio"
@@ -187,23 +187,10 @@ def validar_detalhe(df: pl.DataFrame, codigo: str) -> None:
 def coletar_detalhe(conn, cliente: Cliente, codigo: str) -> int:
     """Baixa `/senador/{codigo}` (fonte do nascimento), valida, grava o bruto e devolve o `coleta.id`.
 
-    Fonte fora do ar para este senador nao derruba a rodada: grava uma coleta `erro` (sem Parquet) e
-    segue. Corpo que chega mas e defeituoso levanta ValueError. Se o dia ja tem copia `ok`, ela e
-    preservada e o erro nao a sobrescreve.
+    Propaga `FonteIndisponivel` como os outros coletores: capturar por fonte, gravar `erro` e
+    atualizar `freshness` e papel do orquestrador (Tarefa 11), nao de um coletor de um senador.
     """
     url = f"{BASE}/senador/{codigo}"
-    recurso = _recurso_detalhe(codigo)
-    try:
-        conteudo = cliente.obter(url)
-    except FonteIndisponivel:
-        instante = raw.agora()
-        boa = conn.execute(
-            "select id from coleta where fonte = %s and recurso = %s and status = 'ok' "
-            "and (dt_coleta at time zone 'UTC')::date = %s", (FONTE, recurso, instante.date()),
-        ).fetchone()
-        if boa:
-            return boa[0]
-        return db.registrar_coleta(conn, FONTE, recurso, url, "", "erro", 0, None, instante)
-    df = parse_detalhe(conteudo)
+    df = parse_detalhe(cliente.obter(url))
     validar_detalhe(df, codigo)
-    return raw.gravar(conn, FONTE, recurso, url, df)
+    return raw.gravar(conn, FONTE, _recurso_detalhe(codigo), url, df)

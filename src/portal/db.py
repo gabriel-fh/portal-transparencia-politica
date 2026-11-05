@@ -38,7 +38,7 @@ def registrar_coleta(
     fonte: str,
     recurso: str,
     url: str,
-    caminho_raw: str,
+    caminho_raw: str | None,
     status: str,
     registros: int | None,
     dt_fato: date | None,
