@@ -798,6 +798,28 @@ def test_decisao_humana_sobre_a_absorvida_e_preservada(conn, base_fusao_com_revi
         assert c.fetchone()[0] == "gabriel"
 ```
 
+**Colisão com o índice de vaga da Tarefa 8.** A migração `011_candidatura_vaga_unica.sql` criou um
+índice único em `(pessoa_id, ano, cargo, turno)` sobre `candidatura` onde `pessoa_id` não é nulo.
+`fusao.executar` reatribui `candidatura.pessoa_id`, então se as duas pessoas tiverem candidatura na
+mesma vaga o índice recusa a fusão. **Isso é a constraint acertando, não um obstáculo:** o mesmo ser
+humano não disputa a mesma vaga duas vezes, logo uma das duas atribuições está errada, e o
+`cpf_hash` igual não diz qual. A fusão não pode escolher, e o caso é de julgamento humano.
+
+Trate a violação com mensagem própria em vez de deixar estourar `UniqueViolation` crua, nomeando as
+duas candidaturas em conflito e a vaga, e **não funda**. Teste abaixo.
+
+```python
+def test_vaga_disputada_pelas_duas_impede_a_fusao_e_nomeia_o_conflito(conn, base_fusao_mesma_vaga):
+    b = base_fusao_mesma_vaga
+    with pytest.raises(ValueError, match="mesma vaga"):
+        fusao.executar(conn, b.manter, b.absorver, "cpf_hash")
+    with conn.cursor() as c:
+        c.execute("select count(*) from pessoa_fusao")
+        assert c.fetchone()[0] == 0        # nada foi fundido
+        c.execute("select fundida_em from pessoa where id = %s", (b.absorver,))
+        assert c.fetchone()[0] is None
+```
+
 - [ ] **Step 2: Rodar e confirmar que falham**
 
 Run: `pytest tests/test_fusao.py -v`
