@@ -31,7 +31,7 @@ def test_gravar_registra_coleta_e_ler_devolve_o_mesmo(conn, tmp_raw):
     assert Path(caminho).parent.parent == tmp_raw / "teste" / "rec"
 
 
-@pytest.mark.parametrize("status", ["ok", "parcial", "erro"])
+@pytest.mark.parametrize("status", ["ok", "parcial"])
 def test_gravar_repassa_o_status_para_a_coleta(conn, tmp_raw, status):
     cid = raw.gravar(conn, "teste", "rec_status", "u", pl.DataFrame({"a": ["x"]}), status=status)
     assert conn.execute("select status from coleta where id = %s", (cid,)).fetchone() == (status,)
@@ -170,3 +170,25 @@ def test_falha_na_recoleta_preserva_o_parquet_anterior(conn, tmp_raw, monkeypatc
 def test_registrar_coleta_rejeita_datetime_sem_fuso(conn):
     with pytest.raises(ValueError, match="fuso"):
         db.registrar_coleta(conn, "t", "r", "u", "c", "ok", 1, None, datetime(2026, 11, 4, 12, 0))
+
+
+def test_gravar_recusa_status_erro_e_nao_toca_o_parquet_do_dia(conn, tmp_raw):
+    # Ruling 63: `erro` = nenhum corpo chegou; gravar um DataFrame contradiz isso e sobrescreveria,
+    # no disco, a copia boa que a guarda do banco preservou na linha `ok`
+    bom = pl.DataFrame({"a": ["bom1", "bom2"]})
+    cid = raw.gravar(conn, "teste", "rec_erro", "u", bom)
+    arquivo = Path(conn.execute("select caminho_raw from coleta where id = %s", (cid,)).fetchone()[0])
+    bytes_antes = arquivo.read_bytes()
+    with pytest.raises(ValueError, match="erro"):
+        raw.gravar(conn, "teste", "rec_erro", "u", pl.DataFrame({"a": ["lixo"]}), status="erro")
+    assert arquivo.read_bytes() == bytes_antes
+    assert pl.read_parquet(arquivo)["a"].to_list() == ["bom1", "bom2"]
+    assert conn.execute("select id, status, registros from coleta").fetchall() == [(cid, "ok", 2)]
+    assert len(list(tmp_raw.rglob("*.tmp"))) == 0
+
+
+def test_gravar_status_erro_sem_copia_previa_tambem_levanta_e_nao_cria_arquivo(conn, tmp_raw):
+    with pytest.raises(ValueError, match="erro"):
+        raw.gravar(conn, "teste", "rec_novo", "u", pl.DataFrame({"a": ["x"]}), status="erro")
+    assert not tmp_raw.exists() or not list(tmp_raw.rglob("*.parquet"))
+    assert conn.execute("select count(*) from coleta").fetchone()[0] == 0

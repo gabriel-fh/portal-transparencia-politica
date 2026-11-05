@@ -79,10 +79,13 @@ def test_nao_existe_cpf_no_senado(amostra_lista):
 
 def test_acentos_preservados(amostra_lista):
     df = senado.parse_lista_atual(amostra_lista)
-    assert df.filter(pl.col("CodigoParlamentar") == "4639")["NomeCompletoParlamentar"].to_list() == [
-        "José Roberto Oliveira Faro"]
-    assert df.filter(pl.col("CodigoParlamentar") == "475")["NomeCompletoParlamentar"].to_list() == [
-        "Confúcio Aires Moura"]
+    # contrato de decodificacao sobre os 81: o que o parse devolve e exatamente o que o JSON diz
+    itens = json.loads(amostra_lista)["ListaParlamentarEmExercicio"]["Parlamentares"]["Parlamentar"]
+    esperado = {i["IdentificacaoParlamentar"]["CodigoParlamentar"]: i["IdentificacaoParlamentar"]["NomeCompletoParlamentar"]
+                for i in itens}
+    assert len(esperado) == EM_EXERCICIO_MEDIDO
+    assert dict(zip(df["CodigoParlamentar"], df["NomeCompletoParlamentar"])) == esperado
+    assert any(not n.isascii() for n in esperado.values())  # a fixture de fato tem acentos
 
 
 def test_parlamentar_unico_vem_como_objeto_e_nao_lista():
@@ -166,12 +169,13 @@ def test_coletar_envelope_de_erro_com_status_200_nao_deixa_coleta_ok(banco, tmp_
 
 
 def test_coletar_lista_vazia_nao_deixa_coleta_ok(banco, tmp_raw, servidor_falso, monkeypatch):
-    # envelope bem formado com lista vazia: faz parse e so o piso de plausibilidade o recusa
+    # envelope bem formado com lista vazia: o parse devolve DataFrame sem colunas, entao quem recusa e o
+    # check de colunas faltando (o piso de 70 e exercitado pelo teste de corpo truncado, com 5 itens)
     erro = json.dumps({"ListaParlamentarEmExercicio": {"Parlamentares": {"Parlamentar": []}}}).encode()
     servidor_falso.responder("/senador/lista/atual", corpo=erro)
     monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
     with Cliente("senado") as cliente:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="faltam colunas"):
             senado.coletar_senadores(banco, cliente)
     assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
     assert not (tmp_raw / "senado_api").exists()
@@ -378,7 +382,7 @@ def test_coletar_mandatos_sem_nenhum_mandato_nao_deixa_coleta_ok(banco, tmp_raw,
     servidor_falso.responder("/senador/5672/mandatos", corpo=json.dumps(vazio).encode())
     monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
     with Cliente("senado") as cliente:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="nenhum mandato"):
             senado.coletar_mandatos(banco, cliente, "5672")
     assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
 
@@ -832,13 +836,14 @@ def test_carga_do_detalhe_sem_naturalidade_nao_apaga_valor_existente(banco, tmp_
                                                                      amostra_detalhe_sem_naturalidade):
     load.carregar_senado_senadores(banco, _gravar_lista(banco, amostra_lista))
     banco.execute(
-        "update pessoa set uf_nascimento = 'SP' from pessoa_identificador i "
+        "update pessoa set uf_nascimento = 'SP', municipio_nasc = 'Santos' from pessoa_identificador i "
         "where i.pessoa_id = pessoa.id and i.sistema = 'senado' and i.id_externo = '6336'")
     cid = _gravar_detalhe(banco, amostra_detalhe_sem_naturalidade, "6336")
     load.carregar_senado_detalhe(banco, cid)
     assert banco.execute(
-        "select p.nascimento, p.uf_nascimento from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
-        "where i.sistema = 'senado' and i.id_externo = '6336'").fetchone() == (date(1968, 6, 3), "SP")
+        "select p.nascimento, p.uf_nascimento, p.municipio_nasc from pessoa p "
+        "join pessoa_identificador i on i.pessoa_id = p.id "
+        "where i.sistema = 'senado' and i.id_externo = '6336'").fetchone() == (date(1968, 6, 3), "SP", "Santos")
 
 
 def test_carga_do_detalhe_sem_pessoa_falha_alto(banco, tmp_raw, amostra_detalhe):
@@ -931,19 +936,26 @@ def test_cargas_da_camara_e_do_tse_recusam_coleta_erro_com_mensagem_clara(banco,
         carregar(banco, cid)
 
 
-@pytest.mark.parametrize("valor", [None, " "])
-def test_validar_mandatos_recusa_um_mandato_sem_inicio_entre_varios(amostra_mandatos, valor):
-    # a coluna DataInicio existe (o primeiro mandato a tem); so o segundo esta defeituoso
+@pytest.mark.parametrize("campo,valor", [
+    ("DataInicio", None), ("DataInicio", " "),
+    ("NumeroLegislatura", None), ("NumeroLegislatura", " "),
+    ("CodigoMandato", " "),
+])
+def test_validar_mandatos_recusa_um_mandato_defeituoso_entre_varios(amostra_mandatos, campo, valor):
+    # a coluna existe (o primeiro mandato a tem); so o segundo esta defeituoso: valor nulo ou em branco
+    # (CodigoMandato nulo nunca chega aqui: o parse o descarta como fantasma ou levanta)
     d = json.loads(amostra_mandatos)
     lista = d["MandatoParlamentar"]["Parlamentar"]["Mandatos"]["Mandato"]
     outro = json.loads(json.dumps(lista[0]))
     outro["CodigoMandato"] = "999"
-    if valor is None:
-        del outro["PrimeiraLegislaturaDoMandato"]["DataInicio"]
+    if campo == "CodigoMandato":
+        outro["CodigoMandato"] = valor
+    elif valor is None:
+        del outro["PrimeiraLegislaturaDoMandato"][campo]
     else:
-        outro["PrimeiraLegislaturaDoMandato"]["DataInicio"] = valor
+        outro["PrimeiraLegislaturaDoMandato"][campo] = valor
     lista.append(outro)
     df = senado.parse_mandatos(json.dumps(d).encode())
-    assert "DataInicio" in df.columns
-    with pytest.raises(ValueError, match="DataInicio"):
+    assert campo in df.columns
+    with pytest.raises(ValueError, match=f"mandato sem {campo}"):
         senado.validar_mandatos(df, "5672")
