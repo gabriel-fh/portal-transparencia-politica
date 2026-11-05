@@ -87,9 +87,17 @@ def test_data_exata_eleva_o_score():
 
 
 def test_homonimo_comum_nao_atinge_aceite():
+    """Ruling 22: afirma o valor que `decidir` devolve, nao o que ele nao devolve mais.
+
+    O roteiro pedia `is not ACEITE`. Depois do Ruling 19 isso virou verdade para QUALQUER score,
+    porque `decidir` perdeu a capacidade de devolver ACEITE: o teste passava com o limiar de aceite
+    em 0,0 e contava como cobertura do limiar sem cobrir nada. Agora prende o score medido e o valor
+    exato esperado, entao mexer no limiar derruba este teste.
+    """
     # medido: par falso real gerado por bloqueio sem o ano
     s = identity.pontuar("JOAO ALBERTO FRAGA SILVA", "JOAO ANTONIO DA SILVA", None, None)
-    assert identity.decidir(s) is not identity.Decisao.ACEITE
+    assert round(s, 4) == 0.8607
+    assert identity.decidir(s) is identity.Decisao.FILA
 
 
 def test_limiares():
@@ -328,16 +336,24 @@ def test_coincidencia_de_data_com_nome_alheio_nao_tira_o_melhor_nome_da_fila():
     nasc = date(1970, 4, 12)
     homonimo = Registro("tse", "900", "JOSE CARLOS DA SILVA", date(1971, 8, 30))
     estranhos = [
-        "RITA BORGES PEIXOTO",       # 0,6198
-        "MARIA APARECIDA COSTA",     # 0,6679
-        "HELENA BARBOSA MOREIRA",    # 0,7030, logo acima do limiar de rejeicao
-        "JOANA RIBEIRO DA COSTA",    # 0,7448
-        "JUREMA CARDOSO SA",         # 0,7575
+        "RITA BORGES PEIXOTO",
+        "MARIA APARECIDA COSTA",
+        "HELENA BARBOSA MOREIRA",
+        "JOANA RIBEIRO DA COSTA",
+        "JUREMA CARDOSO SA",
     ]
+    scores = [identity.pontuar("JOSE CARLOS DA SILVA", n, nasc, nasc) for n in estranhos]
+    # Ruling 22: a varredura tem de PROVAR que ainda cruza a fronteira. Sem isto, uma mudanca na
+    # similaridade de nomes poderia tirar todos os estranhos de cima de 0,70 e o teste seguiria
+    # passando sem cobrir buraco algum, que foi exatamente a falha da rodada 1 um nivel acima.
+    assert min(scores) < identity.REJEICAO_ABAIXO <= max(scores), (
+        f"a banda {min(scores):.4f} a {max(scores):.4f} parou de cruzar o limiar de rejeicao"
+    )
+    assert max(scores) < identity.ACEITE_MINIMO, "estranho nenhum pode ser aceitavel por si"
+
     for nome in estranhos:
         # id menor de proposito: o estranho venceria tambem pelo desempate de id
         estranho = Registro("tse", "100", nome, nasc)
-        assert identity.pontuar("JOSE CARLOS DA SILVA", nome, nasc, nasc) < 0.95, "estranho nao e aceitavel"
         pares = identity.casar(
             [Registro("camara", "1", "JOSE CARLOS DA SILVA", nasc)], [estranho, homonimo]
         )
