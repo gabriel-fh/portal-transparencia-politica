@@ -88,6 +88,70 @@ class Resumo:
     itens_de_fila: int = 0
 
 
+class InvarianteViolada(RuntimeError):
+    """A pos-condicao de `_exigir_invariante` reprovou a transacao. Nao e erro de quem chamou.
+
+    Significa que uma transicao deste modulo deixou atribuicao e evidencia em desacordo. Quem receber
+    isto nao deve tratar: e defeito de codigo, e a transacao ja foi desfeita.
+    """
+
+
+# Ruling 84: a invariante e EXIGIDA em toda escrita, nao prometida em docstring.
+#
+# Quatro defeitos graves desta tarefa nasceram do mesmo jeito: um conserto acrescentou transicao e
+# ninguem re-deduziu se o conjunto de transicoes ainda cobria "quem libera a ligacao" e "quem barra
+# reatribuicao". Os quatro foram achados por revisao, rodadas depois. As duas implicacoes abaixo sao
+# o que o desenho promete, e agora elas sao conferidas no fim de cada transacao que escreve.
+#
+# So nas linhas QUE A TRANSACAO TOCOU: a tabela inteira seria centenas de milhares de linhas por
+# rodada em ano municipal. `candidatura.id = any(...)` usa a chave primaria e
+# `identidade_decisao.candidatura_id = any(...)` usa o indice da 009.
+# A liberacao da ligacao quando a evidencia morre, nos dois caminhos que matam evidencia: o
+# rebaixamento do Ruling 78 (em `resolver`) e a recusa humana do Ruling 85 (em `reprovar`). Constante
+# porque e UMA regra em dois lugares, e porque o teste da pos-condicao a desarma para provar que a
+# pos-condicao pega a transicao faltando.
+LIBERAR_LIGACAO_REBAIXADA = "update candidatura set pessoa_id = null where id = %s and pessoa_id = %s"
+
+INVARIANTE_ATRIBUICAO = """
+select 'ligacao publicada sem decisao ativa que a prove' as falha, c.id, c.pessoa_id, null::bigint
+from candidatura c
+where c.id = any(%(ids)s) and c.pessoa_id is not null
+  and not exists (select 1 from identidade_decisao d where d.candidatura_id = c.id
+                  and d.pessoa_id = c.pessoa_id and d.estado = 'ativa')
+union all
+select 'decisao ativa sem a ligacao correspondente', c.id, c.pessoa_id, d.pessoa_id
+from identidade_decisao d join candidatura c on c.id = d.candidatura_id
+where d.candidatura_id = any(%(ids)s) and d.estado = 'ativa'
+  and c.pessoa_id is distinct from d.pessoa_id
+order by 2, 1
+limit 20
+"""
+
+
+def _exigir_invariante(conn, candidaturas: Collection[int]) -> None:
+    """Pos-condicao, DENTRO da transacao: atribuicao publicada e evidencia viva andam juntas.
+
+    `candidatura.pessoa_id` nao nulo implica decisao `ativa` daquela pessoa para aquela candidatura, e
+    decisao `ativa` implica a ligacao apontando para a mesma pessoa. Quebrou, levanta nomeando as
+    linhas e a transacao inteira desfaz: nada parcial fica publicado.
+
+    Pega tambem o caso de concorrencia em que a ligacao foi para outra pessoa entre a leitura do
+    bloqueio e a escrita: ali o aceite gravaria decisao sem ligacao, e agora a rodada falha alto e e
+    repetida, em vez de publicar evidencia que o banco contradiz.
+    """
+    ids = sorted({int(cid) for cid in candidaturas})
+    if not ids:
+        return
+    falhas = conn.execute(INVARIANTE_ATRIBUICAO, {"ids": ids}).fetchall()
+    if falhas:
+        detalhe = "; ".join(
+            f"{falha}: candidatura {cid}, pessoa da ligacao {pessoa_ligacao}, pessoa da decisao {pessoa_decisao}"
+            for falha, cid, pessoa_ligacao, pessoa_decisao in falhas)
+        raise InvarianteViolada(
+            f"atribuicao e evidencia em desacordo em {len(falhas)} linha(s) desta transacao (ate 20 "
+            f"mostradas), de {len(ids)} candidatura(s) tocada(s): {detalhe}")
+
+
 def _chave_tse(ano: int, turno: int | None, sg_ue: str | None, sq_candidato: str) -> str:
     """id_externo do identificador 'tse'. Turno e unidade eleitoral entram: o SQ sozinho colide entre
     municipios (91 pares medidos em 2012, migracao 006) e entre turnos."""
@@ -184,9 +248,10 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
         candidatos.append(Registro(SISTEMA_TSE, str(cid), nome, nascimento))
 
     # Pares intocaveis para o algoritmo, UM A UM: ficam fora do resultado de `casar`, entao nenhuma
-    # rodada produz linha capaz de sobrescrever a decisao humana. Duas fontes porque sao dois fatos: a
-    # decisao humana vive em `identidade_decisao` (Ruling 69) e a reprovacao, que nao gera decisao,
-    # vive no item de fila. Nenhuma das duas tira os OUTROS pares do registro da reavaliacao.
+    # rodada produz linha capaz de sobrescrever a decisao humana. Duas fontes, e desde o Ruling 82 as
+    # duas sao decisao: `identidade_decisao` com `revisor` (os dois vereditos, `ativa` e `recusada`) e
+    # o item de fila ja decidido, que sobrevive a casos de dado antigo em que a recusa nao gerou linha
+    # de decisao. Nenhuma das duas tira os OUTROS pares do registro da reavaliacao.
     decididos = {
         (sistema, id_externo, SISTEMA_TSE, str(cid))
         for id_externo, cid in conn.execute(
@@ -384,10 +449,19 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             # libera a ligacao de quem perdeu a evidencia, nunca a de outra pessoa; decisao humana
             # nunca chega aqui, porque `ativas` exclui linha com revisor.
             c.executemany(
-                "update candidatura set pessoa_id = null where id = %s and pessoa_id = %s",
+                LIBERAR_LIGACAO_REBAIXADA,
                 [(cid, dados[2]) for _, cid, dados in perdidos],
             )
-            # so atualiza a propria linha algoritmica da mesma pessoa: linha com revisor nunca muda
+            # So atualiza a propria linha algoritmica da mesma pessoa: linha com revisor nunca muda.
+            #
+            # SEM `rowcount`, e a razao e que aqui o filtro tem caso LEGITIMO, ao contrario dos outros
+            # dois upsert filtrados do modulo: quando a propria pessoa ja tem identificador humano para
+            # esta chave, a linha entra em `para_identificar` e o filtro a descarta de proposito, para
+            # nao reescrever decisao humana. Exigir uma linha por entrada derrubaria rodada correta.
+            # O que torna o silencio aceitavel aqui e que o identificador e PROVENIENCIA, nao a
+            # atribuicao: a atribuicao e a decisao mais a ligacao, e essas duas a pos-condicao do
+            # Ruling 84 confere no fim desta transacao. Se o identificador faltar, nada publicado fica
+            # sem prova.
             c.executemany(
                 "insert into pessoa_identificador "
                 "(pessoa_id, sistema, id_externo, confianca, metodo, candidatura_id, coleta_id) "
@@ -424,6 +498,8 @@ def resolver(conn, sistema: str, ano_tse: int, *, escopo: Collection[str] | None
             "and d.estado = 'perdida')",
             (ano_tse, sistema, ids_do_escopo, [k[0] for k in para_fila], [k[1] for k in para_fila]),
         )
+        # Ruling 84: as candidaturas que esta rodada ligou, aceitou ou rebaixou
+        _exigir_invariante(conn, [cid for _, cid in para_ligar] + [cid for _, cid, _ in perdidos])
     # contado do banco, e nao de `para_fila`: com o Ruling 80 a fila guarda tambem os pares rebaixados
     # em rodadas anteriores, que esta rodada nao reavaliou e nao pode apagar
     itens_de_fila = conn.execute(
@@ -440,15 +516,36 @@ def _exigir_revisor(revisor: str) -> str:
     return revisor.strip()
 
 
-def _exigir_decisao_gravada(linhas: int, sistema: str, id_externo: str, candidatura_id: int, revisor: str) -> None:
-    """A guarda de `revisor` do upsert filtrou a escrita: o par ja tem decisao de outro humano.
+def _gravar_decisao_humana(conn, par: tuple[str, str, int], pessoa_id: int, *, estado: str,
+                           confianca: int, score, revisor: str, coletas: tuple[int, int]) -> None:
+    """Grava a decisao humana do par. Um lugar so para os dois vereditos.
 
-    So acontece por item forjado (o pipeline nunca deixa item `pendente` em par decidido, porque
-    `decididos` o exclui de `casar`), e e exatamente por isso que precisa falhar alto: a decisao de um
-    humano nunca e sobrescrita, e "nao alcancavel hoje" ja deixou de ser verdade duas vezes nesta
-    tarefa, nas duas por causa de um conserto (Rulings 71 e 78).
+    `aprovar` passa `estado='ativa'` e `confianca=1`; `reprovar` passa `'recusada'` e `0`. Estavam
+    duplicados, e o Ruling 83 cobrou a duplicacao em dobro: a mesma clausula de `revisor` e o mesmo
+    `rowcount` escritos duas vezes.
+
+    A guarda de `revisor` (Ruling 83) impede sobrescrever decisao de OUTRO humano; o mesmo revisor
+    continua podendo corrigir a propria, senao a guarda viraria prisao. So e alcancavel por item
+    forjado (o pipeline nunca deixa item `pendente` em par decidido, porque `decididos` o exclui de
+    `casar`), e e exatamente por isso que precisa falhar alto: "nao alcancavel hoje" ja deixou de ser
+    verdade duas vezes nesta tarefa, nas duas por causa de um conserto (Rulings 71 e 78).
     """
-    if linhas != 1:
+    sistema, id_externo, candidatura_id = par
+    coleta_cand, coleta_registro = coletas
+    gravada = conn.execute(
+        "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
+        "confianca, score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
+        "values (%s, %s, %s, %s, 'humano', %s, %s, %s, %s, now(), now(), %s, %s) "
+        "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
+        "metodo = 'humano', estado = excluded.estado, confianca = excluded.confianca, "
+        "score = excluded.score, revisor = excluded.revisor, revisado_em = now(), estado_em = now(), "
+        "coleta_id = excluded.coleta_id, coleta_registro_id = excluded.coleta_registro_id "
+        # `on conflict ... where` filtrado nao falha, CALA: sem o `rowcount` abaixo, o item de fila e a
+        # ligacao da candidatura seriam escritos sem decisao nova por tras
+        "where identidade_decisao.revisor is null or identidade_decisao.revisor = excluded.revisor",
+        (sistema, id_externo, candidatura_id, pessoa_id, estado, confianca, score, revisor,
+         coleta_cand, coleta_registro))
+    if gravada.rowcount != 1:
         raise ValueError(
             f"par {sistema}:{id_externo} / candidatura {candidatura_id} ja tem decisao de outro revisor: "
             f"decisao humana nao e sobrescrita, nem por {revisor!r}")
@@ -536,32 +633,48 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
                 f"pessoa, e uma das duas e de outro ser humano")
         chave = _chave_tse(ano, turno, sg_ue, sq)
         dono_chave = conn.execute(
-            "select pessoa_id from pessoa_identificador where sistema = %s and id_externo = %s",
+            "select pessoa_id, metodo, revisor from pessoa_identificador where sistema = %s and id_externo = %s",
             (SISTEMA_TSE, chave)).fetchone()
-        if dono_chave is not None and dono_chave[0] != pessoa_id:
-            raise ValueError(f"identificador tse {chave} ja pertence a outra pessoa ({dono_chave[0]})")
-        gravada = conn.execute(
-            "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, confianca, "
-            "score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
-            "values (%s, %s, %s, %s, 'humano', 'ativa', 1, %s, %s, now(), now(), %s, %s) "
-            "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
-            "metodo = 'humano', estado = 'ativa', confianca = 1, score = excluded.score, revisor = excluded.revisor, "
-            "revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
-            "coleta_registro_id = excluded.coleta_registro_id "
-            # Ruling 83: decisao de OUTRO humano nunca e sobrescrita, nem por este caminho. O mesmo
-            # revisor pode corrigir a propria. Sem o `rowcount` abaixo a clausula calaria em vez de
-            # recusar, e o item e a ligacao seriam escritos sem decisao nova.
-            "where identidade_decisao.revisor is null or identidade_decisao.revisor = excluded.revisor",
-            (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, coleta_cand, coleta_registro))
-        _exigir_decisao_gravada(gravada.rowcount, sistema, id_externo, candidatura_id, revisor)
+        chave_de_outra_pessoa = dono_chave is not None and dono_chave[0] != pessoa_id
+        if chave_de_outra_pessoa:
+            # Ruling 86: UM HUMANO NUNCA TEM MENOS AUTORIDADE QUE O ALGORITMO. Identificador cuja
+            # evidencia morreu (`nome_nascimento_perdida`, ou par `recusada`) nao bloqueia o revisor:
+            # se o algoritmo pode reatribuir a candidatura com evidencia nova, quem tem a mesma
+            # evidencia na mao tambem pode. Antes disto, com a data nova conferindo o algoritmo tomava
+            # a candidatura, e sem conferir o revisor levava erro e o item dele ficava pendente para
+            # sempre, sem saida. Evidencia VIVA (decisao `ativa`) continua barrando, e identificador
+            # humano de outra pessoa tambem: dois humanos em desacordo e caso de humano, nao de
+            # tomada automatica.
+            viva = conn.execute(
+                "select 1 from identidade_decisao where candidatura_id = %s and pessoa_id = %s "
+                "and estado = 'ativa'", (candidatura_id, dono_chave[0])).fetchone()
+            if viva is not None or dono_chave[2] is not None:
+                raise ValueError(
+                    f"identificador tse {chave} ja pertence a outra pessoa ({dono_chave[0]}) com evidencia "
+                    f"viva ({'decisao ativa' if viva is not None else 'identificador humano'}): tomar esta "
+                    f"candidatura exige resolver a atribuicao dela primeiro")
+            # a evidencia da outra pessoa morreu: o ponteiro dela para esta candidatura sai, senao fica
+            # identificador apontando para candidatura que nao e mais daquela pessoa
+            conn.execute(
+                "update pessoa_identificador set candidatura_id = null, metodo = %s "
+                "where sistema = %s and id_externo = %s and revisor is null",
+                (METODO_PERDIDO, SISTEMA_TSE, chave))
+        _gravar_decisao_humana(conn, (sistema, id_externo, candidatura_id), pessoa_id, estado="ativa",
+                               confianca=1, score=score, revisor=revisor,
+                               coletas=(coleta_cand, coleta_registro))
         existente = conn.execute(
             "select id_externo, revisor from pessoa_identificador where sistema = %s and pessoa_id = %s",
             (SISTEMA_TSE, pessoa_id)).fetchone()
-        if existente is None:
+        if existente is None and not chave_de_outra_pessoa:
             conn.execute(
                 "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, revisor, "
                 "revisado_em, candidatura_id, coleta_id) values (%s, %s, %s, 1, %s, %s, now(), %s, %s)",
                 (pessoa_id, SISTEMA_TSE, chave, METODO_HUMANO, revisor, candidatura_id, coleta_cand))
+        elif existente is None:
+            # a chave ja e a linha de outra pessoa (evidencia morta) e `id_externo` nunca e reescrito:
+            # esta pessoa fica sem identificador 'tse', e a decisao humana e a prova (Ruling 69). A
+            # proxima eleicao que ela resolver cria o dela.
+            pass
         elif existente[0] == chave and existente[1] is None:
             # o identificador algoritmico DESTE mesmo par passa a humano; o id_externo nao muda
             conn.execute(
@@ -583,6 +696,7 @@ def aprovar(conn, fila_id: int, candidatura_id: int, revisor: str) -> None:
         conn.execute(
             "update fila_identidade set estado = 'aprovado', revisor = %s, revisado_em = now() where id = %s",
             (revisor, fila_id))
+        _exigir_invariante(conn, [candidatura_id])   # Ruling 84
 
 
 def reprovar(conn, fila_id: int, revisor: str) -> None:
@@ -615,21 +729,22 @@ def reprovar(conn, fila_id: int, revisor: str) -> None:
         cand = conn.execute("select coleta_id from candidatura where id = %s", (candidatura_id,)).fetchone()
         if cand is None:
             raise LookupError(f"candidatura {candidatura_id} nao existe")
-        gravada = conn.execute(
-            "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, estado, "
-            "confianca, score, revisor, revisado_em, estado_em, coleta_id, coleta_registro_id) "
-            "values (%s, %s, %s, %s, 'humano', 'recusada', 0, %s, %s, now(), now(), %s, %s) "
-            "on conflict (sistema, id_externo, candidatura_id) do update set pessoa_id = excluded.pessoa_id, "
-            "metodo = 'humano', estado = 'recusada', confianca = 0, score = excluded.score, "
-            "revisor = excluded.revisor, revisado_em = now(), estado_em = now(), coleta_id = excluded.coleta_id, "
-            "coleta_registro_id = excluded.coleta_registro_id "
-            # Ruling 83, igual ao `aprovar`: recusa nao sobrescreve decisao de outro humano
-            "where identidade_decisao.revisor is null or identidade_decisao.revisor = excluded.revisor",
-            (sistema, id_externo, candidatura_id, pessoa_id, score, revisor, cand[0], coleta_registro))
-        _exigir_decisao_gravada(gravada.rowcount, sistema, id_externo, candidatura_id, revisor)
+        _gravar_decisao_humana(conn, (sistema, id_externo, candidatura_id), pessoa_id, estado="recusada",
+                               confianca=0, score=score, revisor=revisor,
+                               coletas=(cand[0], coleta_registro))
+        # Ruling 85, espelho do Ruling 78: a recusa humana tambem mata a evidencia daquele par, entao a
+        # ligacao sai na MESMA transacao e o identificador daquele par e rebaixado. Sem isto o estado
+        # publicado ficava sendo "a candidatura e desta pessoa" com a unica decisao do registro dizendo
+        # que ela NAO e esse candidato, o que e pior que a ligacao sem evidencia que o 78 fechou.
+        conn.execute(LIBERAR_LIGACAO_REBAIXADA, (candidatura_id, pessoa_id))
+        conn.execute(
+            "update pessoa_identificador set metodo = %s where sistema = %s and candidatura_id = %s "
+            "and pessoa_id = %s and revisor is null and metodo = %s",
+            (METODO_PERDIDO, SISTEMA_TSE, candidatura_id, pessoa_id, METODO_AUTOMATICO))
         conn.execute(
             "update fila_identidade set estado = 'reprovado', revisor = %s, revisado_em = now() where id = %s",
             (revisor, fila_id))
+        _exigir_invariante(conn, [candidatura_id])   # Ruling 84
 
 
 # consulta de auditoria do residuo do Ruling 70 (a de "todo aceite ativo tem data confirmada" roda
