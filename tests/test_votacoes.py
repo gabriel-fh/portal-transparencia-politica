@@ -1198,18 +1198,19 @@ def test_coletar_bloco_grava_o_bruto_e_so_aceita_id_curado(banco, tmp_raw, servi
 def test_orientacao_de_bloco_so_se_aplica_ao_membro_com_recurso(banco, base_votos):
     assert banco.execute("select bancada, bloco_id, motivo from bancada_bloco").fetchall() == [("Bl UniPpPsd...", "589", None)]
     origens = dict(banco.execute("select origem, count(*) from vw_voto_orientacao group by 1").fetchall())
-    assert origens["bloco"] == 26
-    # todos os votos de origem bloco sao de partido MEMBRO do 589, e 6 contrariam a orientacao Sim do bloco
-    membros = {r[0] for r in banco.execute("select sigla from bloco_partido where bloco_id = '589'")}
+    assert origens["bloco"] == 9
+    # Ruling 100: so os partidos que "Bl UniPpPsd..." NOMEIA (UNIÃO, PP, PSD) recebem a orientacao do bloco
+    nomeados = {r[0] for r in banco.execute("select sigla from bancada_bloco_membro where bancada = 'Bl UniPpPsd...'")}
+    assert nomeados == {"UNIÃO", "PP", "PSD"}
     partidos = {r[0] for r in banco.execute(
         "select v.partido from vw_voto_orientacao o join voto v on v.id = o.voto_id where o.origem = 'bloco'")}
-    assert partidos <= membros
-    assert banco.execute("select count(*) from vw_voto_orientacao where origem = 'bloco' and voto <> orientacao").fetchone()[0] == 6
+    assert partidos == nomeados
+    assert banco.execute("select count(*) from vw_voto_orientacao where origem = 'bloco' and voto <> orientacao").fetchone()[0] == 2
 
 
 def test_cobertura_com_bloco_sobe_e_o_que_falta_aparece_com_nome_e_motivo(banco, base_votos):
     votos_validos, com_orientacao = banco.execute("select votos_validos, votos_com_orientacao_definida from vw_infidelidade_cobertura").fetchone()
-    assert (votos_validos, com_orientacao) == (124, 99)
+    assert (votos_validos, com_orientacao) == (124, 82)
     # uma bancada de bloco SEM recurso (medida em 2025) numa votacao nominal: fica de fora, com nome e motivo
     _define_orientacao(banco, "2494565-41", "Bl PlUniPpPsd...", "Sim")
     banco.execute("insert into bancada_bloco (bancada, bloco_id, motivo, coleta_id) values "
@@ -1264,9 +1265,9 @@ def test_membro_do_bloco_com_linha_propria_na_mesma_votacao_contradiz_a_composic
 def test_membro_do_bloco_em_federacao_na_mesma_votacao_tambem_contradiz(banco, tmp_raw, base_votos, congelar_data):
     congelar_data(date(2030, 1, 1))
     df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv"))
-    linha = df.filter(pl.col("siglaBancada") == "Bl UniPpPsd...").with_columns(siglaBancada=pl.lit("Fdr PSDB-CIDADANIA"))
+    linha = df.filter(pl.col("siglaBancada") == "Bl UniPpPsd...").with_columns(siglaBancada=pl.lit("Fdr PP-PSD"))
     cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), pl.concat([df, linha]))
-    with pytest.raises(ValueError, match="membro PSDB"):
+    with pytest.raises(ValueError, match="membro PP"):
         load.carregar_orientacoes(banco, cid)
 
 
@@ -1297,3 +1298,71 @@ def test_a_view_prefere_a_orientacao_do_proprio_partido_a_do_bloco_mesmo_se_as_d
         "select o.origem, o.orientacao from vw_voto_orientacao o join voto v on v.id = o.voto_id join votacao vo on vo.id = v.votacao_id "
         "where vo.id_externo = '2524984-33' and v.partido = 'PP' order by v.id limit 1").fetchone()
     assert linha == ("partido", "Não")
+
+
+# ---- Ruling 100: so entra o partido que o artefato datado nomeia
+
+def test_partido_que_so_a_composicao_de_hoje_lista_nao_recebe_a_orientacao_do_bloco(banco, base_votos):
+    """REPUBLICANOS, MDB, PSDB, CIDADANIA e PODE estao em /blocos/589 hoje, mas "Bl UniPpPsd..." nao os nomeia."""
+    extras = ("REPUBLICANOS", "MDB", "PSDB", "CIDADANIA", "PODE")
+    assert banco.execute(
+        "select count(*) from vw_voto_orientacao o join voto v on v.id = o.voto_id where o.origem = 'bloco' and v.partido = any(%s)",
+        (list(extras),)).fetchone()[0] == 0
+    # e o que ficou de fora aparece com numero e razao, nao some
+    linhas = dict((s, v) for s, v in banco.execute(
+        "select sigla, votos from vw_infidelidade_bloco_sem_evidencia_datada where bancada = 'Bl UniPpPsd...'").fetchall())
+    assert linhas == {"CIDADANIA": 3, "MDB": 4, "PODE": 3, "PSDB": 3, "REPUBLICANOS": 4}
+    motivo = banco.execute("select distinct motivo from vw_infidelidade_bloco_sem_evidencia_datada").fetchone()[0]
+    assert "hoje" in motivo and "sem evidencia de pertencimento na data" in motivo
+
+
+def test_a_evidencia_e_o_nome_do_arquivo_daquele_ano_nao_a_composicao_do_recurso(banco, tmp_raw, base_votos, congelar_data):
+    """Se o nome do ano nomeia so UNIÃO e PP ("Bl UniPp..."), o PSD sai, embora o recurso o liste."""
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv")).with_columns(
+        siglaBancada=pl.when(pl.col("siglaBancada") == "Bl UniPpPsd...").then(pl.lit("Bl UniPp...")).otherwise(pl.col("siglaBancada")))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), df)
+    banco.execute("delete from orientacao")
+    load.carregar_orientacoes(banco, cid)
+    assert {r[0] for r in banco.execute("select sigla from bancada_bloco_membro where bancada = 'Bl UniPp...'")} == {"UNIÃO", "PP"}
+    assert banco.execute("select count(*) from vw_voto_orientacao o join voto v on v.id = o.voto_id "
+                         "where o.origem = 'bloco' and v.partido = 'PSD'").fetchone()[0] == 0
+
+
+def test_o_bloco_590_e_atestado_pelos_tres_prefixos_do_arquivo_e_nao_pela_lista_que_vem_vazia(banco, base_votos):
+    # "Bl AvanSolidPrd..." nomeia AVANTE, SOLIDARIEDADE e PRD; o nome da API so confirma
+    assert camara.membros_nomeados("Bl AvanSolidPrd...", BLOCO_590) == ["AVANTE", "SOLIDARIEDADE", "PRD"]
+    assert camara.membros_nomeados("Bl UniPpPsd...", BLOCO_589) == ["UNIÃO", "PP", "PSD"]
+    assert camara.membros_nomeados("Bl UniPp...", BLOCO_589) == ["UNIÃO", "PP"]
+
+
+def test_leitura_ambigua_da_abreviacao_falha_em_vez_de_escolher():
+    # "Abcd" e o ABCD inteiro (1 membro) ou o prefixo "ab" de ABCD mais o prefixo "cd" de CDX (2 membros)
+    assert camara._quantidades_de_membros_nomeados("Bl Abcd", "ABCD, CDX") == {1, 2}
+    with pytest.raises(ValueError, match=r"quantidades diferentes de membros \(\[1, 2\]\)"):
+        camara.membros_nomeados("Bl Abcd", "ABCD, CDX")
+
+
+def _sem_evidencia(banco):
+    return dict(banco.execute("select sigla, votos from vw_infidelidade_bloco_sem_evidencia_datada "
+                              "where bancada = 'Bl UniPpPsd...'").fetchall())
+
+
+def test_a_view_dos_sem_evidencia_nao_lista_partido_nomeado_mesmo_sem_orientacao_aplicada(banco, base_votos):
+    """Bloco Liberado: os nomeados ficam sem orientacao, mas tem evidencia de pertencer; nao entram na lista dos sem evidencia."""
+    _define_orientacao(banco, "2524984-33", "Bl UniPpPsd...", "Liberado")
+    assert set(_sem_evidencia(banco)) == {"CIDADANIA", "MDB", "PODE", "PSDB", "REPUBLICANOS"}
+
+
+def test_a_view_dos_sem_evidencia_nao_conta_voto_que_ja_tem_orientacao_do_proprio_partido(banco, base_votos):
+    _define_orientacao(banco, "2524984-33", "MDB", "Sim")
+    assert "MDB" not in _sem_evidencia(banco)
+
+
+def test_partido_so_da_composicao_de_hoje_com_linha_propria_na_votacao_nao_contradiz_nada(banco, tmp_raw, base_votos, congelar_data):
+    """A guarda e sobre quem o artefato datado NOMEIA. O MDB so esta na lista de hoje: linha propria dele nao e contradicao."""
+    congelar_data(date(2030, 1, 1))
+    df = camara.parse_csv(_ler("camara_orientacoes_amostra.csv"))
+    linha = df.filter(pl.col("siglaBancada") == "Bl UniPpPsd...").with_columns(siglaBancada=pl.lit("MDB"), orientacao=pl.lit("Não"))
+    cid = _gravar(banco, camara.FONTE, camara.recurso_orientacoes(2025), pl.concat([df, linha]))
+    load.carregar_orientacoes(banco, cid)

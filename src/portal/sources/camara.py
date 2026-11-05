@@ -358,18 +358,42 @@ def _unidades_do_nome(nome_do_bloco: str) -> list[str]:
     return [p for item in nome_do_bloco.split(",") for p in item.split()]
 
 
-def abreviacao_casa_com_bloco(bancada: str, nome_do_bloco: str) -> bool:
-    """A abreviacao ("Bl UniPpPsd...") e uma sequencia de PREFIXOS (2 letras ou mais) dos primeiros membros do
-    nome do bloco, na ordem. Conferivel: casa ou nao casa, sem escolher por aproximacao."""
+def _quantidades_de_membros_nomeados(bancada: str, nome_do_bloco: str) -> set[int]:
+    """Para cada leitura possivel da abreviacao, quantos membros (do inicio do nome) ela nomeia."""
     s = _normaliza(bancada.removeprefix("Bl ").removesuffix("..."))
     unidades = [_normaliza(u) for u in _unidades_do_nome(nome_do_bloco)]
 
-    def consome(resto: str, i: int) -> bool:
+    def leituras(resto: str, i: int) -> set[int]:
         if not resto:
-            return i > 0
+            return {i} if i > 0 else set()
         if i >= len(unidades):
-            return False
+            return set()
         u = unidades[i]
-        return any(resto.startswith(u[:n]) and consome(resto[n:], i + 1) for n in range(min(len(u), len(resto)), 1, -1))
+        achadas: set[int] = set()
+        for n in range(min(len(u), len(resto)), 1, -1):
+            if resto.startswith(u[:n]):
+                achadas |= leituras(resto[n:], i + 1)
+        return achadas
 
-    return consome(s, 0)
+    return leituras(s, 0)
+
+
+def abreviacao_casa_com_bloco(bancada: str, nome_do_bloco: str) -> bool:
+    """A abreviacao ("Bl UniPpPsd...") e uma sequencia de PREFIXOS (2 letras ou mais) dos primeiros membros do
+    nome do bloco, na ordem. Conferivel: casa ou nao casa, sem escolher por aproximacao."""
+    return bool(_quantidades_de_membros_nomeados(bancada, nome_do_bloco))
+
+
+def membros_nomeados(bancada: str, nome_do_bloco: str) -> list[str]:
+    """Os membros que a abreviacao NOMEIA (Ruling 100): so eles tem evidencia datada de pertencer ao bloco.
+
+    O arquivo de orientacoes de cada ano e artefato datado, e o prefixo de um partido nele atesta o partido
+    NAQUELE ano. Quem a abreviacao nao nomeia (a "..." esconde o resto) nao tem evidencia: a composicao de
+    `/blocos/{id}/partidos` e de HOJE. A leitura vale para os partidos nomeados, nunca para completar.
+    Mais de uma leitura com quantidades diferentes de membros e ambiguo e falha, em vez de escolher.
+    """
+    quantidades = _quantidades_de_membros_nomeados(bancada, nome_do_bloco)
+    if len(quantidades) != 1:
+        raise ValueError(f"a abreviacao {bancada!r} tem leituras com quantidades diferentes de membros "
+                         f"({sorted(quantidades)}) no bloco {nome_do_bloco!r}: nao escolho")
+    return _unidades_do_nome(nome_do_bloco)[:next(iter(quantidades))]

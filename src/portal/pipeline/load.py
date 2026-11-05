@@ -716,13 +716,24 @@ def _ligar_bancadas_de_bloco(conn, bancadas: list[str], coleta_id: int) -> None:
             "on conflict (bancada) do update set bloco_id = excluded.bloco_id, motivo = excluded.motivo, "
             "coleta_id = excluded.coleta_id",
             (bancada, casam[0] if casam else None, None if casam else conhecida, coleta_id))
+        conn.execute("delete from bancada_bloco_membro where bancada = %s", (bancada,))
+        if casam:
+            # Ruling 100: so os partidos que o nome DESTE ano nomeia (prefixo) tem evidencia datada
+            nome = next(n for b, n in blocos if b == casam[0])
+            nomeados = {camara._normaliza(u) for u in camara.membros_nomeados(bancada, nome)}
+            siglas = [s for (s,) in conn.execute("select sigla from bloco_partido where bloco_id = %s", (casam[0],))
+                      if camara._normaliza(s) in nomeados]
+            if not siglas:
+                raise ValueError(f"a bancada {bancada!r} casa com o bloco {casam[0]} mas nomeia nenhum partido dele")
+            for sigla in siglas:
+                conn.execute("insert into bancada_bloco_membro (bancada, sigla, bloco_id, coleta_id) values (%s, %s, %s, %s)",
+                             (bancada, sigla, casam[0], coleta_id))
 
 
 BLOCO_COM_MEMBRO_DE_LINHA_PROPRIA = """
 select vo.id_externo, ob.bancada, bp.sigla, op.bancada
 from orientacao ob
-join bancada_bloco bb on bb.bancada = ob.bancada and bb.bloco_id is not null
-join bloco_partido bp on bp.bloco_id = bb.bloco_id
+join bancada_bloco_membro bp on bp.bancada = ob.bancada
 join votacao vo on vo.id = ob.votacao_id
 join orientacao op on op.votacao_id = ob.votacao_id and op.bancada <> ob.bancada
  and (coalesce((select a.sigla from partido_apelido a where a.nome = upper(op.bancada)), upper(op.bancada)) = upper(bp.sigla)
