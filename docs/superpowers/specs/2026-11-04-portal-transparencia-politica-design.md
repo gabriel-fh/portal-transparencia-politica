@@ -367,7 +367,8 @@ desempate **na fila de revisão humana**, exibidos ao revisor, não no score aut
 
 | Score | Ação |
 |---|---|
-| maior ou igual a 0,95 | aceite automático |
+| maior ou igual a 0,95 **e data de nascimento confirmada** | aceite automático |
+| maior ou igual a 0,95 **sem** data confirmada | fila de revisão humana |
 | entre 0,70 e 0,95 | fila de revisão humana |
 | menor que 0,70 | rejeição automática |
 
@@ -392,8 +393,12 @@ nascimento em `deputados.csv` contra os 15.606 candidatos a deputado federal de 
 
 Leitura dos resultados:
 
-- Precisão do aceite automático é praticamente 1,0: nenhum aceite ocorreu sem a data de
-  nascimento bater exatamente. O limiar de 0,95 está no lugar certo.
+- Nenhum aceite ocorreu sem a data de nascimento bater exatamente. **Correção posterior:
+  isso era propriedade deste recorte de dados, não garantia do algoritmo.** O recorte de
+  2026 não continha nenhum par de nome civil idêntico com datas diferentes. Dois homônimos
+  perfeitos pontuam 1,0 e seriam aceitos automaticamente, que é o cenário de difamação que
+  o processo existe para impedir. Por isso a confirmação de data passou a ser condição
+  obrigatória do aceite automático, e não apenas um sinal de pontuação.
 - Os 13,6% sem candidato são o comportamento esperado, não falha: são deputados que não
   disputaram deputado federal em 2026, porque concorreram a outro cargo, não se
   recandidataram, ou são suplentes que nunca constaram como candidatos naquele ano. Eles
