@@ -229,15 +229,29 @@ def test_candidatura_chave_natural_inclui_turno(banco):
             banco.execute(ins_nulo, (cid,))
 
 
-def test_mandato_e_filiacao_sao_idempotentes_mesmo_com_inicio_nulo(banco):
+def _pessoa(banco):
     cid = db.registrar_coleta(banco, "x", "y", "u", "p", "ok", 0, None)
     pid = banco.execute(
         "insert into pessoa (nome_civil, coleta_id) values ('A', %s) returning id", (cid,)).fetchone()[0]
+    return pid, cid
+
+
+def test_mandato_repetido_e_recusado_e_inicio_nulo_nem_entra(banco):
+    pid, cid = _pessoa(banco)
     mandato = "insert into mandato (pessoa_id, cargo, inicio, coleta_id) values (%s, 'deputado_federal', %s, %s)"
     banco.execute(mandato, (pid, date(2023, 2, 1), cid))
     with pytest.raises(psycopg.errors.UniqueViolation):
         with banco.transaction():
             banco.execute(mandato, (pid, date(2023, 2, 1), cid))
+    banco.execute(mandato, (pid, date(2027, 2, 1), cid))  # inicio diferente e outro mandato
+    # mandato.inicio e NOT NULL: o NULL nunca chega a chave (nulls not distinct ali e defensivo)
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        with banco.transaction():
+            banco.execute(mandato, (pid, None, cid))
+
+
+def test_filiacao_repetida_e_recusada_mesmo_com_inicio_nulo(banco):
+    pid, cid = _pessoa(banco)
     filiacao = "insert into filiacao (pessoa_id, partido, inicio, coleta_id) values (%s, 'XYZ', %s, %s)"
     banco.execute(filiacao, (pid, None, cid))
     with pytest.raises(psycopg.errors.UniqueViolation):  # NULLS NOT DISTINCT: NULL conta como igual

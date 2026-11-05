@@ -11,7 +11,8 @@ create table mandato (
     fim         date,
     condicao    text,                           -- 'titular' | 'suplente' | 'substituto'
     coleta_id   bigint not null references coleta(id),
-    -- chave natural para cargas idempotentes; NULLS NOT DISTINCT porque o inicio pode faltar
+    -- chave natural para cargas idempotentes. NULLS NOT DISTINCT e defensivo: hoje inicio e NOT NULL,
+    -- entao nenhum NULL pode ocorrer; vale se essa coluna um dia passar a aceitar nulo
     unique nulls not distinct (pessoa_id, cargo, inicio)
 );
 create index mandato_pessoa_ix on mandato (pessoa_id);
