@@ -23,6 +23,8 @@
 - CSV do TSE: encoding `latin-1`, separador `;`. CSV da Câmara: `utf-8-sig`, separador `;`.
 - Limiar de aceite automático de identidade: `>= 0.95`. Rejeição: `< 0.70`. Entre os dois, fila humana.
 - Mensagens de interface para cargo sem o dado dizem que o dado não existe para aquele cargo. Nunca `0`, nunca vazio.
+- O disjuntor do cliente HTTP conta chamadas `obter` que desistiram, não tentativas de rede, e conta só as falhas que indicam fonte insalubre: 429, 5xx, erro de rede e tipo de conteúdo errado. 404 e as outras 4xx que não sejam 429 levantam `FonteIndisponivel` sem contar.
+- Nenhum arquivo versionado contém CPF real, fixture de teste incluída. O repositório será tornado público e o histórico do git vai junto.
 
 ## Review Focus
 
@@ -524,7 +526,14 @@ def test_chave_unica_ano_mais_sq_candidato(conn, tmp_raw, zip_amostra):
 
 - [ ] **Step 2: Montar o zip de amostra**
 
-`tests/fixtures/tse_cand_amostra.zip` com dois CSV, SP e RJ, 200 linhas cada, extraídos do arquivo real de 2026, mais um `leiame.pdf` vazio. Um segundo arquivo, `tse_cand_ragged.zip`, com uma linha propositalmente com campos a mais.
+`tests/fixtures/tse_cand_amostra.zip` com dois CSV, SP e RJ, 200 linhas cada, extraídos do arquivo real de 2026, mais um `leiame.pdf` vazio.
+
+**Obrigatório: a coluna `NR_CPF_CANDIDATO` da fixture recebe valor sintético de formato
+válido, nunca o CPF real.** Todo o resto permanece real, inclusive os nomes. Razão: a seção
+5.4 da spec proíbe armazenar o CPF completo, o repositório será tornado público, e o
+histórico do git vai junto, então um CPF commitado hoje permanece publicado mesmo se
+removido depois. Nenhum teste perde poder: `test_cpf_vem_preenchido` só verifica que o valor
+não é sentinela, e `test_latin1_decodifica_cedilha` depende dos nomes. Um segundo arquivo, `tse_cand_ragged.zip`, com uma linha propositalmente com campos a mais.
 
 - [ ] **Step 3: Rodar e confirmar que falham**
 
