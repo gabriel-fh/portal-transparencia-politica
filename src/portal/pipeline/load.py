@@ -78,7 +78,7 @@ def _sentinela_para_nulo(coluna: str) -> pl.Expr:
 
 
 def carregar_tse_candidatos(conn, coleta_id: int) -> int:
-    """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sq_candidato).
+    """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sg_ue, sq_candidato).
 
     Idempotente; uma recarga com resultado novo atualiza a situacao e a proveniencia. `pessoa_id`
     fica nulo (a resolucao de identidade e outra etapa) e nunca e tocado aqui. Devolve as linhas
@@ -95,6 +95,7 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         turno=_sentinela_para_nulo("NR_TURNO").cast(pl.Int32),
         cargo=_sentinela_para_nulo("DS_CARGO"),
         uf=_sentinela_para_nulo("SG_UF"),
+        sg_ue=_sentinela_para_nulo("SG_UE"),
         # NM_UE e o estado nas eleicoes gerais; so na municipal e um municipio
         municipio=pl.when(pl.col("TP_ABRANGENCIA").str.strip_chars() == "MUNICIPAL")
         .then(_sentinela_para_nulo("NM_UE")),
@@ -110,33 +111,33 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
     if vazias:
         raise ValueError(f"candidatura sem campo obrigatorio: {vazias}")
-    repetidas = df.group_by("ano", "turno", "sq_candidato").len().filter(pl.col("len") > 1)
+    repetidas = df.group_by("ano", "turno", "sg_ue", "sq_candidato").len().filter(pl.col("len") > 1)
     if repetidas.height:
         # medido: em 2012 o SQ colide entre candidatos de municipios diferentes; fundir ou descartar
         # em silencio atribuiria uma candidatura a pessoa errada
         raise ValueError(
-            f"chave (ano, turno, sq_candidato) repetida em {repetidas.height} grupos; "
-            f"exemplo: {repetidas.row(0)[:3]}"
+            f"chave (ano, turno, sg_ue, sq_candidato) repetida em {repetidas.height} grupos; "
+            f"exemplo: {repetidas.row(0)[:4]}"
         )
 
     with conn.transaction():
         conn.execute(
-            "create temp table stage_tse_cand (ano int, turno int, cargo text, uf text, municipio text, "
+            "create temp table stage_tse_cand (ano int, turno int, cargo text, uf text, sg_ue text, municipio text, "
             "partido text, coligacao text, sq_candidato text, situacao_cand text, situacao_turno text, "
             "cpf_hash text, cpf_4 text)"
         )
         with conn.cursor() as c, c.copy(
-            "copy stage_tse_cand (ano, turno, cargo, uf, municipio, partido, coligacao, sq_candidato, "
+            "copy stage_tse_cand (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
             "situacao_cand, situacao_turno, cpf_hash, cpf_4) from stdin"
         ) as copia:
             for registro in df.iter_rows():
                 copia.write_row(registro)
         gravadas = conn.execute(
-            "insert into candidatura (ano, turno, cargo, uf, municipio, partido, coligacao, sq_candidato, "
+            "insert into candidatura (ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, "
             "situacao_cand, situacao_turno, cpf_hash, cpf_4, coleta_id) "
-            "select ano, turno, cargo, uf, municipio, partido, coligacao, sq_candidato, situacao_cand, "
+            "select ano, turno, cargo, uf, sg_ue, municipio, partido, coligacao, sq_candidato, situacao_cand, "
             "situacao_turno, decode(cpf_hash, 'hex'), cpf_4, %s from stage_tse_cand "
-            "on conflict (ano, turno, sq_candidato) do update set cargo = excluded.cargo, "
+            "on conflict (ano, turno, sg_ue, sq_candidato) do update set cargo = excluded.cargo, "
             "uf = excluded.uf, municipio = excluded.municipio, partido = excluded.partido, "
             "coligacao = excluded.coligacao, situacao_cand = excluded.situacao_cand, "
             "situacao_turno = excluded.situacao_turno, "

@@ -26,7 +26,7 @@ TIPO_ZIP = "application/zip"
 SENTINELAS = frozenset({"#NULO#", "#NULO", "-1", "-3", "-4", "#NE#", "#NE"})
 # Colunas lidas pela carga ou pela resolucao de identidade; sem elas o corpo nao e este arquivo.
 COLUNAS_ESPERADAS = frozenset({
-    "ANO_ELEICAO", "NR_TURNO", "TP_ABRANGENCIA", "SG_UF", "NM_UE", "DS_CARGO", "SQ_CANDIDATO",
+    "ANO_ELEICAO", "NR_TURNO", "TP_ABRANGENCIA", "SG_UF", "SG_UE", "NM_UE", "DS_CARGO", "SQ_CANDIDATO",
     "NM_CANDIDATO", "NM_URNA_CANDIDATO", "SG_PARTIDO", "NM_COLIGACAO", "DS_SITUACAO_CANDIDATURA",
     "DS_SIT_TOT_TURNO", "DT_NASCIMENTO", "SG_UF_NASCIMENTO", "CPF_HASH", "CPF_4",
 })

@@ -120,8 +120,8 @@ def test_chave_unica_ano_turno_sq_candidato(banco, tmp_raw, zip_amostra):
     load.carregar_tse_candidatos(banco, cid)
     load.carregar_tse_candidatos(banco, cid)   # idempotente
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 400
-    n = banco.execute("select count(*) from (select ano, turno, sq_candidato from candidatura "
-                      "group by 1,2,3 having count(*)>1) x").fetchone()[0]
+    n = banco.execute("select count(*) from (select ano, turno, sg_ue, sq_candidato from candidatura "
+                      "group by 1,2,3,4 having count(*)>1) x").fetchone()[0]
     assert n == 0
 
 
@@ -136,6 +136,19 @@ def test_mesmo_sq_em_dois_turnos_gera_duas_candidaturas(banco, tmp_raw, zip_amos
     sq = df["SQ_CANDIDATO"][0]
     linhas = banco.execute("select turno from candidatura where sq_candidato = %s order by turno", (sq,)).fetchall()
     assert linhas == [(1,), (2,)]
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 401
+
+
+def test_mesmo_sq_em_unidades_eleitorais_diferentes_nao_se_funde(banco, tmp_raw, zip_amostra):
+    # medido em 2012: municipios diferentes reusam (turno, SQ); sg_ue na chave os mantem separados
+    df = tse.parse_candidatos(zip_amostra)
+    outra = df.head(1).with_columns(SG_UE=pl.lit("99999"), NM_CANDIDATO=pl.lit("OUTRA PESSOA"))
+    cid = _gravar(banco, pl.concat([df, outra]))
+    load.carregar_tse_candidatos(banco, cid)
+    load.carregar_tse_candidatos(banco, cid)
+    sq = df["SQ_CANDIDATO"][0]
+    ues = banco.execute("select sg_ue from candidatura where sq_candidato = %s order by sg_ue", (sq,)).fetchall()
+    assert ues == sorted([(df["SG_UE"][0],), ("99999",)])
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 401
 
 
