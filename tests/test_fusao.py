@@ -11,12 +11,14 @@ repositorio vai ficar publico e o historico do git vai junto.
 from dataclasses import dataclass
 from datetime import date
 
+import polars as pl
 import psycopg
 import pytest
 from psycopg.rows import dict_row
 
 from portal import db
 from portal.pipeline import fusao, identidade
+from portal.sources import tse
 
 # cpf_hash sinteticos: 32 bytes constantes, nao sao hash de CPF nenhum
 CPF_A = b"\xa1" * 32
@@ -365,23 +367,249 @@ def test_nao_funde_dentro_de_pessoa_ja_absorvida(banco, base_deputado_e_senador)
         fusao.executar(banco, b.absorver, terceira, "humano: mesma pessoa")
 
 
-def test_fusao_exige_evidencia_de_cpf_hash_quando_e_o_que_alega(banco, base_dois_homonimos_cpf_diferente):
-    """`executar` nao e uma arma carregada: evidencia alegada e evidencia conferida.
+def test_o_banco_impede_cadeia_mesmo_sem_o_codigo(banco, base_deputado_e_senador):
+    """Ruling 93: quem impede cadeia e o BANCO, e nao so a checagem de `executar`.
 
-    `candidatas` nunca proporia este par, mas `executar` e publica e um id trocado funde dois seres
-    humanos distintos, que e o pior defeito possivel neste projeto.
+    O comentario da 015 dizia que o indice parcial `pessoa_fundida_em_ix` era "o que vale quando o
+    codigo errar". Indice nao unico nao impoe nada: medido, `update pessoa set fundida_em` montava a
+    cadeia `3 -> 2 -> 1` sem uma reclamacao. A 016 troca isso por chave estrangeira composta sobre
+    colunas geradas, e este teste escreve SQL cru, sem passar por `executar`.
+    """
+    b = base_deputado_e_senador
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    terceira = _pessoa(banco, NOME, NASC, "tcu", "tcu-1")
+    # fundir dentro de quem ja foi fundida
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), banco.transaction():
+        banco.execute("update pessoa set fundida_em = %s where id = %s", (b.absorver, terceira))
+    # e o outro lado: quem ja absorveu alguem nao pode passar a ser fundida
+    with pytest.raises(psycopg.errors.ForeignKeyViolation), banco.transaction():
+        banco.execute("update pessoa set fundida_em = %s where id = %s", (terceira, b.manter))
+
+
+def test_o_banco_impede_auto_fusao(banco, base_deputado_e_senador):
+    """Quem pega este caso e o `check (fundida_em is distinct from id)` da 015, nao a chave
+    estrangeira da 016.
+
+    Medido por mutacao: removida a chave estrangeira da 016, este teste continua passando, e o da
+    cadeia cai. As duas cobrem o caso (a chave estrangeira tambem recusa `2 -> 2`), e por isso a
+    assercao e `IntegrityError` e nao a subclasse: o que importa e o banco recusar, e dizer AQUI qual
+    constraint chega primeiro evita que alguem leia este teste como prova da 016.
+    """
+    b = base_deputado_e_senador
+    with pytest.raises(psycopg.errors.IntegrityError), banco.transaction():
+        banco.execute("update pessoa set fundida_em = id where id = %s", (b.absorver,))
+
+
+def test_fusao_registra_a_identidade_de_cada_linha_que_moveu(banco, base_deputado_e_senador):
+    """Ruling 93: contagem nao reverte nada.
+
+    `mandato`, `filiacao` e `pessoa_alias` nao tem coluna que diga de quem a linha veio, entao com
+    so a contagem a reversao de uma fusao errada era impossivel, nao apenas trabalhosa. A 015 vende
+    reversibilidade ("desfazer uma fusao errada e uma correcao de dado, nao uma arqueologia"), e e
+    isto que a torna verdadeira.
+    """
+    b = base_deputado_e_senador
+    mandatos = [i for (i,) in banco.execute(
+        "select id from mandato where pessoa_id = %s order by id", (b.absorver,))]
+    chave_tse = banco.execute(
+        "select id_externo from pessoa_identificador where pessoa_id = %s and sistema = 'tse'",
+        (b.absorver,)).fetchone()[0]
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    with banco.cursor(row_factory=dict_row) as c:
+        c.execute("select movidos from pessoa_fusao where absorvida = %s", (b.absorver,))
+        movidos = c.fetchone()["movidos"]
+    assert movidos["linhas"]["mandato"] == sorted(str(i) for i in mandatos)
+    assert movidos["linhas"]["candidatura"] == [str(b.cand_sen)]
+    assert movidos["linhas"]["pessoa_alias"] == ["MARIA DORES PEREIRA"]
+    assert movidos["linhas"]["filiacao"] == ["PARTIDO X|2005-06-01|"]
+    assert movidos["linhas"]["pessoa_identificador"] == ["senado:sen-1"]
+    # o 'tse' retido e SOBRESCRITO no lugar: sem os valores anteriores ele e irrecuperavel
+    retido = movidos["identificador_tse_retido"]
+    assert len(retido) == 1 and retido[0]["id_externo"] == chave_tse
+    assert retido[0]["candidatura_id_anterior"] == b.cand_sen
+    assert retido[0]["metodo_anterior"] == identidade.METODO_AUTOMATICO
+
+
+@pytest.mark.parametrize("rotulo", ["cpf_hash", "CPF_HASH", "cpf_hash do TSE", "cpf-hash", "humano"])
+def test_o_elo_e_conferido_sempre_qualquer_que_seja_o_rotulo(banco, base_dois_homonimos_cpf_diferente,
+                                                             rotulo):
+    """`evidencia` e ROTULO, nunca controle de fluxo.
+
+    Medido na primeira versao: a conferencia so rodava com a literal `'cpf_hash'`, entao
+    `executar(conn, a, b, "CPF_HASH")` FUNDIA duas pessoas de cpf_hash diferente e gravava
+    `evidencia='CPF_HASH'`, que a auditoria le como prova de CPF. O campo que registra a evidencia
+    nao pode ser o mesmo que decide se ha conferencia: um operador que escreve
+    `"cpf_hash (TSE 2026)"` para ser mais informativo perdia a unica guarda automatica contra fundir
+    dois seres humanos.
     """
     b = base_dois_homonimos_cpf_diferente
+    # a mensagem EXATA, e nao so "cpf_hash": com `match="cpf_hash"` este teste passava pela mensagem
+    # errada (a de digito repetido, que tambem dispara com `comum` vazio), e a mutacao que devolvia
+    # `evidencia` ao controle de fluxo SOBREVIVIA. Guarda diferente, mensagem diferente, teste
+    # diferente, senao duas guardas se mascaram.
+    with pytest.raises(ValueError, match="nao compartilham cpf_hash nenhum"):
+        fusao.executar(banco, b.manter, b.absorver, rotulo)
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+    assert banco.execute("select fundida_em from pessoa where id = %s", (b.absorver,)).fetchone()[0] is None
+
+
+def test_rotulo_livre_e_gravado_como_esta_quando_o_elo_existe(banco, base_deputado_e_senador):
+    """O outro lado: rotulo deixou de controlar o fluxo, mas continua sendo gravado inteiro."""
+    b = base_deputado_e_senador
+    fusao.executar(banco, b.manter, b.absorver, "  cpf_hash (TSE 2026), conferido por gabriel  ")
+    assert banco.execute("select evidencia from pessoa_fusao").fetchone()[0] == \
+        "cpf_hash (TSE 2026), conferido por gabriel"
+
+
+def test_coleta_da_fusao_e_a_do_tse_que_trouxe_o_elo(banco, base_deputado_e_senador):
+    """O valor, nao a existencia: `is not None` passava com o valor errado (forma 1).
+
+    Medido na primeira versao: a chamada estava DEPOIS do laco que move `identidade_decisao`, entao
+    a absorvida ja nao tinha decisao, a consulta nunca achava nada e toda linha caia no fallback.
+    `pessoa_fusao.coleta_id` guardava o `pessoa.coleta_id` da absorvida enquanto o comentario da
+    coluna na 015 prometia a coleta do TSE: docstring falsa em toda linha gravada.
+    """
+    b = base_deputado_e_senador
+    coleta_do_tse = banco.execute("select coleta_id from candidatura where id = %s",
+                                  (b.cand_sen,)).fetchone()[0]
+    coleta_da_pessoa = banco.execute("select coleta_id from pessoa where id = %s",
+                                     (b.absorver,)).fetchone()[0]
+    assert coleta_do_tse != coleta_da_pessoa, "fixture inutil: as duas coletas tem de diferir"
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select coleta_id from pessoa_fusao").fetchone()[0] == coleta_do_tse
+
+
+def test_decisao_morta_nao_serve_de_elo_no_caminho_manual(banco, base_deputado_e_senador):
+    """`_cpf_hashes` so le decisao ATIVA, e no caminho manual ela e a unica guarda.
+
+    `candidatas` nunca proporia o par (ela tambem filtra), mas `executar` e publica e recebe ids a
+    mao. Sem este teste a afirmacao mais forte do docstring de `_cpf_hashes` nao tinha nada que a
+    prendesse: a mutacao que trocava `estado = 'ativa'` por `estado is not null` sobrevivia.
+    """
+    b = base_deputado_e_senador
+    banco.execute("update identidade_decisao set estado = 'perdida' where candidatura_id = %s",
+                  (b.cand_sen,))
+    banco.execute("update candidatura set pessoa_id = null where id = %s", (b.cand_sen,))
+    with pytest.raises(ValueError, match="cpf_hash"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    banco.execute("update identidade_decisao set estado = 'recusada', metodo = 'humano', "
+                  "revisor = 'gabriel', revisado_em = now() where candidatura_id = %s", (b.cand_sen,))
     with pytest.raises(ValueError, match="cpf_hash"):
         fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
     assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
-    assert banco.execute("select fundida_em from pessoa where id = %s", (b.absorver,)).fetchone()[0] is None
 
 
 def test_evidencia_vazia_e_recusada(banco, base_deputado_e_senador):
     b = base_deputado_e_senador
     with pytest.raises(ValueError, match="evidencia"):
         fusao.executar(banco, b.manter, b.absorver, "   ")
+
+
+# --------------------------------------------------------------------------------------------
+# Ruling 91: hash de CPF de preenchimento, e grupo grande
+# --------------------------------------------------------------------------------------------
+
+def _hash_de(cpf: str) -> bytes:
+    """O hash que `tse.proteger_cpf` REALMENTE grava para este numero.
+
+    Passa pelo carregador de verdade em vez de reimplementar o HMAC aqui: a lista de bloqueio so
+    vale se casar com o que a carga escreve, e um teste que recalcula o hash do seu proprio jeito
+    seria tautologia (forma 3) e nao pegaria uma divergencia entre os dois.
+    """
+    df = pl.DataFrame({"NR_CPF_CANDIDATO": [cpf]})
+    return bytes.fromhex(tse.proteger_cpf(df)["CPF_HASH"][0])
+
+
+def test_os_dez_hashes_bloqueados_sao_os_que_a_carga_gravaria(banco):
+    """Lista EXATA, nao heuristica: sao dez, e sao os que `proteger_cpf` produz com o pepper em vigor.
+
+    Sem digito verificador em `proteger_cpf` (medido: `000.000.000-00` e `00000000000` dao o mesmo
+    hash), o hash nao prova que o numero era um CPF. Estes dez nao sao de ninguem.
+    """
+    bloqueados = fusao.hashes_de_preenchimento()
+    assert len(bloqueados) == 10
+    assert _hash_de("00000000000") in bloqueados and _hash_de("99999999999") in bloqueados
+    assert _hash_de("12345678909") not in bloqueados
+
+
+def test_hash_de_preenchimento_segue_o_pepper_em_vigor(banco, monkeypatch):
+    """Calculado por chamada e nao no import: o pepper vem do ambiente e a suite o troca."""
+    com_o_da_suite = fusao.hashes_de_preenchimento()
+    monkeypatch.setenv("PORTAL_CPF_PEPPER", "outro-pepper-de-teste")
+    assert fusao.hashes_de_preenchimento().isdisjoint(com_o_da_suite)
+    monkeypatch.setenv("PORTAL_CPF_PEPPER", "")
+    with pytest.raises(RuntimeError, match="PORTAL_CPF_PEPPER"):
+        fusao.hashes_de_preenchimento()
+
+
+@pytest.fixture
+def base_preenchimento(banco):
+    """Duas pessoas coladas por um CPF de digitos repetidos: nao sao prova de nada."""
+    lixo = _hash_de("00000000000")
+    pid_a = _pessoa(banco, NOME, NASC, "camara", "dep-1")
+    pid_b = _pessoa(banco, "OUTRO SER HUMANO INTEIRO", NASC, "senado", "sen-1")
+    cand_a = _candidatura(banco, NOME, NASC, "90000001", cpf_hash=lixo)
+    cand_b = _candidatura(banco, "OUTRO SER HUMANO INTEIRO", NASC, "90000002", cargo="SENADOR",
+                          cpf_hash=lixo)
+    _ligar(banco, pid_a, cand_a, "camara", "dep-1", chave_tse="2026:1:SP:90000001")
+    _ligar(banco, pid_b, cand_b, "senado", "sen-1", chave_tse="2026:1:SP:90000002")
+    return Par(pid_a, pid_b, cand_a, cand_b)
+
+
+def test_cpf_hash_de_preenchimento_nunca_e_candidata(banco, base_preenchimento):
+    assert fusao.candidatas(banco) == []
+    assert fusao.grupos_grandes(banco) == []
+
+
+def test_cpf_hash_de_preenchimento_tambem_recusa_no_caminho_manual(banco, base_preenchimento):
+    b = base_preenchimento
+    with pytest.raises(ValueError, match="digito repetido"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+
+
+def test_resolver_todas_nao_funde_nada_por_preenchimento(banco, base_preenchimento):
+    r = fusao.resolver_todas(banco)
+    assert (r.fundidas, r.recusadas) == (0, 0)
+    assert banco.execute("select count(*) from pessoa where fundida_em is not null").fetchone()[0] == 0
+
+
+@pytest.fixture
+def base_grupo_de_tres(banco):
+    """Tres pessoas no mesmo cpf_hash. PODE ser o mesmo humano em tres cadastros, ou um preenchedor
+    que passou pelo bloqueio exato colando gente distinta, e distinguir isso nao e calculo."""
+    pid_a = _pessoa(banco, NOME, NASC, "camara", "dep-1")
+    pid_b = _pessoa(banco, NOME, NASC, "senado", "sen-1")
+    pid_c = _pessoa(banco, NOME, NASC, "tcu", "tcu-1")
+    cand_a = _candidatura(banco, NOME, NASC, "90000001")
+    cand_b = _candidatura(banco, NOME, NASC, "90000002", cargo="SENADOR")
+    cand_c = _candidatura(banco, NOME, NASC, "90000003", cargo="PREFEITO", ano=2024)
+    _ligar(banco, pid_a, cand_a, "camara", "dep-1", chave_tse="2026:1:SP:90000001")
+    _ligar(banco, pid_b, cand_b, "senado", "sen-1", chave_tse="2026:1:SP:90000002")
+    _ligar(banco, pid_c, cand_c, "tcu", "tcu-1", chave_tse="2024:1:SP:90000003")
+    return (pid_a, pid_b, pid_c)
+
+
+def test_grupo_de_mais_de_duas_nao_funde_automaticamente(banco, base_grupo_de_tres):
+    assert fusao.candidatas(banco) == []
+    grandes = fusao.grupos_grandes(banco)
+    assert len(grandes) == 1 and grandes[0][1] == sorted(base_grupo_de_tres)
+
+
+def test_grupo_grande_vira_recusa_registrada_com_o_tamanho(banco, base_grupo_de_tres):
+    """Recusa COM REGISTRO, nao exclusao silenciosa: o numero e sinal para humano."""
+    r = fusao.resolver_todas(banco)
+    assert (r.fundidas, r.recusadas) == (0, 1)
+    assert "grupo de 3 pessoas" in r.recusas[0]
+    assert banco.execute("select count(*) from pessoa where fundida_em is not null").fetchone()[0] == 0
+
+
+def test_humano_ainda_pode_fundir_duas_de_um_grupo_de_tres(banco, base_grupo_de_tres):
+    """O teto vale no caminho AUTOMATICO: o humano que escolhe duas das tres esta exercendo
+    justamente o julgamento que o teto existe para pedir."""
+    a, b, _ = base_grupo_de_tres
+    fusao.executar(banco, a, b, "humano: gabriel conferiu os tres cadastros")
+    assert banco.execute("select fundida_em from pessoa where id = %s", (b,)).fetchone()[0] == a
 
 
 # --------------------------------------------------------------------------------------------
@@ -461,6 +689,32 @@ def test_vaga_disputada_pelas_duas_impede_a_fusao_e_nomeia_o_conflito(banco, bas
         assert c.fetchone()[0] is None
 
 
+@pytest.fixture
+def base_mesma_vaga_sem_turno(banco):
+    """A mesma vaga com `turno` NULL nos dois lados, que e a unica forma em que
+    `is not distinct from` carrega peso.
+
+    Com `=` em vez dele, a guarda nao enxerga o par (NULL = NULL e NULL), a fusao segue e morre no
+    indice `nulls not distinct` da 011 como `UniqueViolation` crua, que e exatamente o que o brief
+    proibe. `turno` anulavel existe no schema desde a 004 e a 011 trata disso de proposito.
+    """
+    pid_a = _pessoa(banco, "ANA LUCIA FERREIRA", NASC, "camara", "dep-7")
+    pid_b = _pessoa(banco, "ANA L FERREIRA", NASC, "senado", "sen-7")
+    cand_a = _candidatura(banco, "ANA LUCIA FERREIRA", NASC, "90000007", turno=None)
+    cand_b = _candidatura(banco, "ANA L FERREIRA", NASC, "90000008", turno=None)
+    _ligar(banco, pid_a, cand_a, "camara", "dep-7", chave_tse="2026::SP:90000007")
+    _ligar(banco, pid_b, cand_b, "senado", "sen-7", chave_tse="2026::SP:90000008")
+    return Par(pid_a, pid_b, cand_a, cand_b)
+
+
+def test_vaga_de_turno_nulo_tambem_impede_a_fusao_sem_uniqueviolation(banco, base_mesma_vaga_sem_turno):
+    b = base_mesma_vaga_sem_turno
+    with pytest.raises(ValueError, match="mesma vaga"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+    assert banco.execute("select fundida_em from pessoa where id = %s", (b.absorver,)).fetchone()[0] is None
+
+
 def test_mensagem_da_colisao_de_vaga_nomeia_as_duas_candidaturas_e_a_vaga(banco, base_fusao_mesma_vaga):
     b = base_fusao_mesma_vaga
     with pytest.raises(ValueError) as erro:
@@ -507,6 +761,53 @@ def test_fato_identico_nas_duas_nao_e_apagado_e_e_contado(banco, base_deputado_e
     # nada apagado: as duas linhas continuam existindo
     assert banco.execute("select count(*) from pessoa_alias").fetchone()[0] == 2
     assert banco.execute("select count(*) from filiacao").fetchone()[0] == 2
+    # e identico aqui quer dizer IDENTICO: sem conflito de fim para registrar
+    assert movidos["conflitos"]["filiacao"] == []
+
+
+def test_filiacao_de_mesma_chave_e_fim_diferente_e_conflito_e_nao_duplicata(banco,
+                                                                            base_deputado_e_senador):
+    """Ruling 92: `fim` entra na comparacao, e a divergencia e CONFLITO, nao duplicata.
+
+    Medido antes do conserto: a chave era so `(partido, inicio)`, a linha da absorvida com
+    `fim = 2015-01-31` nao era movida porque a mantida tinha a "mesma" filiacao com `fim` NULL, e a
+    pessoa fundida passava a exibir filiacao partidaria SEM data de fim, com
+    `fusoes_com_fato_na_absorvida()` devolvendo `[]`. Num portal publico essa e a direcao errada:
+    o que fica e mais permanente que a verdade.
+
+    A fusao nao escolhe qual `fim` vale (isso e julgamento): deixa as duas linhas, registra o
+    conflito e o expoe.
+    """
+    b = base_deputado_e_senador
+    banco.execute("update filiacao set fim = %s where pessoa_id = %s", (date(2015, 1, 31), b.absorver))
+    _filiacao(banco, b.manter, "PARTIDO X", date(2005, 6, 1))        # mesma chave, fim NULL
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    with banco.cursor(row_factory=dict_row) as c:
+        c.execute("select movidos from pessoa_fusao where absorvida = %s", (b.absorver,))
+        movidos = c.fetchone()["movidos"]
+    conflito = movidos["conflitos"]["filiacao"]
+    assert len(conflito) == 1
+    assert conflito[0]["partido"] == "PARTIDO X"
+    assert conflito[0]["fim_da_absorvida"] == "2015-01-31" and conflito[0]["fim_da_mantida"] is None
+    # nenhuma das duas foi apagada nem escolhida
+    assert banco.execute("select count(*) from filiacao").fetchone()[0] == 2
+    # e o conflito e VISIVEL de fora, que e o que faltava
+    assert fusao.fusoes_com_fato_na_absorvida(banco) == \
+        [(b.manter, b.absorver, "filiacao (conflito de fim)", 1)]
+
+
+def test_filiacao_de_fim_diferente_com_a_mesma_chave_nao_some_na_contagem(banco,
+                                                                          base_deputado_e_senador):
+    """O conflito fica contado em `nao_movidos`, e a linha identificada em `nao_movidos_linhas`."""
+    b = base_deputado_e_senador
+    banco.execute("update filiacao set fim = %s where pessoa_id = %s", (date(2015, 1, 31), b.absorver))
+    _filiacao(banco, b.manter, "PARTIDO X", date(2005, 6, 1))
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    with banco.cursor(row_factory=dict_row) as c:
+        c.execute("select movidos from pessoa_fusao where absorvida = %s", (b.absorver,))
+        movidos = c.fetchone()["movidos"]
+    assert movidos["filiacao"] == 0 and movidos["nao_movidos"]["filiacao"] == 1
+    assert movidos["nao_movidos_linhas"]["filiacao"] == ["PARTIDO X|2005-06-01|2015-01-31"]
 
 
 # --------------------------------------------------------------------------------------------
