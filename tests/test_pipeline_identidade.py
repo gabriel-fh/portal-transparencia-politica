@@ -159,25 +159,26 @@ def test_cada_aceite_da_base_grande_deixa_uma_linha_de_decisao(base_camara_e_tse
 
 
 def test_decisao_humana_nao_e_sobrescrita(base_camara_e_tse2026):
+    # Teste 3 do plano, com o nome e o invariante originais e o CORPO reescrito: ele media
+    # `pessoa_identificador`, que desde o Ruling 69 nao e onde o fato mora, e por isso nao caia na
+    # mutacao de imutabilidade humana. A linha de decisao inteira e comparada antes e depois, entao
+    # metodo, estado, confianca, revisor e os dois instantes entram na assercao.
     conn = base_camara_e_tse2026
     identidade.resolver(conn, "camara", 2026)
     fila_id, id_externo, cand = conn.execute(
         "select id, id_externo, candidatura_id from fila_identidade order by id limit 1").fetchone()
     identidade.aprovar(conn, fila_id=fila_id, candidatura_id=cand, revisor="gabriel")
+    linha = ("select pessoa_id, metodo, estado, confianca, score, revisor, revisado_em, estado_em "
+             "from identidade_decisao where id_externo = %s and candidatura_id = %s")
+    antes = conn.execute(linha, (id_externo, cand)).fetchone()
+    assert (antes[1], antes[2], antes[5]) == ("humano", "ativa", "gabriel")
     identidade.resolver(conn, "camara", 2026)   # roda de novo
-    with conn.cursor() as c:
-        c.execute("select candidatura_id, revisor from pessoa_identificador where revisor is not null")
-        assert c.fetchall() == [(cand, "gabriel")]
-        c.execute("select estado, revisor from fila_identidade where id = %s", (fila_id,))
-        assert c.fetchone() == ("aprovado", "gabriel")
-
-
-def test_uma_pessoa_nao_tem_dois_identificadores_do_mesmo_sistema(base_camara_e_tse2026):
-    identidade.resolver(base_camara_e_tse2026, "camara", 2026)
-    with base_camara_e_tse2026.cursor() as c:
-        c.execute("""select count(*) from (select pessoa_id, sistema from pessoa_identificador
-                     group by 1,2 having count(*) > 1) x""")
-        assert c.fetchone()[0] == 0
+    assert conn.execute(linha, (id_externo, cand)).fetchone() == antes
+    assert conn.execute("select estado, revisor from fila_identidade where id = %s",
+                        (fila_id,)).fetchone() == ("aprovado", "gabriel")
+    assert conn.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == antes[0]
+    assert conn.execute("select candidatura_id, revisor from pessoa_identificador "
+                        "where revisor is not null").fetchall() == [(cand, "gabriel")]
 
 
 # ------------------------------------------------------------------ o portao da data de nascimento
@@ -403,6 +404,56 @@ def test_reprovar_fecha_o_par_e_ele_nao_volta_para_a_fila(banco):
     assert banco.execute("select revisor from fila_identidade").fetchone()[0] == "gabriel"
 
 
+def test_reprovar_grava_decisao_recusada_e_a_recusa_sobrevive_a_perda_do_item(banco):
+    """Ruling 82: recusa e decisao, e a mais importante delas.
+
+    Medido: `reprovar` escrevia so o estado do item, e o proprio desenho autoriza apagar item. Sem a
+    linha de decisao, apagado o item e corrigida a data no TSE, a rodada seguinte dava
+    `Resumo(aceites=1)` e PUBLICAVA o par que um humano havia recusado explicitamente.
+    """
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    cand = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 5, 5), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    (fila_id,) = banco.execute("select id from fila_identidade").fetchone()
+    identidade.reprovar(banco, fila_id=fila_id, revisor="gabriel")
+    decisao = banco.execute(
+        "select pessoa_id, metodo, estado, confianca, score, revisor, revisado_em is not null, "
+        "estado_em is not null, coleta_id, coleta_registro_id from identidade_decisao").fetchone()
+    assert decisao[:3] == (pid, "humano", "recusada")
+    assert float(decisao[3]) == 0.0   # confianca 0 e o que o humano afirmou: nao sao a mesma pessoa
+    assert float(decisao[4]) >= 0.95 and decisao[5:8] == ("gabriel", True, True)
+    assert decisao[8] == banco.execute("select coleta_id from candidatura where id = %s",
+                                       (cand,)).fetchone()[0]
+    assert decisao[9] == banco.execute("select coleta_id from pessoa_identificador where sistema = 'camara'"
+                                       ).fetchone()[0]
+    # o item e artefato operacional: apagado ele, e com a data corrigida, a recusa tem de valer
+    banco.execute("delete from fila_identidade where id = %s", (fila_id,))
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 1, 1), cand))
+    r = identidade.resolver(banco, "camara", 2026)
+    assert (r.aceites, r.fila, r.itens_de_fila) == (0, 0, 0)
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] is None
+    assert banco.execute("select estado, revisor from identidade_decisao").fetchone() == ("recusada", "gabriel")
+    assert _ids_tse(banco) == [] and _fila(banco) == []
+
+
+def test_par_recusado_e_imutavel_para_o_algoritmo(banco):
+    # `recusada` e imutavel como `humano/ativa`: nem reproposto, nem reavaliado, nem sobrescrito
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    cand = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 5, 5), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    (fila_id,) = banco.execute("select id from fila_identidade").fetchone()
+    identidade.reprovar(banco, fila_id=fila_id, revisor="gabriel")
+    banco.execute("delete from fila_identidade where id = %s", (fila_id,))
+    antes = _decisoes(banco)
+    for _ in range(3):
+        r = identidade.resolver(banco, "camara", 2026)
+        assert (r.aceites, r.fila, r.rejeicoes, r.itens_de_fila) == (0, 0, 0, 0)
+        assert _decisoes(banco) == antes
+        assert _fila(banco) == []
+    # sem par porque o humano recusou: o balde proprio, mesmo sem o item que o dizia
+    assert (r.reprovados, r.sem_candidato, r.ja_decididos) == (1, 0, 0)
+
+
 def test_decisao_so_vale_para_item_pendente_e_existente(banco):
     _, cand, fila_id = _homonimo_na_fila(banco)
     identidade.aprovar(banco, fila_id=fila_id, candidatura_id=cand, revisor="gabriel")
@@ -505,6 +556,62 @@ def test_aceite_que_perdeu_a_data_e_rebaixado_libera_a_ligacao_e_nao_reatribui(b
     r3 = identidade.resolver(banco, "camara", 2026)
     assert (r3.aceites, r3.fila) == (0, 2)
     assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] is None
+
+
+def test_aceite_de_segunda_eleicao_que_perdeu_a_data_nao_passa_para_outra_pessoa(banco):
+    """Ruling 81: a guarda de candidatura ocupada e a DECISAO, nao o identificador.
+
+    O recorte que escondeu o defeito: o teste da primeira eleicao passava porque o identificador 'tse'
+    da chave era de P. Da SEGUNDA eleicao em diante nao ha identificador novo (uma pessoa, um
+    identificador 'tse'), entao nao havia nada para `dono_da_chave` barrar, e o Ruling 78 tinha tirado
+    a outra guarda, a ligacao. Medido em tres rodadas, uma conexao, sem concorrencia: a candidatura
+    passava de um ser humano para outro em silencio, com as duas consultas de auditoria do modulo
+    verdes. Para um deputado reeleito, este e o caso COMUM.
+    """
+    p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c22 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "A1", ano=2022)
+    c26 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "B1", ano=2026)
+    assert identidade.resolver(banco, "camara", 2022).aceites == 1
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    assert _ids_tse(banco) == [("2022:1:SP:A1", p, "nome_nascimento", None, c22)]   # nenhum de 2026
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c26))
+    q = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "200")
+    r2 = identidade.resolver(banco, "camara", 2026)
+    assert (r2.aceites, r2.fila) == (0, 2)
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c26,)).fetchone()[0] is None
+    # terceira rodada: a vaga esta livre e Q casa exato. Quem barra e a decisao `perdida` de P
+    r3 = identidade.resolver(banco, "camara", 2026)
+    assert (r3.aceites, r3.fila) == (0, 2)
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c26,)).fetchone()[0] is None
+    assert _ids_tse(banco) == [("2022:1:SP:A1", p, "nome_nascimento", None, c22)]
+    assert sorted(banco.execute(
+        "select d.id_externo, d.estado from identidade_decisao d where d.candidatura_id = %s",
+        (c26,)).fetchall()) == [("100", "perdida")]
+    assert "ja atribuida a outra pessoa" in banco.execute(
+        "select motivo from fila_identidade where id_externo = '200'").fetchone()[0]
+    assert q != p and identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_item_do_par_rebaixado_de_segunda_eleicao_continua_aprovavel(banco):
+    # achado 2 do revisor: depois da tomada silenciosa, o item do par original ficava sem saida
+    # (`aprovar` dava "ja pertence a outra pessoa"). Sem a tomada, o caminho humano segue aberto
+    p = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "A1", ano=2022)
+    c26 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "B1", ano=2026)
+    identidade.resolver(banco, "camara", 2022)
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c26))
+    _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 6, 6), "200")
+    identidade.resolver(banco, "camara", 2026)
+    identidade.resolver(banco, "camara", 2026)
+    item = banco.execute("select id from fila_identidade where id_externo = '100' "
+                         "and candidatura_id = %s", (c26,)).fetchone()[0]
+    identidade.aprovar(banco, fila_id=item, candidatura_id=c26, revisor="gabriel")
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c26,)).fetchone()[0] == p
+    assert banco.execute("select metodo, estado, revisor from identidade_decisao "
+                         "where id_externo = '100' and candidatura_id = %s",
+                         (c26,)).fetchone() == ("humano", "ativa", "gabriel")
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
 
 
 def test_rebaixamento_libera_a_vaga_e_a_rodada_seguinte_nao_quebra(banco):
@@ -1194,6 +1301,9 @@ def test_identificador_distingue_turno_e_unidade_eleitoral(banco):
 
 
 def test_indice_do_banco_impede_dois_identificadores_do_mesmo_sistema_por_pessoa(banco):
+    # Absorveu `test_uma_pessoa_nao_tem_dois_identificadores_do_mesmo_sistema` (teste 4 do plano),
+    # apagado nesta rodada: ele fazia `group by having count(*) > 1` sobre o que o indice da 009 torna
+    # impossivel, entao nao podia falhar, e este cobre as duas pontas do indice (recusa e permissao).
     pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     cid = _coleta(banco)
     ins = ("insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, coleta_id) "
