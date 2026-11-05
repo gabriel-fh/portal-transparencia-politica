@@ -534,10 +534,9 @@ def test_rebaixamento_libera_a_vaga_e_a_rodada_seguinte_nao_quebra(banco):
     assert dict(banco.execute("select id, pessoa_id from candidatura order by id").fetchall()) == {
         c1: None, c2: p}
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []
-    # ACHADO anterior a esta rodada e independente do Ruling 78 (medido igual no codigo da rodada 4):
-    # o item que o rebaixamento abre vive UMA rodada. Na seguinte a decisao ja esta `perdida`, o par
-    # nao entra em `perdidos`, e a poda o apaga. Registrado aqui como e, e relatado para ruling.
-    assert (r3.itens_de_fila, _fila(banco)) == (0, [])
+    # Ruling 80: o item que o rebaixamento abriu continua la na rodada seguinte, com o mesmo id
+    assert r3.itens_de_fila == 1
+    assert [(f[2], f[3], f[5]) for f in _fila(banco)] == [("100", c1, "pendente")]
 
 
 def test_item_de_fila_volta_a_ser_aprovavel_depois_do_rebaixamento(banco):
@@ -661,17 +660,72 @@ def test_aceite_perdido_sem_par_ainda_abre_item_na_fila(banco):
     assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "perdida"
 
 
-def test_aceite_perdido_e_recuperado_quando_a_data_volta(banco):
+def test_item_de_par_rebaixado_fica_na_fila_ate_um_humano_decidir(banco):
+    """Ruling 80: a fila e a lista de trabalho de quem revisa, nao o que o algoritmo propoe agora.
+
+    Medido antes deste ruling: o item que o rebaixamento abria vivia UMA rodada. Na seguinte a decisao
+    ja estava `perdida`, o par nao entrava em `perdidos`, e a poda o apagava, entao o trabalho saia da
+    tela sem ninguem ter decidido nada. Aceite rebaixado e caso que precisa de humano: alguem teve uma
+    candidatura atribuida, a evidencia morreu, e decidir se continua sendo a mesma pessoa e julgamento.
+
+    SE ESTE TESTE CAIR porque alguem decidiu que a fila e so o que o algoritmo propoe agora, leia o
+    Ruling 80 antes de mudar o teste: a politica e a persistencia, e a poda nao pode apagar item de
+    par com decisao `perdida`.
+    """
     _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
     c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
     identidade.resolver(banco, "camara", 2026)
-    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1985, 1, 1), c1))
+    r2 = identidade.resolver(banco, "camara", 2026)
+    (item,) = _fila(banco)
+    assert (r2.fila, r2.itens_de_fila, item[5]) == (1, 1, "pendente")
+    # tres rodadas depois, o item continua la, com o mesmo id e o mesmo motivo
+    for _ in range(3):
+        r = identidade.resolver(banco, "camara", 2026)
+        assert r.itens_de_fila == 1
+        assert _fila(banco) == [item]
+    assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "perdida"
+
+
+@pytest.mark.parametrize("decidir, estado_final", [("aprovar", "aprovado"), ("reprovar", "reprovado")])
+def test_humano_fecha_o_item_do_par_rebaixado_e_ele_nao_volta(banco, decidir, estado_final):
+    # a primeira das duas saidas do Ruling 80: o humano decide, nas duas pontas
+    pid = _pessoa(banco, "ANTONIO BORGES NETO", date(1965, 4, 4), "100")
+    cand = _candidatura(banco, "ANTONIO BORGES NETO", date(1965, 4, 4), "S1")
+    assert identidade.resolver(banco, "camara", 2026).aceites == 1
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1965, 9, 9), cand))
     identidade.resolver(banco, "camara", 2026)
+    (item,) = banco.execute("select id from fila_identidade").fetchone()
+    if decidir == "aprovar":
+        identidade.aprovar(banco, fila_id=item, candidatura_id=cand, revisor="gabriel")
+    else:
+        identidade.reprovar(banco, fila_id=item, revisor="gabriel")
+    for _ in range(2):
+        r = identidade.resolver(banco, "camara", 2026)
+        assert _fila(banco)[0][5] == estado_final   # decidido fica decidido, e a poda nao o toca
+        assert r.itens_de_fila == 0                 # e nao ha mais par esperando humano
+    # aprovado: a decisao humana e a evidencia viva, e a ligacao e dela; reprovado: ninguem publica
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (cand,)).fetchone()[0] == (
+        pid if decidir == "aprovar" else None)
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_aceite_perdido_e_recuperado_quando_a_data_volta(banco):
+    # a segunda saida do Ruling 80: a reativacao fecha o item sozinha. Sem ela, o item protegido por
+    # `perdida` ficaria na fila para sempre, mesmo com a evidencia de volta
+    pid = _pessoa(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "100")
+    c1 = _candidatura(banco, "JOSE CARLOS DA SILVA", date(1970, 1, 1), "S1")
+    identidade.resolver(banco, "camara", 2026)
+    banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 6, 6), c1))
+    assert identidade.resolver(banco, "camara", 2026).itens_de_fila == 1
     banco.execute("update candidatura set nascimento = %s where id = %s", (date(1970, 1, 1), c1))
     r = identidade.resolver(banco, "camara", 2026)
-    assert (r.aceites, r.fila) == (1, 0) and _fila(banco) == []
+    assert (r.aceites, r.fila, r.itens_de_fila) == (1, 0, 0) and _fila(banco) == []
     assert banco.execute("select estado from identidade_decisao").fetchone()[0] == "ativa"
     assert _ids_tse(banco)[0][2] == "nome_nascimento"
+    assert banco.execute("select pessoa_id from candidatura where id = %s", (c1,)).fetchone()[0] == pid
+    # e nao volta na rodada seguinte
+    assert identidade.resolver(banco, "camara", 2026) == r
 
 
 def test_decisao_humana_de_2022_nao_congela_a_reavaliacao_do_par_de_2026(banco):
