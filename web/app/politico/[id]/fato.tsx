@@ -1,0 +1,188 @@
+import type { Fato } from "@/lib/queries";
+import { cargo } from "@/lib/texto";
+
+// Um fato da linha do tempo. DUAS invariantes, e as duas sao de requisito:
+//
+// 1. todo fato traz UM link para a `coleta.url` que o prova. Fato sem link nao vai para a tela, e
+//    isso nao e decoracao: e o que separa este portal de um agregador que se tem de acreditar;
+// 2. campo que a FONTE nao publicou aparece cinza, dizendo o que a fonte fez, nunca como se fosse
+//    ausencia da pessoa.
+
+function Fonte({ f }: { f: Fato }) {
+  return (
+    <a className="fonte" data-testid="fonte" href={f.fonte_url} target="_blank" rel="noreferrer">
+      fonte: cópia de {f.fonte_em} UTC
+    </a>
+  );
+}
+
+function Voto({ d }: { d: Fato["dados"] }) {
+  const orientacao = d.orientacao as string | null;
+  const bancada = d.bancada as string | null;
+  const origem = d.origem as string | null;
+  const dono =
+    origem === "federacao" ? `da federação ${bancada}`
+    : origem === "bloco" ? `do bloco ${bancada}`
+    : `do ${bancada}`;
+  return (
+    <div data-testid="voto">
+      <p className="titulo">{(d.descricao as string) || "Votação sem descrição na fonte"}</p>
+      <p className="par">
+        <span data-testid="voto-parlamentar">
+          <span className="rotulo">Votou: </span>
+          <strong>{d.voto as string}</strong>
+          {d.partido ? `, pelo ${d.partido}${d.uf ? `-${d.uf}` : ""}` : ""}
+        </span>
+      </p>
+      <p className="par">
+        {/* Votacao em que a bancada nao orientou mostra a frase, e nao um espaco em branco: vazio
+            o leitor le como falha nossa, e a fonte nao falhou, ela nao orientou. */}
+        <span data-testid="orientacao-bancada">
+          {orientacao
+            ? <><span className="rotulo">Orientação {dono}: </span><strong>{orientacao}</strong></>
+            : "A bancada não orientou nesta votação."}
+        </span>
+      </p>
+      <p className="nota">
+        {(d.orgao as string) ?? "órgão não informado"}, {d.casa === "senado" ? "Senado" : "Câmara"}.{" "}
+        {d.aprovacao === null
+          ? "A fonte não diz se foi aprovada."
+          : d.aprovacao ? "Aprovada." : "Rejeitada."}
+      </p>
+    </div>
+  );
+}
+
+function Presenca({ d }: { d: Fato["dados"] }) {
+  return (
+    <>
+      <p className="titulo">Presença registrada em {d.tipo_evento as string}</p>
+      <p className="nota">
+        {(d.descricao as string) || "sem descrição na fonte"}
+        {d.local ? ` (${d.local})` : ""}.{" "}
+        {d.deliberativo ? "Tipo que admite deliberação." : "Tipo que não delibera."}
+      </p>
+    </>
+  );
+}
+
+function Autoria({ d }: { d: Fato["dados"] }) {
+  const numero = d.numero ? ` ${d.numero}` : "";
+  const ano = d.ano ? `/${d.ano}` : "";
+  return (
+    <>
+      <p className="titulo">{d.sigla_tipo as string}{numero}{ano}</p>
+      <p className="par">{(d.ementa as string) || "sem ementa na fonte"}</p>
+      <p className="par">
+        {/* Regra medida: o rotulo escolhido por posicao estava errado em 27% dos casos (39 de 143
+            grupos), porque a fonte lista a mesma pessoa como Senador(a) e como Deputado(a) na mesma
+            proposicao. O NOME da pessoa e desta pagina; o CARGO so aparece quando o mandato na data
+            confirma, e quando nao confirma o rotulo da fonte NAO e mostrado nem como suspeita. */}
+        {d.rotulo_verificado === true ? (
+          <>
+            <span className="rotulo">Autoria como </span>
+            <strong>{d.tipo_autor as string}</strong>
+            <span className="rotulo">, cargo conferido com o mandato na data.</span>
+          </>
+        ) : (
+          <span className="cinza">
+            cargo não verificado: o mandato carregado nesta data não confirma o rótulo que a fonte
+            publica, então o portal mostra só o nome
+          </span>
+        )}
+        {d.proponente ? " Proponente." : " Coautoria."}
+      </p>
+    </>
+  );
+}
+
+function Mandato({ d, sexo }: { d: Fato["dados"]; sexo: string | null }) {
+  const onde = [d.municipio, d.uf].filter(Boolean).join(", ");
+  return (
+    <>
+      <p className="titulo">
+        {cargo(d.cargo as string, sexo)}
+        {onde ? ` por ${onde}` : ""}
+      </p>
+      <p className="par">
+        {d.partido ? `${d.partido}. ` : ""}
+        {d.condicao ? `${String(d.condicao)[0].toUpperCase()}${String(d.condicao).slice(1)}. ` : ""}
+        {d.fim ? `Até ${d.fim}.` : "Sem data de fim publicada."}
+        {d.legislatura ? ` Legislatura de início: ${d.legislatura}.` : ""}
+      </p>
+      {/* O mandato de 8 anos atravessa duas legislaturas, e a coluna guarda so a de inicio: por
+          isso a linha diz "legislatura de inicio" e nunca filtra por ela. */}
+      {Number(d.exercicios) > 0 && (
+        <p className="nota">
+          {d.exercicios} janela(s) de exercício publicadas pela fonte dentro deste mandato.
+        </p>
+      )}
+    </>
+  );
+}
+
+function Candidatura({ d, sexo }: { d: Fato["dados"]; sexo: string | null }) {
+  const onde = [d.municipio, d.uf].filter(Boolean).join(", ");
+  return (
+    <>
+      <p className="titulo">
+        Candidatura em {d.ano as number}
+        {Number(d.turno) > 1 ? `, ${d.turno}º turno` : ""}: {cargo(d.cargo as string, sexo)}
+        {onde ? ` por ${onde}` : ""}
+      </p>
+      <p className="par">
+        {d.partido ? `${d.partido}. ` : ""}
+        {d.coligacao ? `Coligação: ${d.coligacao}. ` : ""}
+        Resultado publicado pela fonte: {(d.situacao_turno as string) ?? "não publicado"}.
+      </p>
+      <p className="par">
+        {d.situacao_cand ? (
+          <>Situação da candidatura: {d.situacao_cand as string}.</>
+        ) : (
+          // Medido: `situacao_cand` vem com a sentinela `#NE` em 100% das linhas de 2026, e e o
+          // campo que detectaria candidatura indeferida. A fonte suprimiu, e o cinza diz isso.
+          <span className="cinza">
+            situação da candidatura: não foi possível consultar, a fonte não publicou este campo
+            nesta eleição
+          </span>
+        )}
+      </p>
+      {!d.tem_cpf && (
+        // Medido: o TSE suprimiu o CPF em 100% das 463.914 linhas de 2024, a eleicao dos vereadores
+        // e prefeitos atuais. Sem CPF o cruzamento com antecedentes nao roda, e isso e da fonte.
+        <p className="par">
+          <span className="cinza">
+            cruzamento por CPF: não foi possível consultar, a fonte não publicou o CPF nesta eleição
+          </span>
+        </p>
+      )}
+      {!d.tem_nascimento && (
+        <p className="nota">
+          A fonte não publicou data de nascimento nesta candidatura, e sem ela a resolução de
+          identidade não a indexa: ela não casa automaticamente com registros de outros sistemas.
+        </p>
+      )}
+      <p className="nota">
+        A fonte publica o ano, e não o dia: por isso este fato fica no fim da linha do tempo.
+      </p>
+    </>
+  );
+}
+
+export default function ItemDoFato({ f, sexo }: { f: Fato; sexo: string | null }) {
+  return (
+    <li className="fato" data-testid="fato" data-tipo={f.tipo}>
+      <div className="quando">
+        {f.data ?? (f.ordem_ano !== null ? `${f.ordem_ano}` : "data não publicada")}
+      </div>
+      <div className="corpo">
+        {f.tipo === "voto" && <Voto d={f.dados} />}
+        {f.tipo === "presenca" && <Presenca d={f.dados} />}
+        {f.tipo === "autoria" && <Autoria d={f.dados} />}
+        {f.tipo === "mandato" && <Mandato d={f.dados} sexo={sexo} />}
+        {f.tipo === "candidatura" && <Candidatura d={f.dados} sexo={sexo} />}
+        <Fonte f={f} />
+      </div>
+    </li>
+  );
+}
