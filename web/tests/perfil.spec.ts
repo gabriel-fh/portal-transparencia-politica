@@ -41,6 +41,19 @@ test("a pagina do deputado tem fatos (o laco acima nao pode passar vazio)", asyn
   expect(await page.getByTestId("voto").count()).toBeGreaterThanOrEqual(4);
 });
 
+// O brief pede a linha do tempo "ordenada por data desconhecida ao final". Candidatura e o caso: a
+// fonte publica o ANO e nao o dia, e inventar o dia seria publicar numero que a fonte nao da.
+test("fato sem dia publicado fica no fim da linha do tempo", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  const tipos = await page.getByTestId("linha-do-tempo").getByTestId("fato")
+    .evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.tipo ?? ""));
+  expect(tipos).toContain("candidatura");
+  expect(tipos.filter((t) => t !== "candidatura").length).toBeGreaterThan(0);
+  const primeiraSemDia = tipos.indexOf("candidatura");
+  const ultimaComDia = tipos.map((t, i) => (t === "candidatura" ? -1 : i)).reduce((a, b) => Math.max(a, b), -1);
+  expect(primeiraSemDia).toBeGreaterThan(ultimaComDia);
+});
+
 // Votacao em que a bancada nao orientou nao some da linha do tempo, e a tela diz o que houve em
 // vez de deixar a coluna vazia: vazio o leitor le como falha nossa, e a fonte nao falhou.
 test("votacao sem orientacao aparece, dizendo que nao houve orientacao", async ({ page }) => {

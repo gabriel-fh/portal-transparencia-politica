@@ -274,7 +274,7 @@ export default async function Perfil({
             votação presidida não contam como voto contra, e essa comparação é do leitor, não do
             portal.
           </p>
-          <ul className="lista">
+          <ul className="lista" data-testid="linha-do-tempo">
             {fatos.map((f, i) => (
               <ItemDoFato key={`${f.tipo}-${i}`} f={f} sexo={p.sexo} />
             ))}
