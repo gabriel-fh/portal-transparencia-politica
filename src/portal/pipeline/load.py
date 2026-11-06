@@ -927,13 +927,21 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
             votos.append((r["id_externo"], str(v["codigoParlamentar"]), sigla,
                           v.get("siglaPartidoParlamentar"), v.get("siglaUFParlamentar")))
     # A descricao diz COMO OBTER, e agora pode: quem vota e nao esta na lista em exercicio e o
-    # ex-senador do Ruling 95, e a porta que o traz (`collect --senado-legislatura N`) passou a
-    # existir nesta rodada. Antes dela a mensagem nomeava os codigos e nao tinha conselho possivel.
+    # ex-senador do Ruling 95, e a porta que o traz passou a existir. Antes dela a mensagem nomeava
+    # os codigos e nao tinha conselho possivel.
+    #
+    # SAO DOIS PASSOS, e medi isso executando o conselho: `--senado-legislatura` traz a PESSOA, e a
+    # carga passa a reprovar na pos-condicao seguinte ("sem mandato de senador ativo na data"),
+    # porque o mandato do ex-senador vem de `mandatos_{codigo}`, que e recurso DEPENDENTE (o nome
+    # dele precisa do codigo, e o codigo so esta no banco depois do primeiro passo). Conselho de um
+    # passo so trocaria uma parede por outra, que e o defeito que esta tarefa ja pagou tres vezes.
     pessoas = _pessoas_por_sistema(
         conn, "senado", sorted({v[1] for v in votos}),
-        "voto de senador (quem votou e nao esta em exercicio e o ex-senador do Ruling 95; obtenha "
-        "com `portal collect --senado-legislatura N` a legislatura da votacao e rode `portal load` "
-        "de novo)")
+        "voto de senador (quem votou e nao esta em exercicio e o ex-senador do Ruling 95, e ele "
+        "precisa de DOIS passos, nesta ordem: `portal collect --senado-legislatura N` com a "
+        "legislatura da votacao e `portal load` criam a pessoa; so entao `portal collect "
+        "--dependentes` e `portal load` de novo trazem o mandato dele, sem o qual a pos-condicao do "
+        "voto reprova)")
 
     with conn.transaction():
         conn.execute("update coleta set descartados = %s where id = %s", (ausencias, coleta_id))
