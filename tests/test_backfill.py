@@ -611,6 +611,37 @@ def test_unidade_nova_em_etapa_concluida_e_coletada_e_as_antigas_nao(banco, tmp_
     assert len(cliente.chamadas) == 3              # nenhuma chamada nova
 
 
+def test_as_listas_de_blocos_e_legislaturas_que_crescem_voltam_a_ser_pendentes(banco, tmp_raw, monkeypatch):
+    """Os outros dois casos do achado 3, pelo registro REAL `unidades_da_base`.
+
+    Aqui nao existe instrucao impressa para executar, e e por isso que a prova tem esta forma: o
+    conjunto de `blocos` vem de `camara.BLOCOS_COM_RECURSO` e o de `camara_legislaturas` de
+    `LEGISLATURAS_MEDIDAS`, duas CONSTANTES. O gatilho e mais lento que o do Senado (precisa de uma
+    tarefa futura crescer a lista) e o efeito e o mesmo: a etapa esta marcada concluida e o item novo
+    nunca e coletado, em silencio. Na base real as duas estao `concluida`.
+
+    O que isto mede: depois de as duas listas crescerem, e `_sem_copia_valida` que devolve so a
+    unidade nova, e e por isso que a etapa concluida volta a rodar apenas para ela.
+    """
+    monkeypatch.setattr(camara, "BLOCOS_COM_RECURSO", {1})
+    monkeypatch.setattr(backfill, "LEGISLATURAS_MEDIDAS", (57,))
+    etapas = {e.nome: e for e in backfill.unidades_da_base()}
+    for nome in ("blocos", "camara_legislaturas"):
+        for unidade in etapas[nome].unidades:
+            raw.gravar(banco, unidade.fonte, unidade.recurso, unidade.url,
+                       pl.DataFrame({"a": ["1"]}))
+        assert backfill._sem_copia_valida(banco, etapas[nome].unidades) == []
+
+    monkeypatch.setattr(camara, "BLOCOS_COM_RECURSO", {1, 2})
+    monkeypatch.setattr(backfill, "LEGISLATURAS_MEDIDAS", (56, 57))
+    crescidas = {e.nome: e for e in backfill.unidades_da_base()}
+    assert [u.recurso for u in backfill._sem_copia_valida(banco, crescidas["blocos"].unidades)] == [
+        camara.recurso_bloco(2)]
+    assert [u.recurso for u in backfill._sem_copia_valida(
+        banco, crescidas["camara_legislaturas"].unidades)] == [
+        camara.recurso_deputados_legislatura(56)]
+
+
 def test_unidade_que_falhou_continua_pendente_mesmo_com_a_etapa_marcada_concluida(banco, tmp_raw):
     """Linha de `erro` nao e copia valida: a unidade que caiu segue pendente.
 
