@@ -267,6 +267,21 @@ def recurso_votacoes(inicio, fim) -> str:
     return f"{RECURSO_VOTACOES_PREFIXO}{inicio:%Y%m%d}_{fim:%Y%m%d}"
 
 
+def exigir_janela_de_votacao(inicio, fim) -> None:
+    """Recusa janela invertida ou maior que 1 ano, que e o limite MEDIDO da fonte (400).
+
+    Existe como funcao propria, e nao so dentro de `coletar_votacoes`, porque quem monta a unidade do
+    backfill precisa da MESMA regra antes de a unidade existir: unidade que nao pode ser coletada
+    gravaria linha `coleta` com `status='erro'` dizendo que a fonte caiu quando a fonte nunca foi
+    chamada, e erro que nao e erro de fonte estraga o relatorio do `freshness`. Duas definicoes da
+    regra divergiriam em silencio; esta e a unica.
+    """
+    if inicio > fim:
+        raise ValueError(f"intervalo invertido: {inicio} depois de {fim}")
+    if fim > _um_ano_depois(inicio):
+        raise ValueError(f"intervalo de {inicio} a {fim} passa de 1 ano: a fonte recusa com 400")
+
+
 def parse_votacoes(payload: bytes) -> pl.DataFrame:
     """Um registro por votacao; `votos` e `informeLegislativo` ficam como texto JSON (nada e descartado)."""
     itens = json.loads(payload)
@@ -302,10 +317,7 @@ def coletar_votacoes(conn, cliente: Cliente, inicio, fim, *, minimo_linhas: int 
     corpo vazio por defeito, e `coleta` com `ok` tem de significar copia valida. Quem coleta recesso
     de proposito passa `minimo_linhas=0`. O limite de 1 ano e da fonte e e conferido antes da rede.
     """
-    if inicio > fim:
-        raise ValueError(f"intervalo invertido: {inicio} depois de {fim}")
-    if fim > _um_ano_depois(inicio):
-        raise ValueError(f"intervalo de {inicio} a {fim} passa de 1 ano: a fonte recusa com 400")
+    exigir_janela_de_votacao(inicio, fim)
     url = f"{BASE}/votacao"
     df = parse_votacoes(cliente.obter(url, params={"dataInicio": inicio.isoformat(), "dataFim": fim.isoformat()}))
     validar_votacoes(df, minimo_linhas=minimo_linhas)

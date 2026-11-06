@@ -463,12 +463,96 @@ def test_senado_nominal_e_o_que_a_fonte_declara_e_nao_o_que_ha_de_voto(banco, tm
                          ).fetchone()[0] == 0
 
 
-def test_senado_voto_de_senador_sem_pessoa_falha_nomeando_o_codigo(banco, tmp_raw, base_votos):
+def test_senado_voto_de_senador_sem_pessoa_falha_nomeando_o_codigo_e_o_comando(banco, tmp_raw, base_votos):
+    """E a mensagem diz COMO OBTER, o que so passou a ser possivel com a porta do achado 8.
+
+    Quem vota e nao esta na lista em exercicio e o ex-senador do Ruling 95, e ate esta rodada nao
+    havia comando nenhum que o trouxesse: a mensagem nomeava o codigo e o operador ficava sem saida.
+    Agora ela aponta `collect --senado-legislatura N`, que existe.
+    """
     itens = json.loads(_ler("senado_votacao_amostra.json"))
     itens[0]["votos"][0]["codigoParlamentar"] = 99999
     cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250301", senado.parse_votacoes(json.dumps(itens).encode()))
-    with pytest.raises(ValueError, match="99999"):
+    with pytest.raises(ValueError, match="99999") as erro:
         load.carregar_senado_votos(banco, cid)
+    assert "collect --senado-legislatura" in str(erro.value)
+
+
+def test_a_instrucao_do_voto_sem_pessoa_destrava_a_carga(banco, tmp_raw, base_votos, monkeypatch):
+    """Achado 8, a prova do CAMINHO: a instrucao que a mensagem imprime tem de destravar.
+
+    Ate esta rodada a mensagem nomeava o codigo e NAO havia comando nenhum que trouxesse o
+    ex-senador do Ruling 95: `collect --senado-legislatura` nao existia. Aqui o voto e do codigo
+    5732, que nao esta na lista em exercicio e esta na legislatura 57 (medido na fonte: a 57 contem
+    os 10 codigos que votaram em 2025 e nao estao em exercicio), e a instrucao e rodada EXATAMENTE
+    como a mensagem a imprime, pelo `cli`, com o estado antes e depois.
+    """
+    from portal import cli
+    from portal.pipeline import backfill
+    itens = json.loads(_ler("senado_votacao_amostra.json"))
+    # UF do voto igual a do mandato real do 5732 (MG): a pos-condicao do voto confere a UF, e um
+    # voto em UF que o mandato nao cobre e OUTRO defeito, nao o que este teste mede
+    itens[0]["votos"][0] |= {"codigoParlamentar": 5732, "siglaUFParlamentar": "MG"}
+    cid = _gravar(banco, senado.FONTE, "votacoes_20250401_20251231",
+                  senado.parse_votacoes(json.dumps(itens).encode()))
+
+    # ANTES: a carga para, nomeia o codigo e diz os dois comandos, na ordem
+    with pytest.raises(ValueError, match="5732") as erro:
+        load.carregar_senado_votos(banco, cid)
+    assert "collect --senado-legislatura" in str(erro.value)
+    assert "collect --dependentes" in str(erro.value)
+    assert banco.execute(
+        "select count(*) from pessoa_identificador where sistema = 'senado' and id_externo = '5732'"
+    ).fetchone() == (0,)
+
+    # a listagem real da legislatura 57, replicada ate passar o piso de producao de 100 linhas (o
+    # piso NAO e afrouxado: a amostra tem 5 e quem coleta de verdade recebe 245)
+    corpo = json.loads(_ler("senado_lista_legislatura57_amostra.json"))
+    lista = corpo["ListaParlamentarLegislatura"]["Parlamentares"]["Parlamentar"]
+    extras = []
+    for i in range(100):
+        copia = json.loads(json.dumps(lista[0]))
+        copia["IdentificacaoParlamentar"]["CodigoParlamentar"] = str(90000 + i)
+        extras.append(copia)
+    corpo["ListaParlamentarLegislatura"]["Parlamentares"]["Parlamentar"] = lista + extras
+
+    class ClienteDaLegislatura:
+        def para(self, fonte):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def obter(self, url, *, tipo_esperado="application/json", params=None):
+            assert url.endswith("/senador/lista/legislatura/57")
+            return json.dumps(corpo).encode()
+
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: ClienteDaLegislatura())
+    # PRIMEIRO PASSO da instrucao, pelo `cli`: cria a pessoa, e a carga passa a parar na parede
+    # SEGUINTE, que e a pos-condicao do mandato. Foi executando o conselho que eu medi isso, e e por
+    # isso que a mensagem tem dois passos e nao um.
+    assert cli.main(["collect", "--senado-legislatura", "57"], conexao=lambda: banco) == 0
+    assert cli.main(["load"], conexao=lambda: banco) == 1
+    assert banco.execute(
+        "select count(*) from pessoa_identificador where sistema = 'senado' and id_externo = '5732'"
+    ).fetchone() == (1,)
+
+    # SEGUNDO PASSO: `collect --dependentes` passa a pedir exatamente o que falta, porque o codigo
+    # agora esta no banco. Aqui o registro real e conferido e o corpo e carregado direto: coletar os
+    # 186 recursos dependentes de verdade seria medir a rede falsa, nao o caminho.
+    pendentes = {u.recurso for e in backfill.unidades_dependentes(banco) for u in e.unidades}
+    assert {"mandatos_5732", "detalhe_5732"} <= pendentes
+    _gravar(banco, senado.FONTE, "mandatos_5732",
+            senado.parse_mandatos(_ler("senado_mandatos_5732.json")))
+    assert cli.main(["load"], conexao=lambda: banco) == 0
+
+    # DEPOIS: o voto do ex-senador entrou
+    assert banco.execute(
+        "select count(*) from voto v join pessoa_identificador i on i.pessoa_id = v.pessoa_id "
+        "where i.sistema = 'senado' and i.id_externo = '5732'").fetchone()[0] > 0
 
 
 def test_senado_voto_fora_do_vocabulario_falha(banco, tmp_raw, base_votos):

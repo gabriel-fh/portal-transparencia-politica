@@ -16,7 +16,13 @@ import pytest
 from psycopg import conninfo, sql
 
 DSN_ADMIN = os.environ.get("PORTAL_PG_DSN", "postgresql://portal:portal@localhost:5432/portal")
-BANCO_TESTE = "portal_test"
+# Um banco por agente. O padrao `portal_test` nao muda, entao nada no repositorio depende da
+# variavel; ela existe porque dois agentes rodando a suite contra o MESMO banco dao
+# `OperationalError: connection is lost` e `connection abort` (a fixture `dsn_teste` derruba e
+# recria o banco com `force`, o que desconecta o outro agente no meio da rodada). Essa foi a causa,
+# medida na Tarefa 10, de um erro intermitente que ficou duas tarefas sem explicacao.
+SUFIXO_DO_AGENTE = os.environ.get("PORTAL_TEST_SUFIXO", "")
+BANCO_TESTE = "portal_test" + SUFIXO_DO_AGENTE
 
 
 @pytest.fixture(scope="session")
@@ -39,7 +45,7 @@ def conn(dsn_teste):
         c.rollback()
 
 
-BANCO_CONCORRENCIA = "portal_test_concorrencia"
+BANCO_CONCORRENCIA = "portal_test_concorrencia" + SUFIXO_DO_AGENTE
 
 
 @pytest.fixture

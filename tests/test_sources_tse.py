@@ -56,6 +56,57 @@ def test_parse_ignora_o_csv_agregado_brasil(zip_amostra):
     assert df.height == 400
 
 
+# --- os dois bloqueadores do backfill pre-2010, registrados desde a Tarefa 6 (Tarefa 11) ---
+
+def test_zip_com_so_o_agregado_brasil_e_corpo_completo_e_nao_levanta(zip_amostra):
+    """Bloqueador 2: ano cujo zip traz SO o agregado levantava "sem csv" num corpo completo.
+
+    O agregado e a uniao exata dos CSV por UF, entao ele serve de ALTERNATIVA, nunca de adicional:
+    somar os dois contaria cada candidatura duas vezes (foi assim que 21017 viraram 42034). Com os
+    dois presentes vale o por UF, que e o outro teste; aqui so o agregado existe.
+    """
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        pdf = {n: z.read(n) for n in z.namelist() if not n.lower().endswith(".csv")}
+        so_agregado = dict(pdf)
+        so_agregado["consulta_cand_2026_BRASIL.csv"] = z.read("consulta_cand_2026_SP.csv")
+    df = tse.parse_candidatos(_zip_com(so_agregado))
+    assert df.height == 200                      # as 200 linhas de SP, lidas pelo agregado
+    assert "CPF_HASH" in df.columns              # e passou por proteger_cpf
+
+
+def test_zip_sem_nenhum_csv_continua_levantando(zip_amostra):
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        pdf = {n: z.read(n) for n in z.namelist() if not n.lower().endswith(".csv")}
+    assert pdf, "a amostra precisa ter o leiame.pdf para este teste medir algo"
+    with pytest.raises(ValueError, match="sem nenhum csv"):
+        tse.parse_candidatos(_zip_com(pdf))
+
+
+def test_corpo_sem_a_coluna_de_cpf_diz_qual_coluna_falta(zip_amostra):
+    """Bloqueador 1: sem esta conferencia o corpo morria no `ColumnNotFoundError` do polars.
+
+    O erro do polars nao diz qual arquivo era nem qual coluna o arquivo devia ter, e morria ANTES de
+    `validar_candidatos` poder dar a mensagem do corpo errado. A coluna NAO e sintetizada como nula
+    de proposito: `CPF_HASH` esta em `COLUNAS_ESPERADAS`, entao uma coluna fabricada aqui faria
+    `validar_candidatos` aprovar como 'ok' um corpo em que a coluna que liga o parlamentar ao TSE
+    nem existe.
+    """
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        membros = {n: z.read(n) for n in z.namelist()}
+    sem_cpf = {}
+    for nome, conteudo in membros.items():
+        if not nome.lower().endswith(".csv"):
+            sem_cpf[nome] = conteudo
+            continue
+        quadro = pl.read_csv(conteudo, separator=";", encoding="latin-1", infer_schema_length=0,
+                             truncate_ragged_lines=True).drop("NR_CPF_CANDIDATO")
+        buf = io.BytesIO()
+        quadro.write_csv(buf, separator=";")
+        sem_cpf[nome] = buf.getvalue().decode("utf-8").encode("latin-1")
+    with pytest.raises(ValueError, match="NR_CPF_CANDIDATO"):
+        tse.parse_candidatos(_zip_com(sem_cpf))
+
+
 def test_latin1_decodifica_cedilha(zip_amostra):
     df = tse.parse_candidatos(zip_amostra)
     assert df.filter(pl.col("NM_CANDIDATO").str.contains("Ç")).height > 0
@@ -410,6 +461,61 @@ def test_nascimento_do_tse_e_lido_como_dia_mes_ano(banco, tmp_raw, zip_amostra):
     assert gravado[df["SQ_CANDIDATO"][0]] == date(1957, 9, 29)
 
 
+def _zip_com(arquivos: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        for nome, conteudo in arquivos.items():
+            z.writestr(nome, conteudo)
+    return buffer.getvalue()
+
+
+def _csv_de(df: pl.DataFrame) -> bytes:
+    return df.write_csv(separator=";").encode("latin-1")
+
+
+def test_zip_misto_incompleto_usa_o_agregado_em_vez_de_perder_as_uf(banco, tmp_raw, zip_amostra):
+    """Achado 12: `por_uf or csvs` podia escolher o corpo parcial e descartar o agregado completo.
+
+    O caso: zip com alguns csv por UF mais o `BRASIL` inteiro. `por_uf` ganhava, as outras UF sumiam,
+    e em ano SEM PISO a validacao nao olha a altura. Dez das 19 eras nao tem piso, entao 1998 podia
+    entrar como copia valida com uma fracao do dado e o mesmo rotulo 'parcial' do 1998 completo.
+    """
+    completo = tse.parse_candidatos(zip_amostra)
+    parcial = completo.head(5)
+    misto = _zip_com({
+        "consulta_cand_1998_SP.csv": _csv_de(parcial.with_columns(
+            NR_CPF_CANDIDATO=pl.lit("#NULO"), ANO_ELEICAO=pl.lit("1998")).drop("CPF_HASH", "CPF_4")),
+        "consulta_cand_1998_BRASIL.csv": _csv_de(completo.with_columns(
+            NR_CPF_CANDIDATO=pl.lit("#NULO"), ANO_ELEICAO=pl.lit("1998")).drop("CPF_HASH", "CPF_4")),
+    })
+    # com o ano, a contagem por UF (1 de 28 esperados) reprova o conjunto e o agregado ganha
+    assert tse.parse_candidatos(misto, 1998).height == completo.height
+    # sem o ano, o comportamento antigo: quem nao diz o ano nao tem como conferir a contagem
+    assert tse.parse_candidatos(misto).height == parcial.height
+
+
+def test_contagem_de_csv_por_uf_difere_entre_ano_geral_e_municipal():
+    """A armadilha que o brief descreve: o DF nao tem municipios e nao entra no ano municipal.
+
+    Ano geral: 27 UF mais ZZ (exterior). Ano municipal: 26, sem o DF e sem exterior. Esperar 27 em
+    ano municipal rejeitaria corpo bom; esperar 26 em ano geral aceitaria corpo truncado.
+    """
+    assert tse.csvs_por_uf_esperados(2026) == 28      # geral: 27 UF + ZZ
+    assert tse.csvs_por_uf_esperados(2024) == 26      # municipal: 27 UF menos o DF
+    with pytest.raises(ValueError, match="sem eleicao"):
+        tse.csvs_por_uf_esperados(2025)
+
+
+def test_zip_so_com_o_agregado_continua_passando_pelo_agregado(banco, tmp_raw, zip_amostra):
+    """O caso que ja funcionava nao pode quebrar: zip sem nenhum csv por UF usa o BRASIL."""
+    completo = tse.parse_candidatos(zip_amostra)
+    so_agregado = _zip_com({"consulta_cand_2026_BRASIL.csv": _csv_de(
+        completo.with_columns(NR_CPF_CANDIDATO=pl.lit("#NULO")).drop("CPF_HASH", "CPF_4"))})
+    assert tse.parse_candidatos(so_agregado, 2026).height == completo.height
+
+
 def test_nascimento_sentinela_ou_vazio_vira_nulo(banco, tmp_raw, zip_amostra):
     df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
         DT_NASCIMENTO=pl.Series(["#NULO", "", "01/02/1990"]))
@@ -418,12 +524,150 @@ def test_nascimento_sentinela_ou_vazio_vira_nulo(banco, tmp_raw, zip_amostra):
     assert [gravado[sq] for sq in df["SQ_CANDIDATO"]] == [None, None, date(1990, 2, 1)]
 
 
-def test_formato_novo_de_data_falha_alto_e_nao_grava_nada(banco, tmp_raw, zip_amostra):
-    df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
-        DT_NASCIMENTO=pl.Series(["1957-09-29", "01/02/1990", "01/02/1990"]))
-    with pytest.raises(pl.exceptions.PolarsError):
+def test_formato_novo_de_data_reprova_o_corpo(banco, tmp_raw, zip_amostra):
+    """Ruling 109: o que reprova o corpo e MUDANCA DE FORMATO, e ela nao e uma linha, e o arquivo.
+
+    400 linhas em ISO: 100% ilegiveis, cem vezes acima do limite de 1%. Nada e gravado. Antes do
+    Ruling 109 isto levantava `InvalidOperationError` de dentro do polars, que nao e `ValueError` e
+    por isso nem o `--continuar` da carga capturava.
+    """
+    df = tse.parse_candidatos(zip_amostra).with_columns(DT_NASCIMENTO=pl.lit("1957-09-29"))
+    with pytest.raises(ValueError, match="mudanca de formato"):
         load.carregar_tse_candidatos(banco, _gravar(banco, df))
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+
+
+def test_a_proporcao_acima_do_limite_reprova_o_corpo(banco, tmp_raw, zip_amostra):
+    """Achado 4 (B1): o limite de 1% e PROPRIEDADE, e nenhum teste o fixava.
+
+    O unico teste de troca de formato usa corpo 100% ruim, e com `>=` isso mantem o gatilho verde
+    para qualquer limite entre 1% e 100%: medido, `LIMITE_DE_DATA_RUIM` de 0.01 para 1.0 sobreviveu
+    a suite inteira com 718 passed. O que isso valeria na aritmetica dos anos reais: com 50% de
+    limite, metade do arquivo seria anulada sem nada levantar, e pelo achado 5 ninguem leria o
+    numero.
+
+    Aqui sao 8 datas ruins de 400 nao nulas, 2%, o dobro do limite e muito acima do minimo de 100.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    for i in range(8):
+        datas[i] = "01/01/1850"
+    with pytest.raises(ValueError, match="ruim em 8 de 400 datas nao nulas"):
+        load.carregar_tse_candidatos(
+            banco, _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas))))
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+
+
+def test_a_proporcao_abaixo_do_limite_anula_e_grava(banco, tmp_raw, zip_amostra):
+    """O outro lado da fronteira, sem o qual o de cima e satisfeito por limite errado para baixo.
+
+    2 de 400 e 0,5%: linha podre, nao troca de formato. As candidaturas ficam, com a data nula.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[0], datas[1] = "01/01/1850", "00/00/1900"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 2)
+
+
+def test_o_denominador_do_gatilho_e_datas_nao_nulas_e_nao_linhas(banco, tmp_raw, zip_amostra):
+    """Achado 4 (B2): trocar o denominador por `df.height` nao derrubava teste nenhum.
+
+    Os dois corpos de teste que existiam tinham data em TODAS as linhas, entao os dois denominadores
+    davam o mesmo numero. O corpo que os separa e o de ano com muita data suprimida pela fonte:
+    120 datas nao nulas em 400 linhas, 2 delas ruins. Sobre as datas nao nulas da 1,67% e reprova;
+    sobre as linhas da 0,5% e nao reprova. A troca enfraquece o gatilho exatamente no ano em que a
+    fonte publica menos data, que e o ano mais antigo.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = [""] * 280 + ["01/02/1990"] * 118 + ["01/01/1850", "00/00/1900"]
+    assert len(datas) == df.height
+    with pytest.raises(ValueError, match="ruim em 2 de 120 datas nao nulas"):
+        load.carregar_tse_candidatos(
+            banco, _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas))))
+
+
+def test_uma_linha_ruim_num_corpo_bom_anula_a_data_e_grava_a_candidatura(banco, tmp_raw, zip_amostra):
+    """Ruling 111: a candidatura e o FATO publicado e ela fica; a data e evidencia e ela sai.
+
+    `26/12/1193` e a linha real do arquivo do TSE 2018, e era ela que impedia o ano de carregar.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[7] = "26/12/1193"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == df.height
+    # a candidatura EXISTE, com a data nula: o fato sobrevive e a evidencia ruim nao
+    assert banco.execute("select nascimento from candidatura where sq_candidato = %s",
+                         (df["SQ_CANDIDATO"][7],)).fetchone() == (None,)
+    # e os dois numeros ficam em colunas diferentes, que e o ponto do ruling
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 1)
+
+
+def test_data_ilegivel_tambem_e_anulada_e_contada(banco, tmp_raw, zip_amostra):
+    """Medido nos arquivos reais: 1998 traz 12 linhas `00/00/1900` e 2002 traz `2508196`.
+
+    Estas nao sao "fora da faixa": nao viram data nenhuma. Em modo estrito o polars levantava
+    `InvalidOperationError`, que nao e `ValueError`, entao nem `load --continuar` salvava o ano.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[1], datas[2] = "00/00/1900", "2508196"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 2)
+    nulas = banco.execute("select count(*) from candidatura where nascimento is null").fetchone()[0]
+    assert nulas == 2 + sum(1 for d in df["DT_NASCIMENTO"] if not d.strip())
+
+
+def test_a_data_anulada_nao_casa_automaticamente_e_o_desfecho_conservador_sai_de_graca(
+        banco, tmp_raw, zip_amostra):
+    """Por que anular e seguro, e qual e o preco. Medido, nao deduzido.
+
+    SEGURO: o portao do aceite exige data confirmada nas duas bases, e sem data a candidatura nao e
+    nem INDEXADA pelo bloqueio, entao `casar` nao devolve par nenhum para ela. A linha gravada nao
+    pode produzir aceite errado, e o desfecho conservador sai de graca: nao e preciso apagar a linha.
+
+    O PRECO, que e o outro lado da mesma medida: ela tambem nunca e proposta para revisao humana por
+    este caminho. E por isso que `coleta.datas_anuladas` existe como numero, e nao como linha de log.
+    """
+    from portal import identity
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[7] = "26/12/1193"
+    load.carregar_tse_candidatos(banco, _gravar(banco, df.with_columns(
+        DT_NASCIMENTO=pl.Series(datas))))
+    nome, = banco.execute("select nome_civil from candidatura where sq_candidato = %s",
+                          (df["SQ_CANDIDATO"][7],)).fetchone()
+    sem_data = identity.Registro("tse", "x", nome, None)
+    com_data = identity.Registro("camara", "y", nome, date(1957, 9, 29))
+    # nome identico e data so de um lado nao chega a ACEITE nem na funcao pura
+    assert identity.decidir(
+        identity.pontuar(nome, nome, None, date(1957, 9, 29))) is not identity.Decisao.ACEITE
+    # e o candidato sem data nao e indexado: nao sai par nenhum, nem para a fila
+    assert identity.casar([com_data], [sem_data]) == []
+    # com data dos dois lados, o mesmo nome casa: o que bloqueia e a data ausente, nao o nome
+    assert identity.casar([com_data], [identity.Registro("tse", "x", nome, date(1957, 9, 29))])
+
+
+def test_corpo_minusculo_nao_e_julgado_pela_proporcao(banco, tmp_raw, zip_amostra):
+    """Abaixo de `MINIMO_PARA_PROPORCAO` a proporcao e ruido: 1 de 3 e 33% e nao e formato novo.
+
+    PONTO CEGO DECLARADO: corpo minusculo com formato novo tem as datas anuladas em vez de reprovar.
+    Nao e cenario real (de 2010 em diante o piso de linhas da coleta recusa corpo desse tamanho antes
+    de chegar aqui), e o preco de nao ter o ponto cego seria reprovar corpo bom por uma linha.
+    """
+    base = tse.parse_candidatos(zip_amostra).head(3)
+    cid = _gravar(banco, base.with_columns(
+        DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", "01/02/90"])))
+    assert load.carregar_tse_candidatos(banco, cid) == 3
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 1)
 
 
 def test_nome_civil_da_candidatura_vem_de_nm_candidato(banco, tmp_raw, zip_amostra):
@@ -448,15 +692,26 @@ def test_recarga_sem_nascimento_preserva_o_ja_conhecido(banco, tmp_raw, zip_amos
     assert dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall()) == antes
 
 
-def test_data_com_ano_de_dois_digitos_ou_fora_da_faixa_falha_alto(banco, tmp_raw, zip_amostra):
-    # Ruling 73: to_date("%d/%m/%Y") aceita '01/02/90' como 0090-02-01 sem erro. Sem a faixa, um formato
-    # novo colapsaria a taxa de aceite com CI verde.
+def test_a_faixa_de_plausibilidade_continua_e_so_a_consequencia_mudou(banco, tmp_raw, zip_amostra):
+    """Ruling 73 classifica, Ruling 109 e 111 decidem o que fazer. A faixa nao foi afrouxada.
+
+    `to_date("%d/%m/%Y")` aceita '01/02/90' como 0090-02-01 sem erro, entao a faixa continua sendo o
+    que pega ano de dois digitos. Os limites exatos (1900 e ano da eleicao menos 16) continuam
+    validos; um dia alem deles continua sendo recusado, agora por ANULACAO contada em
+    `coleta.datas_anuladas` (Ruling 111) em vez de por reprovacao do corpo: a candidatura e gravada,
+    so a data sai. E o que os `assert` deste teste conferem.
+    """
     base = tse.parse_candidatos(zip_amostra).head(3)
+    nos_limites = base.with_columns(
+        DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
+    cid = _gravar(banco, nos_limites)
+    assert load.carregar_tse_candidatos(banco, cid) == 3
+    assert banco.execute(
+        "select datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0,)
     for ruim in ("01/02/90", "29/09/0057", "01/01/1850", "01/01/2020"):   # o ultimo: 6 anos em 2026
-        df = base.with_columns(DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim]))
-        with pytest.raises(ValueError, match="implausivel"):
-            load.carregar_tse_candidatos(banco, _gravar(banco, df))
-    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
-    limite = base.with_columns(DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
-    load.carregar_tse_candidatos(banco, _gravar(banco, limite))
+        cid = _gravar(banco, base.with_columns(
+            DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim])))
+        load.carregar_tse_candidatos(banco, cid)
+        assert banco.execute(
+            "select datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (1,), ruim
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 3
