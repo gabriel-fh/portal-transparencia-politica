@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { buscar, quantasPessoas } from "@/lib/queries";
 import { cargo, numero } from "@/lib/texto";
+import BancoIlegivel from "./banco-ilegivel";
 
 // Server component: le o Postgres direto, sem rota de API no meio.
 // `force-dynamic` porque a pagina e uma consulta ao banco, e nao um documento: com o padrao de
@@ -22,12 +23,14 @@ export default async function Busca({
   // (`migrate`) nao aparecia em lugar nenhum da tela.
   let resultados: Awaited<ReturnType<typeof buscar>> = [];
   let total = 0;
-  let semBanco: string | null = null;
+  let semBanco: unknown = null;
   try {
     resultados = termo.length >= 2 ? await buscar(termo) : [];
     total = await quantasPessoas();
   } catch (erro) {
-    semBanco = erro instanceof Error ? erro.message : String(erro);
+    // o ERRO inteiro, e nao so a mensagem: o `code` do Postgres e o que distingue banco
+    // inexistente (3D000) de tabela inexistente (42P01), e cada um tem um comando diferente
+    semBanco = erro;
   }
 
   return (
@@ -53,19 +56,7 @@ export default async function Busca({
         <button type="submit">Buscar</button>
       </form>
 
-      {semBanco && (
-        <div className="aviso">
-          <p>
-            O portal não conseguiu ler o banco em que foi apontado. A causa que o banco deu:{" "}
-            <code>{semBanco}</code>
-          </p>
-          <p>
-            Se o banco é novo, <code>python -m portal.cli migrate</code> cria o schema inteiro;
-            depois, <code>python -m portal.cli freshness</code> diz o que já foi coletado. As duas
-            leem a mesma variável que o portal: <code>PORTAL_PG_DSN</code>.
-          </p>
-        </div>
-      )}
+      {semBanco && <BancoIlegivel erro={semBanco} />}
 
       {!semBanco && termo.length === 0 && total === 0 && (
         <p className="aviso">

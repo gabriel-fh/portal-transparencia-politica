@@ -37,8 +37,8 @@ test("rodape mostra o frescor de cada fonte", async ({ page }) => {
 // laco dele nao assegura nada sozinho. Este fixa o piso, e o piso vem da fixture declarada.
 test("a pagina do deputado tem fatos (o laco acima nao pode passar vazio)", async ({ page }) => {
   await page.goto(`/politico/${ID_DEPUTADO}`);
-  expect(await page.getByTestId("fato").count()).toBeGreaterThanOrEqual(16);
-  expect(await page.getByTestId("voto").count()).toBeGreaterThanOrEqual(5);
+  expect(await page.getByTestId("fato").count()).toBeGreaterThanOrEqual(20);
+  expect(await page.getByTestId("voto").count()).toBeGreaterThanOrEqual(7);
 });
 
 // O brief pede a linha do tempo "ordenada por data desconhecida ao final". Candidatura e o caso: a
@@ -54,22 +54,79 @@ test("fato sem dia publicado fica no fim da linha do tempo", async ({ page }) =>
   expect(primeiraSemDia).toBeGreaterThan(ultimaComDia);
 });
 
-// Votacao sem orientacao aplicada nao some da linha do tempo, e a tela distingue OS DOIS MUNDOS.
-// Medido no banco de medicao: 197.230 dos 295.468 votos estao em votacao sem orientacao nenhuma
-// no portal, entao tratar os dois como "a bancada nao orientou" publicaria, em 67% das linhas,
-// uma afirmacao sobre o partido de uma pessoa nomeada a partir de uma lacuna nossa.
-test("sem orientacao aplicada, a tela diz de quem e a lacuna", async ({ page }) => {
+// A COLUNA DA ORIENTACAO, UM MOTIVO POR VEZ. A rodada anterior tratava cinco mundos como dois e
+// publicou "o partido nao orientou" em 2.906 votos de 613 pessoas nomeadas, onde o partido tinha
+// ORIENTADO (liberou o voto) ou onde a pessoa presidiu a sessao. Cada motivo tem a sua linha na
+// fixture, e cada assertiva olha a frase daquele voto, nao da pagina.
+const MOTIVOS: [string, string, string][] = [
+  // [votacao na fixture, trecho que a frase TEM de ter, trecho que ela NAO pode ter]
+  ["PL 1234/2025", "Orientação do PP:", "não orientou"],
+  ["MPV 1100/2026", "não tem nenhuma orientação de bancada no portal", "O partido não orientou"],
+  ["PLP 7/2026", "O partido não orientou nesta votação", "orientou liberar"],
+  ["PL 99/2026", "O PP orientou liberar o voto nesta votação", "não orientou"],
+  ["PEC 3/2026", "presidiu a votação (Artigo 17", "não orientou"],
+];
+
+for (const [votacao, temDeDizer, naoPodeDizer] of MOTIVOS) {
+  test(`orientacao de "${votacao}": a frase e a do motivo, e nao a de outro`, async ({ page }) => {
+    await page.goto(`/politico/${ID_DEPUTADO}`);
+    const linha = page.getByTestId("fato").filter({ hasText: votacao });
+    await expect(linha).toHaveCount(1);
+    const celula = linha.getByTestId("orientacao-bancada");
+    await expect(celula).toContainText(temDeDizer);
+    await expect(celula).not.toContainText(naoPodeDizer);
+  });
+}
+
+// O caso que reprovou a rodada anterior, isolado e com o nome dele: o partido ORIENTOU, e orientou
+// liberar o voto. "Liberado" e fato sobre o partido, nao ausencia de dado, e a tela o nomeia.
+test("bancada que orientou Liberado nao e lida como bancada que nao orientou", async ({ page }) => {
   await page.goto(`/politico/${ID_DEPUTADO}`);
+  const liberado = page.getByTestId("fato").filter({ hasText: "PL 99/2026" });
+  await expect(liberado.getByTestId("orientacao-bancada")).toContainText("orientou liberar o voto");
+  await expect(liberado.getByTestId("orientacao-bancada")).not.toContainText("não orientou");
+  await expect(liberado.getByTestId("orientacao-bancada"))
+    .not.toContainText("não tem nenhuma orientação");
+});
 
-  const semNenhuma = page.getByTestId("fato").filter({ hasText: "MPV 1100/2026" });
-  await expect(semNenhuma).toHaveCount(1);
-  await expect(semNenhuma.getByTestId("orientacao-bancada"))
-    .toContainText("não tem nenhuma orientação de bancada no portal");
+// URL QUE QUALQUER UM DIGITA. A rodada anterior respondia HTTP 200 a `/politico/<id gigante>`
+// afirmando que o portal nao conseguia ler o banco e mandando rodar `migrate`, porque
+// `Number.isInteger(1e20)` e `true` e o erro de bigint caia no ramo de "banco ilegivel": id
+// invalido virando afirmacao operacional falsa. E `?pagina=1.2` dava HTTP 500.
+const ROTAS_INVALIDAS = [
+  "/politico/99999999999999999999",  // passa por Number.isInteger e estoura o bigint
+  "/politico/1e3",                   // Number() aceita, e servia a MESMA pessoa da /politico/1000
+  "/politico/0x3e8",                 // idem, em hexadecimal
+  "/politico/1.2",
+  "/politico/-1",
+  "/politico/0",
+  "/politico/abc",
+];
 
-  const deOutraBancada = page.getByTestId("fato").filter({ hasText: "PLP 7/2026" });
-  await expect(deOutraBancada).toHaveCount(1);
-  await expect(deOutraBancada.getByTestId("orientacao-bancada"))
-    .toContainText("O partido não orientou nesta votação");
+for (const rota of ROTAS_INVALIDAS) {
+  test(`rota invalida "${rota}" e 404, e nao afirmacao sobre o banco`, async ({ page }) => {
+    const resposta = await page.goto(rota);
+    expect(resposta?.status()).toBe(404);
+    await expect(page.locator("body")).not.toContainText("não conseguiu ler o banco");
+    await expect(page.locator("body")).not.toContainText("portal.cli migrate");
+  });
+}
+
+const PAGINAS_INVALIDAS = ["1.2", "1e400", "99999999999999999999", "0", "-1", "abc", "100"];
+
+for (const pagina of PAGINAS_INVALIDAS) {
+  test(`?pagina=${pagina} e 404, e nao 500 nem "Mostrando 4951 a 2"`, async ({ page }) => {
+    const resposta = await page.goto(`/politico/${ID_DEPUTADO}?pagina=${pagina}`);
+    expect(resposta?.status()).toBe(404);
+    await expect(page.locator("body")).not.toContainText("Mostrando");
+  });
+}
+
+test("a rota valida continua respondendo, com e sem pagina", async ({ page }) => {
+  expect((await page.goto(`/politico/${ID_DEPUTADO}`))?.status()).toBe(200);
+  await expect(page.getByTestId("linha-do-tempo")).toBeVisible();
+  expect((await page.goto(`/politico/${ID_DEPUTADO}?pagina=1`))?.status()).toBe(200);
+  await expect(page.getByTestId("linha-do-tempo")).toBeVisible();
 });
 
 // A fixture tem de ser a que o teste pensa que e: id trocado sem nome trocado deixaria todos os

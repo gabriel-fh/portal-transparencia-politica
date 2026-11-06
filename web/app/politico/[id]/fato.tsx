@@ -16,14 +16,54 @@ function Fonte({ f }: { f: Fato }) {
   );
 }
 
+/** Como a bancada que orientou se chama na frase, pela origem que a view publica. */
+function dono(bancada: string | null, origem: string | null): string {
+  if (origem === "federacao") return `da federação ${bancada}`;
+  if (origem === "bloco") return `do bloco ${bancada}`;
+  return `do ${bancada}`;
+}
+
+/** A frase da coluna de orientacao, UMA por motivo de `vw_voto_motivo`.
+ *
+ *  Nenhuma delas afirma sobre o partido o que so vale sobre o nosso dado, e nenhuma esconde fato
+ *  do partido num estado de "sem dado": `Liberado` e orientacao de verdade (o partido liberou o
+ *  voto, que e das informacoes mais politicas do ano) e `Artigo 17` e fato sobre a pessoa (ela
+ *  presidiu a sessao e nao votou). */
+function frasePorMotivo(d: Fato["dados"]): React.ReactNode {
+  const bancadaDela = (d.bancada_da_pessoa as string | null) ?? "bancada não identificada";
+  switch (d.motivo as string) {
+    case "aplicada":
+      return (
+        <>
+          <span className="rotulo">
+            Orientação {dono(d.bancada as string | null, d.origem as string | null)}:
+          </span>{" "}
+          <strong>{d.orientacao as string}</strong>
+        </>
+      );
+    case "liberado":
+      return `O ${bancadaDela} orientou liberar o voto nesta votação: a bancada orientou, e a `
+        + `orientação foi deixar cada parlamentar votar como quisesse.`;
+    case "presidiu":
+      return "Esta pessoa presidiu a votação (Artigo 17 do regimento) e não votou, então não há "
+        + "voto para comparar com orientação nenhuma.";
+    case "bancada_nao_orientou":
+      return "O partido não orientou nesta votação: a fonte traz a orientação de outras bancadas "
+        + "nela, e nenhuma delas se aplica a esta pessoa.";
+    case "casa_sem_orientacao":
+      return "A fonte do Senado não publica orientação de bancada, então não há o que comparar "
+        + "com o voto.";
+    case "voto_sem_partido":
+      return "A fonte não publica o partido deste voto, então não há bancada a que comparar.";
+    default:
+      // `votacao_sem_orientacao`, e tambem qualquer motivo novo que a view passe a publicar: a
+      // frase mais fraca e a unica segura para um motivo que esta tela ainda nao conhece.
+      return "Esta votação não tem nenhuma orientação de bancada no portal, então não há o que "
+        + "comparar com o voto.";
+  }
+}
+
 function Voto({ d }: { d: Fato["dados"] }) {
-  const orientacao = d.orientacao as string | null;
-  const bancada = d.bancada as string | null;
-  const origem = d.origem as string | null;
-  const dono =
-    origem === "federacao" ? `da federação ${bancada}`
-    : origem === "bloco" ? `do bloco ${bancada}`
-    : `do ${bancada}`;
   return (
     <div data-testid="voto">
       <p className="titulo">{(d.descricao as string) || "Votação sem descrição na fonte"}</p>
@@ -35,24 +75,11 @@ function Voto({ d }: { d: Fato["dados"] }) {
         </span>
       </p>
       <p className="par">
-        {/* A coluna da orientacao nunca fica vazia, e nunca diz mais do que a fonte sustenta.
-            Vazio o leitor le como falha nossa; "a bancada nao orientou" numa votacao da qual o
-            portal nao coletou orientacao nenhuma e afirmacao sobre o partido de uma pessoa
-            nomeada, feita a partir de uma lacuna nossa. Sao tres estados, nao dois. */}
-        <span data-testid="orientacao-bancada">
-          {orientacao ? (
-            <>
-              <span className="rotulo">Orientação {dono}:</span>{" "}
-              <strong>{orientacao}</strong>
-            </>
-          ) : d.tem_orientacao_na_votacao ? (
-            "O partido não orientou nesta votação: a fonte traz a orientação de outras bancadas "
-            + "nela, e nenhuma delas se aplica a esta pessoa."
-          ) : (
-            "Esta votação não tem nenhuma orientação de bancada no portal, então não há o que "
-            + "comparar com o voto."
-          )}
-        </span>
+        {/* A coluna da orientacao nunca fica vazia, e nunca diz mais do que a fonte sustenta. O
+            MOTIVO vem de `vw_voto_motivo` (migracao 030), com uma definicao so, no banco: a versao
+            anterior o recalculava aqui e publicou, em 2.906 votos de 613 pessoas nomeadas, que o
+            partido nao orientou onde ele ORIENTOU (liberou o voto) ou onde a pessoa presidiu. */}
+        <span data-testid="orientacao-bancada">{frasePorMotivo(d)}</span>
       </p>
       <p className="nota">
         {(d.orgao as string) ?? "órgão não informado"}, {d.casa === "senado" ? "Senado" : "Câmara"}.{" "}

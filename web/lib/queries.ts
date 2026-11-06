@@ -217,23 +217,23 @@ const LINHA_DO_TEMPO = `
          jsonb_build_object(
            'voto', v.voto, 'partido', v.partido, 'uf', v.uf, 'casa', vt.casa,
            'descricao', vt.descricao, 'orgao', vt.orgao, 'aprovacao', vt.aprovacao,
-           'orientacao', o.orientacao, 'bancada', o.bancada, 'origem', o.origem,
-           -- SEM ESTE CAMPO A TELA MENTE. Sem orientacao aplicada ha dois mundos: a bancada desta
-           -- pessoa nao orientou numa votacao em que outras orientaram (afirmacao sobre o partido,
-           -- que a fonte sustenta), ou o portal nao tem orientacao nenhuma desta votacao (afirmacao
-           -- sobre o nosso dado). Medido no banco de medicao em 2026-11-06: 197.230 dos 295.468
-           -- votos estao em votacao sem UMA orientacao sequer (so 302 das 885 votacoes nominais tem
-           -- orientacao, e so de 2018 e 2026), entao a frase errada cairia em 67% das linhas, cada
-           -- uma sobre uma pessoa nomeada.
-           'tem_orientacao_na_votacao',
-           exists (select 1 from orientacao oz where oz.votacao_id = vt.id)) as dados,
+           'orientacao', m.orientacao, 'bancada', m.bancada, 'origem', m.origem,
+           -- O MOTIVO VEM DO BANCO, e a tela so escolhe a frase. A versao anterior decidia aqui,
+           -- por um exists sobre a tabela orientacao, e publicou "o partido nao orientou" em
+           -- 2.906 votos de 613 pessoas nomeadas onde o partido TINHA orientado (liberou o voto)
+           -- ou onde a pessoa presidiu a sessao: a view deixa de produzir linha por cinco razoes
+           -- diferentes, e so uma delas e a que a frase afirmava. Recalcular o predicado em
+           -- TypeScript garantia que as duas definicoes divergissem, e elas divergiram.
+           'motivo', m.motivo,
+           'bancada_da_pessoa', m.bancada_da_pessoa,
+           'orientacao_da_bancada', m.orientacao_da_bancada) as dados,
          c.url as fonte_url, c.dt_coleta as fonte_em
     from voto v
     join votacao vt on vt.id = v.votacao_id
     join coleta c on c.id = v.coleta_id
-    -- LEFT: votacao em que a bancada nao orientou NAO some da linha do tempo, e a tela diz que
-    -- nao houve orientacao em vez de deixar a coluna vazia (vazio o leitor le como falha nossa).
-    left join vw_voto_orientacao o on o.voto_id = v.id
+    -- vw_voto_motivo (migracao 030) tem UMA linha por voto, sempre: voto nenhum some da linha do
+    -- tempo, e a coluna da orientacao nunca fica vazia (vazio o leitor le como falha nossa).
+    join vw_voto_motivo m on m.voto_id = v.id
    where v.pessoa_id = $1
   union all
   select 'presenca', e.data, null,

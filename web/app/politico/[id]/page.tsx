@@ -5,6 +5,7 @@ import {
   pessoa, presencaPorAno, quantosFatos, sistemasDaPessoa,
 } from "@/lib/queries";
 import { CARGOS_COM_PRESENCA, cargo, linhaDePresenca, numero } from "@/lib/texto";
+import BancoIlegivel from "../../banco-ilegivel";
 import ItemDoFato from "./fato";
 
 export const dynamic = "force-dynamic";
@@ -19,8 +20,15 @@ export default async function Perfil({
   searchParams: Promise<{ pagina?: string }>;
 }) {
   const { id } = await params;
+  // A GUARDA E SOBRE A STRING DA ROTA, nao sobre o Number dela, e isso nao e preciosismo:
+  // `Number.isInteger(1e20)` e `true`, entao a guarda anterior deixava passar
+  // `/politico/99999999999999999999`, o Postgres recusava o bigint, e o ramo de "banco ilegivel"
+  // publicava HTTP 200 dizendo que o portal nao consegue ler o banco e mandando rodar `migrate`:
+  // id invalido virando afirmacao operacional falsa. E `Number()` aceita `1e3` e `0x3e8`, entao
+  // tres enderecos diferentes serviam a MESMA pessoa nomeada, que num portal publico sobre gente
+  // nomeada deveria ter um endereco so. Id fora do formato e 404, que e a resposta certa.
+  if (!/^[1-9][0-9]{0,18}$/.test(id)) notFound();
   const numeroId = Number(id);
-  if (!Number.isInteger(numeroId) || numeroId <= 0) notFound();
 
   // Banco ilegivel aqui diz a mesma coisa que na busca, e pela mesma razao: a pagina de erro do
   // framework nao conta ao leitor o que aconteceu nem o que fazer. `notFound()` fica separado de
@@ -29,37 +37,43 @@ export default async function Perfil({
   try {
     p = await pessoa(numeroId);
   } catch (erro) {
-    return (
-      <div className="aviso">
-        <p>
-          O portal não conseguiu ler o banco em que foi apontado. A causa que o banco deu:{" "}
-          <code>{erro instanceof Error ? erro.message : String(erro)}</code>
-        </p>
-        <p>
-          Se o banco é novo, <code>python -m portal.cli migrate</code> cria o schema inteiro. As
-          duas leem a mesma variável que o portal: <code>PORTAL_PG_DSN</code>.
-        </p>
-      </div>
-    );
+    return <BancoIlegivel erro={erro} />;
   }
   if (!p) notFound();
 
-  const pagina = Math.max(1, Number((await searchParams).pagina ?? 1) || 1);
-  const [sistemas, fundidas, presencas, cargos, fatos, contagem, retiradas, pares] =
-    await Promise.all([
-      sistemasDaPessoa(p.id),
-      absorvidas(p.id),
-      presencaPorAno(p.id),
-      cargosDaPessoa(p.id),
-      linhaDoTempo(p.id, POR_PAGINA, (pagina - 1) * POR_PAGINA),
-      quantosFatos(p.id),
-      atribuicoesSemEvidencia(p.id),
-      paresNaoUnificados(p.id),
-    ]);
+  // `?pagina` TAMBEM e string de URL, e tambem precisa da guarda antes de virar parametro de
+  // consulta: `?pagina=1.2` virava offset fracionario e dava HTTP 500 (`invalid input syntax for
+  // type bigint`), `?pagina=1e400` virava Infinity, e `?pagina=100` num perfil de 2 fatos
+  // imprimia "Mostrando 4951 a 2" com a lista vazia. Pagina fora da faixa e 404: a pagina 100 de
+  // um perfil de duas linhas nao existe, e fingir que existe e pior do que dizer que nao.
+  const paginaCrua = (await searchParams).pagina;
+  if (paginaCrua !== undefined && !/^[1-9][0-9]{0,8}$/.test(paginaCrua)) notFound();
+  const pagina = paginaCrua === undefined ? 1 : Number(paginaCrua);
 
+  // O `Promise.all` fica DENTRO do try: ele estava fora, entao qualquer erro de banco aqui subia
+  // para a pagina de erro do framework, que era exatamente a familia que o try existia para pegar.
+  let sistemas, fundidas, presencas, cargos, fatos, contagem, retiradas, pares;
+  try {
+    [sistemas, fundidas, presencas, cargos, fatos, contagem, retiradas, pares] =
+      await Promise.all([
+        sistemasDaPessoa(p.id),
+        absorvidas(p.id),
+        presencaPorAno(p.id),
+        cargosDaPessoa(p.id),
+        linhaDoTempo(p.id, POR_PAGINA, (pagina - 1) * POR_PAGINA),
+        quantosFatos(p.id),
+        atribuicoesSemEvidencia(p.id),
+        paresNaoUnificados(p.id),
+      ]);
+  } catch (erro) {
+    return <BancoIlegivel erro={erro} />;
+  }
+
+  const ultimaPagina = Math.max(1, Math.ceil(contagem.total / POR_PAGINA));
+  if (pagina > ultimaPagina) notFound();
   const primeiro = (pagina - 1) * POR_PAGINA + 1;
   const ultimo = Math.min(pagina * POR_PAGINA, contagem.total);
-  const temMais = pagina * POR_PAGINA < contagem.total;
+  const temMais = pagina < ultimaPagina;
 
   return (
     <>

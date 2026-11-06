@@ -181,24 +181,35 @@ select setval('pessoa_fusao_id_seq', 1, true);
 
 -- ---------------------------------------------------------------------------------------------
 -- VOTACOES, VOTOS E ORIENTACOES.
--- As cinco votacoes cobrem as CINCO leituras possiveis da linha de voto, e as duas ultimas sao
--- diferentes entre si por uma razao medida: sem orientacao aplicada ha dois mundos, e confundi-los
--- publica afirmacao sobre o partido de uma pessoa nomeada a partir de uma lacuna nossa.
---   1 e 2: orientacao do proprio partido (alinhado e contra);
---   4: orientacao herdada da federacao (e voto de abstencao, que a vw_infidelidade mantem fora de
---      "contra", e a tela tambem nao rotula);
---   3: a votacao NAO TEM orientacao nenhuma no portal (medido: 197.230 dos 295.468 votos do banco
---      de medicao estao nessa situacao, porque so 302 das 885 votacoes nominais tem orientacao);
---   5: a votacao TEM orientacao, de outra bancada, e nenhuma se aplica a esta pessoa.
+-- As sete votacoes cobrem os cinco motivos que `vw_voto_motivo` (migracao 030) produz com o dado
+-- que existe, e a razao de serem cinco esta medida: sem orientacao aplicada ha CINCO mundos, e
+-- confundi-los publica afirmacao falsa sobre o partido de uma pessoa nomeada. A rodada anterior
+-- publicou "o partido nao orientou" em 2.906 votos de 613 pessoas nomeadas por confundir dois.
+--   1 e 2: orientacao do proprio partido, alinhado e contra (motivo `aplicada`);
+--   4: orientacao herdada da federacao, com voto de abstencao, que a vw_infidelidade mantem fora
+--      de "contra" e a tela tambem nao rotula (motivo `aplicada`);
+--   3: a votacao NAO TEM orientacao nenhuma no portal (motivo `votacao_sem_orientacao`; medido:
+--      196.754 dos 295.468 votos do banco de medicao, porque so 302 das 885 votacoes nominais tem
+--      orientacao coletada, e so de 2018 e 2026);
+--   5: a votacao TEM orientacao, de outras bancadas, e nenhuma alcanca esta pessoa (motivo
+--      `bancada_nao_orientou`; 29.007 votos medidos);
+--   6: a bancada DELA orientou `Liberado` (motivo `liberado`; 2.751 votos medidos). Era o pior
+--      caso: a tela dizia que o partido nao orientou, e ele orientou LIBERAR o voto;
+--   7: a pessoa presidiu e nao votou, `Artigo 17` (motivo `presidiu`; 716 votos medidos), e a
+--      bancada dela orientou de verdade naquela votacao, que e o cruzamento que o caso exige.
+-- Os outros dois motivos da view (`casa_sem_orientacao` e `voto_sem_partido`) NAO estao aqui nem
+-- no banco de medicao: nao ha voto do Senado nem voto sem partido em lugar nenhum hoje.
 -- ---------------------------------------------------------------------------------------------
 insert into votacao (id, casa, id_externo, data, data_hora, orgao, descricao, aprovacao, nominal, coleta_id) values
  (1, 'camara', '2600001-45', '2026-03-10', '2026-03-10 19:40:00', 'PLEN', 'PL 1234/2025: aprovacao do texto base', true,  true, 2),
  (2, 'camara', '2600002-12', '2026-04-15', '2026-04-15 20:05:00', 'PLEN', 'PL 4321/2026: destaque do partido X',    false, true, 2),
  (3, 'camara', '2600003-07', '2026-05-20', '2026-05-20 18:12:00', 'PLEN', 'MPV 1100/2026: requerimento de urgencia', true,  true, 2),
  (4, 'camara', '2600004-33', '2026-06-02', '2026-06-02 21:30:00', 'PLEN', 'PEC 10/2026: segundo turno',              true,  true, 2),
- (5, 'camara', '2600005-19', '2026-06-10', '2026-06-10 17:05:00', 'PLEN', 'PLP 7/2026: votacao do substitutivo',     true,  true, 2);
+ (5, 'camara', '2600005-19', '2026-06-10', '2026-06-10 17:05:00', 'PLEN', 'PLP 7/2026: votacao do substitutivo',     true,  true, 2),
+ (6, 'camara', '2600006-21', '2026-06-17', '2026-06-17 16:40:00', 'PLEN', 'PL 99/2026: votacao em turno unico',      true,  true, 2),
+ (7, 'camara', '2600007-08', '2026-06-24', '2026-06-24 15:20:00', 'PLEN', 'PEC 3/2026: primeiro turno',              true,  true, 2);
 
-select setval('votacao_id_seq', 5, true);
+select setval('votacao_id_seq', 7, true);
 
 insert into orientacao (id, votacao_id, bancada, orientacao, coleta_id) values
  (1, 1, 'PP',                  'Sim', 4),
@@ -208,9 +219,14 @@ insert into orientacao (id, votacao_id, bancada, orientacao, coleta_id) values
  (4, 1, 'Governo',             'Não', 4),
  -- a votacao 5 tem orientacao, e nenhuma delas alcanca o PP desta pessoa
  (5, 5, 'Governo',             'Sim', 4),
- (6, 5, 'PT',                  'Sim', 4);
+ (6, 5, 'PT',                  'Sim', 4),
+ -- a votacao 6: a bancada DELA orientou, e orientou LIBERAR. A migracao 021 tira `Liberado` da
+ -- comparacao, e a tela da rodada anterior lia essa ausencia como "o partido nao orientou".
+ (7, 6, 'PP',                  'Liberado', 4),
+ -- a votacao 7: a bancada dela orientou de verdade, e ela presidiu a sessao (Artigo 17)
+ (8, 7, 'PP',                  'Sim', 4);
 
-select setval('orientacao_id_seq', 6, true);
+select setval('orientacao_id_seq', 8, true);
 
 insert into voto (id, votacao_id, pessoa_id, voto, partido, uf, data_hora, coleta_id) values
  (1, 1, 1, 'Sim',       'PP',  'MS', '2026-03-10 19:41:10', 3),
@@ -218,9 +234,12 @@ insert into voto (id, votacao_id, pessoa_id, voto, partido, uf, data_hora, colet
  (3, 3, 1, 'Sim',       'PP',  'MS', '2026-05-20 18:13:00', 3),
  (4, 4, 1, 'Abstenção', 'PP',  'MS', '2026-06-02 21:31:45', 3),
  (5, 1, 5, 'Não',       'PSD', 'PE', '2026-03-10 19:41:20', 3),
- (6, 5, 1, 'Não',       'PP',  'MS', '2026-06-10 17:06:20', 3);
+ (6, 5, 1, 'Não',       'PP',  'MS', '2026-06-10 17:06:20', 3),
+ (7, 6, 1, 'Sim',       'PP',  'MS', '2026-06-17 16:41:05', 3),
+ -- `Artigo 17`: a fonte usa este texto no lugar do voto de quem preside a sessao
+ (8, 7, 1, 'Artigo 17', 'PP',  'MS', '2026-06-24 15:21:30', 3);
 
-select setval('voto_id_seq', 6, true);
+select setval('voto_id_seq', 8, true);
 
 -- ---------------------------------------------------------------------------------------------
 -- EVENTOS E PRESENCA.
