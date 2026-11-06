@@ -28,7 +28,7 @@ import pytest
 
 from portal import db, raw
 from portal.http import Cliente
-from portal.pipeline import load
+from portal.pipeline import backfill, load
 from portal.sources import camara, senado
 from tests.test_votacoes import FIXTURES, _ler
 
@@ -395,12 +395,12 @@ def test_recarregar_a_mesma_filiacao_e_idempotente(banco, base_filiacoes):
     assert banco.execute("select count(*) from filiacao").fetchone()[0] == antes
 
 
-def test_filiacao_de_outra_fonte_nao_reescreve_o_fim_da_primeira(banco, base_filiacoes, tmp_raw):
-    """Ruling 92 e 132: discordancia de `fim` entre duas fontes e trabalho humano, nao escolha da carga.
+def test_filiacao_da_camara_nao_reescreve_o_fim_que_o_senado_publica(banco, base_filiacoes, tmp_raw):
+    """Ruling 139: data EXPLICITA vence data INFERIDA, e a Camara infere o fim do evento seguinte.
 
     A mesma pessoa com identificador nas duas casas (o estado DEPOIS de uma fusao) recebe a mesma
-    filiacao das duas fontes. A chave da 004 nao tem `fim`, entao as duas linhas nao cabem; a que
-    chegou primeiro FICA, e a carga nao escolhe por ordem de execucao.
+    filiacao das duas fontes. A chave da 004 nao tem `fim`, entao as duas linhas nao cabem, e quem
+    fica e a do Senado, que PUBLICA `DataDesfiliacao`.
     """
     pessoa = base_filiacoes.vai_e_volta
     coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
@@ -419,6 +419,91 @@ def test_filiacao_de_outra_fonte_nao_reescreve_o_fim_da_primeira(banco, base_fil
         assert str(c.fetchone()[0]) == "2015-01-01"
         c.execute("select count(*) from filiacao where pessoa_id = %s and partido = 'C'", (pessoa,))
         assert c.fetchone()[0] == 1      # o que NAO conflita entra normalmente
+
+
+# Os dados das duas fontes para a MESMA filiacao, declarados: o Senado publica o fim em 2019-03-10 e
+# a Camara o infere em 2019-03-11, porque o evento de entrada no proximo partido e o dia seguinte. E
+# a forma exata dos 5 casos medidos em 2026-11-06 (a data da Camara sempre um dia depois).
+PARTIDO_EM_CONFLITO = "ZZ"
+INICIO_EM_CONFLITO = "2015-02-01"
+FIM_DO_SENADO = "2019-03-10"
+FIM_INFERIDO_DA_CAMARA = "2019-03-11"
+
+
+def _filiacao_das_duas_fontes(banco, codigo, id_camara, nome):
+    """A mesma pessoa com identificador nas duas casas, e o corpo de cada fonte, sem carregar nada."""
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    pessoa = _pessoa(banco, nome, "senado", codigo, coleta_cadastro)
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'camara', %s, 1.0, 'fonte_direta', %s)",
+        (pessoa, id_camara, coleta_cadastro))
+    do_senado = _gravar_filiacoes(banco, codigo, nome,
+                                  [(PARTIDO_EM_CONFLITO, INICIO_EM_CONFLITO, FIM_DO_SENADO)])
+    da_camara = _gravar_historico(banco, id_camara, _payload_historico(id_camara, [
+        (57, f"{INICIO_EM_CONFLITO}T00:00", PARTIDO_EM_CONFLITO, "Exercício",
+         "Entrada - Posse de Eleito Titular"),
+        (57, f"{FIM_INFERIDO_DA_CAMARA}T00:00", "YY", "Exercício", "Alteração de partido"),
+    ]))
+    return pessoa, do_senado, da_camara
+
+
+def test_o_fim_publicado_nao_depende_da_ordem_de_chegada(banco, tmp_raw):
+    """Ruling 139, e e a assertiva que a precedencia existe para sustentar.
+
+    Duas pessoas com o MESMO conflito e as DUAS ordens de carga. Antes desta rodada, quem ficava era
+    a primeira a chegar, entao as duas pessoas publicavam `fim` DIFERENTE a partir do mesmo dado, e
+    qual delas era qual dependia de qual carga rodou antes. Agora as duas publicam o fim do SENADO.
+
+    A assertiva afirma QUAL data ficou, nao quantas linhas existem: contar linhas nao distingue
+    precedencia nenhuma, porque a chave da 004 so deixa uma linha de qualquer jeito.
+    """
+    primeiro_senado, senado_a, camara_a = _filiacao_das_duas_fontes(
+        banco, "9101", "999101", "PARLAMENTAR DO SENADO PRIMEIRO")
+    primeiro_camara, senado_b, camara_b = _filiacao_das_duas_fontes(
+        banco, "9102", "999102", "PARLAMENTAR DA CAMARA PRIMEIRO")
+
+    load.carregar_filiacoes(banco, senado_a)        # Senado antes, Camara depois
+    load.carregar_filiacoes(banco, camara_a)
+    load.carregar_filiacoes(banco, camara_b)        # Camara antes, Senado depois
+    load.carregar_filiacoes(banco, senado_b)
+
+    with banco.cursor() as c:
+        c.execute("select f.pessoa_id, f.fim, co.fonte from filiacao f "
+                  "join coleta co on co.id = f.coleta_id "
+                  "where f.partido = %s and f.inicio = %s order by f.pessoa_id",
+                  (PARTIDO_EM_CONFLITO, INICIO_EM_CONFLITO))
+        linhas = c.fetchall()
+    # a MESMA data nas duas ordens, e a proveniencia acompanha o valor publicado
+    assert [(p, str(fim), fonte) for p, fim, fonte in linhas] == [
+        (primeiro_senado, FIM_DO_SENADO, senado.FONTE),
+        (primeiro_camara, FIM_DO_SENADO, senado.FONTE),
+    ]
+    with banco.cursor() as c:
+        # a perdedora que estava CHEGANDO entra em `descartados` (o caso que ORDEM_DE_CARGA produz)
+        c.execute("select registros, descartados from coleta where id = %s", (camara_a,))
+        registros, descartados = c.fetchone()
+    assert (registros, descartados) == (2, 1)
+
+
+def test_precedencia_da_filiacao_cobre_as_duas_fontes_que_escrevem_nela(banco, base_filiacoes):
+    """Fonte de filiacao sem precedencia declarada perderia de todas as outras em silencio.
+
+    A pos-condicao recusa a linha, nomeando a fonte: e o mesmo tratamento que o projeto da a
+    vocabulario fechado, e sem ela o `else 0` do `case` decidiria por omissao.
+    """
+    assert set(load.PRECEDENCIA_DA_FILIACAO) == {senado.FONTE, camara.FONTE_API}
+    # uma linha de filiacao de uma terceira fonte, como uma carga futura a escreveria
+    coleta = _coleta(banco, "tse_cdn", "consulta_cand_2026", 1)
+    banco.execute("insert into filiacao (pessoa_id, partido, inicio, coleta_id) "
+                  "values (%s, 'XX', '2020-01-01', %s)", (base_filiacoes.uma_so, coleta))
+    with pytest.raises(ValueError, match="sem precedencia declarada"):
+        load._exigir_fonte_de_filiacao_conhecida(banco)
+    # e pelo CAMINHO REAL: a proxima carga de filiacao recusa e desfaz o que ela mesma gravaria
+    antes = banco.execute("select count(*) from filiacao").fetchone()[0]
+    with pytest.raises(ValueError, match="sem precedencia declarada"):
+        load.carregar_filiacoes(banco, base_filiacoes.coleta_real)
+    assert banco.execute("select count(*) from filiacao").fetchone()[0] == antes
 
 
 # ------------------------------------------------------------------ orgao e composicao
@@ -838,3 +923,55 @@ def test_historico_so_de_retrato_nao_deriva_filiacao_e_nao_derruba_a_carga(banco
         assert c.fetchone()[0] == 0
         c.execute("select registros, descartados from coleta where id = %s", (coleta,))
         assert c.fetchone() == (2, 2)
+
+
+# ------------------------------------------------------------------ rodada de conserto 1
+
+def test_o_piso_de_producao_dos_lideres_recusa_captura_truncada(banco):
+    """O piso saiu de 50 para 1000 quando a fonte voltou e deu 3063 (L57) e 4967 (L56).
+
+    A amostra REAL de uma pagina (100 itens) e exatamente a forma de uma captura truncada: ela passa
+    com piso explicito e tem de ser RECUSADA pelo piso de producao. Sem esta assertiva, baixar o piso
+    de volta para 50 nao quebraria nada.
+    """
+    df = camara.parse_dados((FIXTURES / "camara_lideres_L56_amostra.json").read_bytes())
+    assert df.height == 100
+    camara.validar_lideres(df, 56, minimo_linhas=100)      # com piso explicito, passa
+    with pytest.raises(ValueError, match="implausivel"):
+        camara.validar_lideres(df, 56)                     # com o piso de producao, nao
+    assert camara.MINIMO_LIDERES_PRODUCAO > 100
+
+
+def test_o_504_do_lideres_chega_ao_operador_com_a_classe(banco, tmp_raw, capsys, monkeypatch):
+    """Ruling 138: furo que o operador nao ve nao e furo declarado, e furo escondido.
+
+    A unidade REAL de `lideres_{n}`, rodada pelo caminho real do backfill, contra um cliente que da
+    504. A prova e o que o operador le: a linha de `coleta` do RECURSO com a classe
+    `FonteIndisponivel`, o recurso nomeado em `freshness`, e a rodada saindo 0 porque fonte fora do
+    ar e condicao esperada (Ruling 112).
+    """
+    from portal import cli
+    from portal.http import FonteIndisponivel
+
+    class ClienteQueDa504:
+        def para(self, fonte):
+            return self
+
+        def obter(self, url, **kwargs):
+            raise FonteIndisponivel("camara_api", url, "HTTP 504 (text/plain)")
+
+    etapas = [backfill.Etapa("camara_por_legislatura",
+                             [u for u in backfill._unidades_da_legislatura_medida(57)
+                              if u.recurso.startswith(camara.RECURSO_LIDERES_PREFIXO)])]
+    resumo = backfill.executar(banco, ClienteQueDa504(), eras=[backfill.ERA_DA_BASE],
+                               unidades=lambda _: etapas)
+    assert (resumo.unidades_com_erro, resumo.erros_de_fonte, resumo.erros_que_nao_sao_da_fonte) == (1, 1, 0)
+    with banco.cursor() as c:
+        c.execute("select fonte, recurso, status, erro_classe, caminho_raw from coleta")
+        assert c.fetchall() == [(camara.FONTE_API, camara.recurso_lideres(57), "erro",
+                                 "FonteIndisponivel", None)]
+    assert cli.main(["freshness"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "RECURSO QUEBRADO AGORA" in saida
+    assert camara.recurso_lideres(57) in saida and "FonteIndisponivel" in saida
+    assert "HTTP 504" in saida

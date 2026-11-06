@@ -1757,22 +1757,73 @@ def carregar_liderancas(conn, coleta_id: int) -> int:
 # ---------------------------------------------------------------------------------------------
 
 # Ruling 132: a chave unica da 004 e (pessoa_id, partido, inicio) e NAO inclui `fim`, e nao se mexe
-# nela. O upsert so atualiza `fim` quando a linha que esta la veio da MESMA FONTE: recoletar o mesmo
-# senador e idempotente, e a Camara nao reescreve o `fim` que o Senado publicou (nem o contrario).
-# Quando as duas fontes discordam do `fim` da mesma filiacao, a linha que chegou primeiro FICA, e a
-# segunda e NOMEADA no log e contada em `coleta.descartados`: escolher qual `fim` vale e julgamento
-# (Ruling 92), e o schema de hoje nao tem onde guardar as duas para a MESMA pessoa (para duas pessoas
-# que a fusao depois junta, ele tem, e e esse o conflito que `fusao.CONFLITO_DE_FILIACAO` registra).
+# nela. Como a chave nao tem `fim`, a MESMA pessoa nao pode ter as duas versoes do fim, e alguem tem
+# de decidir qual fica. A primeira versao desta carga deixava a linha que CHEGOU PRIMEIRO ficar, e
+# isso estava errado: a ordem da coleta nao e propriedade do dado, e fazia o fim publicado sobre
+# pessoa nomeada depender de qual carga rodou antes.
 #
-# Medido em 2026-11-06 nos 81 senadores: ZERO grupos de (partido, inicio) repetidos dentro da mesma
-# fonte, e zero nos 648 deputados da legislatura 57. O caminho de cima existe para o encontro das
-# DUAS fontes na mesma pessoa, que so acontece depois de uma fusao.
+# RULING 139: DATA EXPLICITA VENCE DATA INFERIDA, e a precedencia e por FONTE porque e a fonte que
+# determina de onde o `fim` vem:
+#
+# - `senado_api/filiacoes_{codigo}`: o fim e CAMPO publicado (`DataDesfiliacao`);
+# - `camara_api/historico_{id}`: o fim e DEDUZIDO por esta carga, do instante do evento seguinte do
+#   `/historico` (a Camara nao publica fim de filiacao em lugar nenhum).
+#
+# MEDIDO EM 2026-11-06, nas 25 pessoas que a fusao junta e que tem identificador nas duas casas: 23
+# chaves aparecem nas duas fontes, e nelas 14 trazem a MESMA data, 5 trazem datas diferentes (a da
+# Camara sempre UM DIA depois, porque o evento de entrada no proximo partido e o dia seguinte a
+# desfiliacao) e 4 tem data no Senado e nada na Camara. **ZERO** chaves tem data na Camara e nada no
+# Senado, que era o caso que invalidaria a precedencia por fonte: nao existe no dado medido, entao a
+# precedencia nunca troca uma data por um nulo.
+#
+# A FRONTEIRA COM O RULING 92, que e o que distingue os dois casos:
+#
+# - AQUI, na CARGA, e a MESMA `pessoa_id` recebendo duas linhas de mesma chave. Sabemos qual FONTE
+#   publica o fim e qual o deduz, entao a escolha e deducao e nao julgamento: ela e deterministica,
+#   declarada nesta tabela e repetivel em qualquer ordem de chegada.
+# - NA FUSAO sao DUAS `pessoa` diferentes sendo juntadas, e ali ninguem sabe qual das duas estava
+#   certa sobre a mesma filiacao: as duas linhas FICAM, nenhuma e escolhida, e o caso vai para
+#   `pessoa_fusao.movidos.conflitos` e `fusao.fusoes_com_fato_na_absorvida` como trabalho humano
+#   (Ruling 92). Medido: 9 conflitos de `fim` em 7 das 25 fusoes.
+#
+# A linha perdedora e sempre NOMEADA no log, nas duas direcoes. Ela entra em `coleta.descartados`
+# quando a perdedora e a que esta CHEGANDO (o caso que `ORDEM_DE_CARGA` produz, porque o Senado
+# carrega antes da Camara); quando a perdedora e a que ja estava, ela pertence a outra coleta, cujo
+# `descartados` foi fechado no dia em que ela de fato virou linha, e reescrever aquele numero agora
+# seria mentir sobre o que aquela carga fez.
+PRECEDENCIA_DA_FILIACAO = {
+    senado.FONTE: 2,        # publica `DataDesfiliacao`: o fim e campo da fonte
+    camara.FONTE_API: 1,    # o fim e deduzido do evento seguinte do `/historico`
+}
+
+
+def _precedencia_em_sql(expressao_da_fonte: str) -> str:
+    """A precedencia como expressao SQL, GERADA da unica tabela em Python.
+
+    Gerada, e nao escrita duas vezes: a tabela em Python e a comparacao em SQL divergiriam no
+    primeiro dia em que alguem mexesse em uma das duas, e a divergencia seria silenciosa (o portal
+    publicaria o fim de uma fonte e o log nomearia a outra como vencedora).
+    """
+    for fonte in PRECEDENCIA_DA_FILIACAO:
+        if not fonte.replace("_", "").isalnum():
+            raise ValueError(f"fonte {fonte!r} nao e um identificador simples: nao vai para SQL assim")
+    ramos = " ".join(f"when '{fonte}' then {posicao}"
+                     for fonte, posicao in sorted(PRECEDENCIA_DA_FILIACAO.items()))
+    # `else 0`: fonte desconhecida nunca vence. A pos-condicao `_exigir_fonte_de_filiacao_conhecida`
+    # e que recusa a fonte nova, para ela nao perder em silencio.
+    return f"(case {expressao_da_fonte} {ramos} else 0 end)"
+
+
+# `>=`, e nao `>`: a mesma fonte recoletada tem de atualizar (idempotencia), e e a coleta nova dela
+# que vale. Fonte de precedencia menor nao escreve, e o `where` falso do `do update` simplesmente
+# salta a linha, sem erro.
 FILIACAO_UPSERT = (
     "insert into filiacao (pessoa_id, partido, inicio, fim, coleta_id) "
     "select pessoa_id, partido, inicio, fim, %(coleta)s from stage_filiacao "
     "on conflict (pessoa_id, partido, inicio) do update set fim = excluded.fim, "
     "coleta_id = excluded.coleta_id "
-    "where (select c.fonte from coleta c where c.id = filiacao.coleta_id) = %(fonte)s"
+    "where %(precedencia)s >= "
+    + _precedencia_em_sql("(select c.fonte from coleta c where c.id = filiacao.coleta_id)")
 )
 
 FILIACAO_DE_OUTRA_FONTE = """
@@ -1783,6 +1834,28 @@ join coleta c on c.id = f.coleta_id
 where c.fonte <> %s and f.fim is distinct from s.fim
 order by s.pessoa_id, s.partido, s.inicio
 """
+
+FILIACAO_DE_FONTE_DESCONHECIDA = (
+    "select distinct c.fonte from filiacao f join coleta c on c.id = f.coleta_id "
+    "where not (c.fonte = any(%s::text[])) order by 1"
+)
+
+
+def _exigir_fonte_de_filiacao_conhecida(conn) -> None:
+    """Pos-condicao: toda linha de `filiacao` vem de uma fonte com precedencia DECLARADA.
+
+    Sem ela, uma terceira fonte de filiacao cairia no `else 0` do `case` e perderia de todas as
+    outras EM SILENCIO, que e o defeito que o Ruling 139 existe para fechar (decisao que ninguem
+    declarou). Fonte nova aqui falha alto e nomeia a fonte, como o resto do projeto faz com
+    vocabulario fechado.
+    """
+    desconhecidas = [linha[0] for linha in conn.execute(
+        FILIACAO_DE_FONTE_DESCONHECIDA, (list(PRECEDENCIA_DA_FILIACAO),))]
+    if desconhecidas:
+        raise ValueError(
+            f"filiacao vinda de fonte sem precedencia declarada: {desconhecidas}. Acrescente a fonte "
+            f"a `PRECEDENCIA_DA_FILIACAO` dizendo se ela PUBLICA o fim ou o DEDUZ (Ruling 139): sem "
+            f"isso ela perde de todas as outras em silencio")
 
 
 def _filiacoes_do_senado(conn, coleta_id: int) -> tuple[pl.DataFrame, int]:
@@ -1907,6 +1980,10 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
       `_filiacoes_do_historico`), porque a Camara nao tem endpoint de filiacao.
 
     A pessoa tem de estar carregada antes: filiacao de id sem pessoa falha alto, nomeada.
+
+    Quando as duas fontes dao `fim` diferente para a MESMA pessoa e a mesma chave, quem fica e
+    decidido por `PRECEDENCIA_DA_FILIACAO` (Ruling 139), nao pela ordem de chegada: o resultado e o
+    mesmo carregando o Senado antes da Camara ou o contrario.
     """
     linha = conn.execute("select fonte, recurso from coleta where id = %s", (coleta_id,)).fetchone()
     fonte, recurso = (linha[0], linha[1]) if linha else (None, "")
@@ -1920,20 +1997,30 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
             f"({senado.FONTE}/{senado.RECURSO_FILIACOES_PREFIXO}*) nem o historico de um deputado "
             f"({camara.FONTE_API}/{camara.RECURSO_HISTORICO_PREFIXO}*)")
 
+    minha_precedencia = PRECEDENCIA_DA_FILIACAO[fonte]
     with conn.transaction():
         _stage_e_copia(conn, "stage_filiacao", "pessoa_id bigint, partido text, inicio date, fim date",
                        df.select("pessoa_id", "partido", "inicio", "fim").unique().iter_rows())
-        # Ruling 92: a discordancia de `fim` entre duas fontes e trabalho humano, nao escolha da
-        # carga. Ela e NOMEADA no log antes de o upsert a deixar de fora, para nao desaparecer.
+        # Ruling 139: a discordancia de `fim` entre as duas fontes e resolvida por PRECEDENCIA, e a
+        # linha perdedora e nomeada no log antes de o upsert decidir, nas DUAS direcoes. Sem isto a
+        # decisao ficaria invisivel justamente onde ela muda o que o portal publica sobre pessoa
+        # nomeada.
         de_outra_fonte = conn.execute(FILIACAO_DE_OUTRA_FONTE, (fonte,)).fetchall()
         if de_outra_fonte:
-            logger.warning(
-                "%d filiacao(oes) com o mesmo (pessoa, partido, inicio) de OUTRA fonte e `fim` "
-                "diferente: a linha que ja estava fica, e esta coleta nao a reescreve. %s",
-                len(de_outra_fonte),
-                "; ".join(f"pessoa {p} {part} desde {i}: {outra} de {f}, {nosso} aqui"
-                          for f, p, part, i, outra, nosso in de_outra_fonte[:10]))
-        gravadas = conn.execute(FILIACAO_UPSERT, {"coleta": coleta_id, "fonte": fonte}).rowcount
+            for vence, rotulo in ((True, "esta coleta VENCE e reescreve o fim"),
+                                  (False, "a linha que ja estava VENCE e esta coleta nao a reescreve")):
+                casos = [linha for linha in de_outra_fonte
+                         if (minha_precedencia >= PRECEDENCIA_DA_FILIACAO.get(linha[0], 0)) is vence]
+                if casos:
+                    logger.warning(
+                        "%d filiacao(oes) com o mesmo (pessoa, partido, inicio) de OUTRA fonte e "
+                        "`fim` diferente: %s (precedencia do Ruling 139, data explicita vence data "
+                        "inferida). %s", len(casos), rotulo,
+                        "; ".join(f"pessoa {p} {part} desde {i}: {outra} de {f}, {nosso} de {fonte}"
+                                  for f, p, part, i, outra, nosso in casos[:10]))
+        gravadas = conn.execute(
+            FILIACAO_UPSERT, {"coleta": coleta_id, "precedencia": minha_precedencia}).rowcount
         conn.execute("drop table stage_filiacao")
+        _exigir_fonte_de_filiacao_conhecida(conn)
         _registrar_descartados(conn, coleta_id, max(0, linhas_do_corpo - gravadas))
     return gravadas
