@@ -87,7 +87,7 @@ from portal.pipeline import identidade
 # pega: `movidos` traz uma chave por tabela mesmo quando a contagem e zero, e a pos-condicao
 # `_exigir_nada_sobrou` reconfere linha por linha.
 TABELAS = ("pessoa_alias", "pessoa_identificador", "mandato", "candidatura", "filiacao",
-           "identidade_decisao", "voto")
+           "identidade_decisao", "voto", "presenca", "proposicao_autoria")
 
 # Os sistemas do indice unico parcial da 009 (`where sistema in ('camara','senado','tse')`). 'tcu' e
 # 'cgu' ficam de fora la porque podem ter varios identificadores por pessoa, e por isso tambem nao
@@ -102,7 +102,7 @@ LIMITE_DO_GRUPO = 2
 # Tabelas em que sobrar linha na absorvida e DEFEITO, e nao caso legitimo. Fora da lista ficam
 # `pessoa_alias` e `filiacao` (fato identico nas duas pessoas nao e movido nem apagado) e
 # `pessoa_identificador` (o 'tse' retido pelo Ruling 89).
-SEM_RESIDUO = ("mandato", "candidatura", "identidade_decisao", "voto")
+SEM_RESIDUO = ("mandato", "candidatura", "identidade_decisao", "voto", "presenca", "proposicao_autoria")
 
 # Ruling 93: identidade POR LINHA do que moveu, nao so a contagem, porque desfazer uma fusao errada
 # e correcao de dado e nao arqueologia. `mandato`, `filiacao` e `pessoa_alias` nao tem coluna que
@@ -116,6 +116,9 @@ CHAVE_DA_LINHA = {
     "identidade_decisao": "id::text",
     # a chave natural do voto: uma pessoa vota uma vez por votacao
     "voto": "votacao_id::text",
+    # presenca: uma pessoa registra presenca uma vez por evento. autoria: a chave unica da tabela
+    "presenca": "evento_id::text",
+    "proposicao_autoria": "proposicao_id::text || ':' || ordem::text",
 }
 
 # Uma reatribuicao por tabela, em constante, pelo mesmo motivo que `LIBERAR_LIGACAO_REBAIXADA` em
@@ -162,6 +165,12 @@ MOVER: dict[str, str] = {
     # dois, que e a promessa central do portal. Colisao (a mesma votacao nas duas) e recusada antes.
     "voto":
         "update voto set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
+    # a presenca e a autoria acompanham a pessoa, pelo mesmo motivo do voto. Colisao (o mesmo evento, ou a
+    # mesma proposicao, nas duas) e recusada antes.
+    "presenca":
+        "update presenca set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
+    "proposicao_autoria":
+        "update proposicao_autoria set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
 }
 
 # Ruling 92: mesma `(partido, inicio)` com `fim` diferente NAO e duplicata, e conflito de dado entre
@@ -434,6 +443,22 @@ def _exigir_sem_colisao_de_voto(conn, manter: int, absorver: int) -> None:
             f"na mesma votacao, logo uma das atribuicoes esta errada, e a fusao nao escolhe nem apaga fato")
 
 
+def _exigir_sem_colisao_de(conn, tabela: str, coluna: str, manter: int, absorver: int, o_que: str) -> None:
+    """`tabela` tem unique (`coluna`, pessoa_id) (para `proposicao_autoria`, so com pessoa): o mesmo ser humano
+    nao registra presenca duas vezes no mesmo evento nem assina duas vezes a mesma proposicao. Se as duas
+    pessoas tem linha na mesma `coluna`, uma das duas atribuicoes esta errada e a fusao nao escolhe nem apaga."""
+    conflito = conn.execute(
+        f"select a.id, b.id, a.{coluna} from {tabela} a join {tabela} b on b.pessoa_id = %(manter)s "
+        f"and b.{coluna} = a.{coluna} where a.pessoa_id = %(absorver)s order by a.id limit 1",
+        {"manter": manter, "absorver": absorver}).fetchone()
+    if conflito is not None:
+        da_absorvida, da_mantida, chave = conflito
+        raise ValueError(
+            f"as duas pessoas tem {tabela} {o_que} ({chave}): a linha {da_absorvida} e da pessoa {absorver} e a "
+            f"{da_mantida} e da pessoa {manter}. O mesmo ser humano nao aparece duas vezes ai, logo uma das "
+            f"atribuicoes esta errada, e a fusao nao escolhe nem apaga fato")
+
+
 def _coleta_da_evidencia(conn, absorver: int, coleta_da_pessoa: int) -> int:
     """A coleta do TSE que trouxe o cpf_hash do elo, que e a proveniencia honesta desta linha.
 
@@ -565,6 +590,8 @@ def executar(conn, manter: int, absorver: int, evidencia: str) -> int:
         _exigir_sem_colisao_de_vaga(conn, manter, absorver)
         _exigir_sem_colisao_de_mandato(conn, manter, absorver)
         _exigir_sem_colisao_de_voto(conn, manter, absorver)
+        _exigir_sem_colisao_de(conn, "presenca", "evento_id", manter, absorver, "no mesmo evento")
+        _exigir_sem_colisao_de(conn, "proposicao_autoria", "proposicao_id", manter, absorver, "na mesma proposicao")
 
         # Lido ANTES de mover, senao nao ha o que ler depois. A coleta da evidencia depende de a
         # absorvida AINDA ter as decisoes dela: era aqui que estava o defeito da primeira versao.

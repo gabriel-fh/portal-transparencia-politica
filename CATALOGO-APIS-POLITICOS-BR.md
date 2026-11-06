@@ -104,7 +104,7 @@ Verificados ao vivo em 04/11/2026:
 |---|---|---|
 | `deputados/csv/deputados.csv` | 1,4 MB | 7.889 deputados de toda a história, com nome civil, nascimento, naturalidade |
 | `votacoesVotos/csv/votacoesVotos-2026.csv` | 17,6 MB | Todo voto nominal do ano, um registro por deputado por votação |
-| `eventosPresencaDeputados/csv/eventosPresencaDeputados-2026.csv` | 9,9 MB | **Presença e ausência evento a evento**. É a fonte de "faltou tal dia" |
+| `eventosPresencaDeputados/csv/eventosPresencaDeputados-2026.csv` | 9,9 MB | **Só presentes, 5 colunas, sem nenhuma linha de ausência** (medido em 2026-11-05). A afirmação anterior desta linha, "presença e ausência evento a evento", era falsa e foi escrita por mim antes de medir. Logo **não existe denominador nesta fonte**: 788 de 3225 eventos de 2025 (24%) não têm linha de presença nenhuma, comissão tem membros que a fonte não publica, e 94 dos 648 deputados da legislatura 57 não aparecem em sessão deliberativa alguma em 2025 (suplentes que não assumiram), então um denominador por termo publicaria "faltou 100%" deles |
 | `proposicoesAutores/csv/proposicoesAutores-2026.csv` | 15,1 MB | Autoria de proposições do ano |
 
 Outros conjuntos: `deputadosOcupacoes`, `deputadosProfissoes`, `orgaosDeputados-L{leg}`,
@@ -775,7 +775,7 @@ quando você compara gasto ao longo de anos.
 | Outros cargos eletivos na carreira | Câmara `/deputados/{id}/mandatosExternos` | OK |
 | **Como votou em cada projeto** | Câmara `/votacoes/{id}/votos` ou `votacoesVotos-{ano}.csv`; Senado `/votacao` | OK |
 | Se votou contra a própria liderança | Câmara `/votacoes/{id}/orientacoes`; Senado `/plenario/votacao/orientacaoBancada/{data}` | OK |
-| **Se faltou, e em que dia** | Câmara `eventosPresencaDeputados-{ano}.csv`; Senado `/senador/{codigo}/licencas` e `/plenario/resultado/{data}` | OK |
+| **Se faltou, e em que dia** | Câmara `eventosPresencaDeputados-{ano}.csv`; Senado `/senador/{codigo}/licencas` e `/plenario/resultado/{data}` | **Parcial.** O arquivo da Câmara traz só presentes, então "presente em N sessões" sai direto e o percentual de falta exige exercício real, que vem de `/deputados/{id}/historico`. A licença do Senado é utilizável (medido: 5 senadores, 90 licenças, 84 de atividade parlamentar, todas com `DataFim`), mas o Senado não tem fonte de presença evento a evento |
 | O que propôs | Câmara `/proposicoes/{id}/autores`; Senado `/processo` e `/autor/lista/atual` | OK |
 | O que relatou | Senado `/processo/relatoria`, `/materia/distribuicao/relatoria/{sigla}` | OK |
 | Em que comissões está e com que cargo | Câmara `/deputados/{id}/orgaos`; Senado `/senador/{codigo}/comissoes` e `/cargos` | OK |

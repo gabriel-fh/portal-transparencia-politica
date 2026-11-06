@@ -1045,3 +1045,104 @@ def test_mandatos_de_mesmo_inicio_e_codigos_diferentes_nao_impedem_a_fusao(banco
     fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
     assert banco.execute("select count(*) from mandato where pessoa_id = %s and inicio = %s",
                          (b.manter, date(2019, 2, 1))).fetchone()[0] == 2
+
+
+# --------------------------------------------------------------------------------------------
+# Tarefa 10: `presenca` e `proposicao_autoria` tem chave estrangeira para pessoa
+# --------------------------------------------------------------------------------------------
+
+def _evento(conn, id_externo="e-1") -> int:
+    return conn.execute(
+        "insert into evento (casa, id_externo, data, data_hora, tipo, situacao, deliberativo, coleta_id) values "
+        "('camara', %s, '2025-03-01', '2025-03-01 10:00', 'Sessão Deliberativa', 'Encerrada', true, %s) returning id",
+        (id_externo, _coleta(conn, "camara_teste"))).fetchone()[0]
+
+
+def _presenca(conn, pessoa_id, evento_id):
+    conn.execute("insert into presenca (evento_id, pessoa_id, coleta_id) values (%s, %s, %s)",
+                 (evento_id, pessoa_id, _coleta(conn, "camara_teste")))
+
+
+def _proposicao(conn, id_externo="p-1") -> int:
+    return conn.execute(
+        "insert into proposicao (casa, id_externo, sigla_tipo, data_apresentacao, coleta_id) values "
+        "('camara', %s, 'PL', '2025-03-01', %s) returning id", (id_externo, _coleta(conn, "camara_teste"))).fetchone()[0]
+
+
+def _autoria(conn, pessoa_id, proposicao_id, ordem=1):
+    conn.execute(
+        "insert into proposicao_autoria (proposicao_id, ordem, pessoa_id, codigo_tipo_autor, tipo_autor, nome_autor, "
+        "proponente, coleta_id) values (%s, %s, %s, '10000', 'Deputado(a)', 'X', true, %s)",
+        (proposicao_id, ordem, pessoa_id, _coleta(conn, "camara_teste")))
+
+
+def test_fusao_move_presenca_e_autoria_da_absorvida(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    _presenca(banco, b.absorver, _evento(banco, "e-1"))
+    _presenca(banco, b.manter, _evento(banco, "e-2"))
+    _autoria(banco, b.absorver, _proposicao(banco, "p-1"))
+    _autoria(banco, b.absorver, _proposicao(banco, "p-2"))
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    for tabela, esperado_mantida in (("presenca", 2), ("proposicao_autoria", 2)):
+        assert banco.execute(f"select count(*) from {tabela} where pessoa_id = %s", (b.absorver,)).fetchone()[0] == 0
+        assert banco.execute(f"select count(*) from {tabela} where pessoa_id = %s", (b.manter,)).fetchone()[0] == esperado_mantida
+    movidos = banco.execute("select movidos from pessoa_fusao where absorvida = %s", (b.absorver,)).fetchone()[0]
+    assert movidos["presenca"] == 1 and movidos["proposicao_autoria"] == 2
+    # Ruling 93: a identidade POR LINHA do que moveu, nao so a contagem (a chave natural: proposicao e ordem)
+    prop_ids = [r[0] for r in banco.execute("select id from proposicao order by id")]
+    assert movidos["linhas"]["proposicao_autoria"] == sorted(f"{p}:1" for p in prop_ids)
+    assert movidos["linhas"]["presenca"] == [str(banco.execute("select id from evento where id_externo = 'e-1'").fetchone()[0])]
+
+
+def test_presenca_das_duas_pessoas_no_mesmo_evento_impede_a_fusao(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    e = _evento(banco)
+    _presenca(banco, b.manter, e)
+    _presenca(banco, b.absorver, e)
+    with pytest.raises(ValueError, match="presenca no mesmo evento"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from pessoa_fusao").fetchone()[0] == 0
+
+
+def test_autoria_das_duas_pessoas_na_mesma_proposicao_impede_a_fusao(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    p = _proposicao(banco)
+    _autoria(banco, b.manter, p, 1)
+    _autoria(banco, b.absorver, p, 2)
+    with pytest.raises(ValueError, match="proposicao_autoria na mesma proposicao"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from proposicao_autoria where pessoa_id = %s", (b.absorver,)).fetchone()[0] == 1
+
+
+def test_autor_institucional_nao_atrapalha_a_fusao(banco, base_deputado_e_senador):
+    """Autoria sem pessoa (`pessoa_id` nulo) nao e de ninguem: nao e movida nem conta como colisao."""
+    b = base_deputado_e_senador
+    p = _proposicao(banco)
+    for ordem in (1, 2):
+        banco.execute(
+            "insert into proposicao_autoria (proposicao_id, ordem, codigo_tipo_autor, tipo_autor, nome_autor, proponente, coleta_id) "
+            "values (%s, %s, '30000', 'Poder Executivo', 'Poder Executivo', false, %s)", (p, ordem, _coleta(banco, "camara_teste")))
+    _autoria(banco, b.absorver, p, 3)
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    assert banco.execute("select count(*) from proposicao_autoria where pessoa_id is null").fetchone()[0] == 2
+
+
+def test_presenca_e_autoria_na_absorvida_sao_visiveis_de_fora(banco, base_deputado_e_senador):
+    b = base_deputado_e_senador
+    fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
+    _presenca(banco, b.absorver, _evento(banco))
+    _autoria(banco, b.absorver, _proposicao(banco))
+    achados = fusao.fusoes_com_fato_na_absorvida(banco)
+    assert (b.manter, b.absorver, "presenca", 1) in achados and (b.manter, b.absorver, "proposicao_autoria", 1) in achados
+
+
+@pytest.mark.parametrize("tabela", ["presenca", "proposicao_autoria"])
+def test_pos_condicao_de_residuo_pega_a_tabela_esquecida(banco, base_deputado_e_senador, monkeypatch, tabela):
+    b = base_deputado_e_senador
+    if tabela == "presenca":
+        _presenca(banco, b.absorver, _evento(banco))
+    else:
+        _autoria(banco, b.absorver, _proposicao(banco))
+    monkeypatch.setitem(fusao.MOVER, tabela, "select 1 where %(manter)s::bigint is null and %(absorver)s::bigint is null")
+    with pytest.raises(fusao.ResiduoDeFusao, match=f"{tabela} com 1 linha"):
+        fusao.executar(banco, b.manter, b.absorver, "cpf_hash")
