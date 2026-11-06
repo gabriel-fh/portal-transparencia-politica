@@ -217,6 +217,34 @@ test("campo suprimido pela fonte aparece cinza, e nao como ausencia da pessoa", 
   await expect(cand).toContainText("não foi possível consultar");
 });
 
+// A DIRECAO QUE FALTAVA, e foi ela que deixou passar o escopo errado: forcar `tem_cpf` e
+// `tem_nascimento` para falso fazia TODA candidatura de TODA pessoa exibir as duas frases, e os
+// dois mutantes sobreviveram com o portao verde. Candidatura COM o dado nao pode exibir frase de
+// ausencia nenhuma.
+test("candidatura com CPF e com nascimento nao exibe frase de ausencia", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  const com = page.getByTestId("fato").filter({ hasText: "Candidatura em 2022" });
+  await expect(com).toHaveCount(1);
+  await expect(com).not.toContainText("cruzamento por CPF");
+  await expect(com).not.toContainText("não publicou data de nascimento");
+});
+
+// E o ESCOPO da frase e o da medicao: "nesta eleicao" so quando o ano inteiro esta sem CPF. Na
+// fixture, 2024 tem uma candidatura so e ela nao tem CPF (ano inteiro), e 2022 tem uma com CPF e
+// outra sem (por linha). Medido no banco de medicao: 1998 publicou CPF em 14.630 de 15.092
+// linhas, e a frase forte saia la, na pagina de uma pessoa nomeada.
+test("a frase do CPF diz o escopo que o dado sustenta", async ({ page }) => {
+  await page.goto(`/politico/${ID_VEREADOR}`);
+  const anoInteiro = page.getByTestId("fato").filter({ hasText: "Candidatura em 2024" });
+  await expect(anoInteiro).toContainText("em nenhuma linha desta eleição");
+
+  await page.goto(`/politico/${ID_DUAS_PRESENCAS}`);
+  const soEstaLinha = page.getByTestId("fato").filter({ hasText: "Candidatura em 2022" });
+  await expect(soEstaLinha).toHaveCount(1);
+  await expect(soEstaLinha).toContainText("não publicou o CPF nesta candidatura");
+  await expect(soEstaLinha).not.toContainText("desta eleição");
+});
+
 // Regra 7, e a divida da `freshness`: o rodape diz de quando e a copia que o NUCLEO usa, e nao so
 // quando a coleta rodou, e mostra a fonte que esta caindo agora com a classe da excecao.
 test("rodape separa a fonte que caiu, com a classe, e a copia que o nucleo usa", async ({ page }) => {

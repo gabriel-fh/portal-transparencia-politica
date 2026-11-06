@@ -273,6 +273,15 @@ const LINHA_DO_TEMPO = `
                             'coligacao', k.coligacao, 'situacao_cand', k.situacao_cand,
                             'situacao_turno', k.situacao_turno,
                             'tem_cpf', (k.cpf_hash is not null),
+                            -- O ESCOPO DA FRASE SAI DAQUI, e nao de um palpite da tela. A lacuna
+                            -- de CPF e POR LINHA: em 1998 a fonte publicou CPF em 14.630 de
+                            -- 15.092 linhas, e a tela dizia "a fonte nao publicou o CPF nesta
+                            -- eleicao" na pagina de uma pessoa nomeada daquele ano. So quando o
+                            -- ano inteiro esta sem CPF a frase forte e verdadeira, e o unico ano
+                            -- assim entre os seis medidos e 1994 (12.035 de 12.035 sem CPF).
+                            'ano_sem_cpf',
+                            not exists (select 1 from candidatura kz
+                                         where kz.ano = k.ano and kz.cpf_hash is not null),
                             'tem_nascimento', (k.nascimento is not null)),
          c.url, c.dt_coleta
     from candidatura k

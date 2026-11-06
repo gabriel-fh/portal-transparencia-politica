@@ -194,9 +194,15 @@ function Candidatura({ d, sexo }: { d: Fato["dados"]; sexo: string | null }) {
       {!d.tem_cpf && (
         // Medido: o TSE suprimiu o CPF em 100% das 463.914 linhas de 2024, a eleicao dos vereadores
         // e prefeitos atuais. Sem CPF o cruzamento com antecedentes nao roda, e isso e da fonte.
+        //
+        // O ESCOPO DA FRASE E O DA MEDICAO, e nada alem: "nesta eleicao" so quando o ano inteiro
+        // esta sem CPF (1994 e o unico assim entre os seis medidos). Em 1998 a fonte publicou CPF
+        // em 14.630 de 15.092 linhas, e a frase forte saia na pagina de uma pessoa nomeada daquele
+        // ano, afirmando sobre a fonte algo que a fonte desmente.
         <p className="par">
           <span className="cinza">
-            cruzamento por CPF: não foi possível consultar, a fonte não publicou o CPF nesta eleição
+            cruzamento por CPF: não foi possível consultar, a fonte não publicou o CPF{" "}
+            {d.ano_sem_cpf ? "em nenhuma linha desta eleição" : "nesta candidatura"}
           </span>
         </p>
       )}
