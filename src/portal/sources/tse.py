@@ -21,6 +21,7 @@ separador ';'. O CDN responde o zip como application/zip.
 import hashlib
 import hmac
 import io
+import logging
 import zipfile
 
 import polars as pl
@@ -28,6 +29,8 @@ import polars as pl
 from portal import raw
 from portal.config import Settings
 from portal.http import Cliente
+
+logger = logging.getLogger(__name__)
 
 FONTE = "tse_cdn"
 URL_CAND = "https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_{ano}.zip"
@@ -105,13 +108,42 @@ def _ler_csv(z: zipfile.ZipFile, nome: str) -> pl.DataFrame:
     )
 
 
-def parse_candidatos(zip_bytes: bytes) -> pl.DataFrame:
+# Quantos CSV por UF cada tipo de ano traz, medido no formato que a fonte publica. Ano GERAL: 27 UF
+# mais ZZ (exterior), mais o agregado BRASIL fora desta conta, ou seja 29 arquivos no zip. Ano
+# MUNICIPAL: 26, porque o DF NAO TEM MUNICIPIOS e nao entra, e nao ha exterior em eleicao municipal,
+# mais o agregado, ou seja 28 no zip. A armadilha e justamente essa assimetria: quem espera 27 em
+# ano municipal rejeita corpo bom, e quem espera 26 em ano geral aceita corpo truncado.
+CSVS_POR_UF_GERAL = 28
+CSVS_POR_UF_MUNICIPAL = 26
+
+
+def csvs_por_uf_esperados(ano: int) -> int:
+    """Quantos CSV por UF o zip deste ano deve trazer, sem contar o agregado BRASIL."""
+    minimo_linhas_producao(ano)   # recusa ano sem eleicao com a mesma mensagem do resto do modulo
+    return CSVS_POR_UF_MUNICIPAL if ano % 4 == 0 else CSVS_POR_UF_GERAL
+
+
+def parse_candidatos(zip_bytes: bytes, ano: int | None = None) -> pl.DataFrame:
     """Concatena os CSV por UF do zip (ignora o PDF), tudo como texto.
 
     O agregado `consulta_cand_{ano}_BRASIL.csv` e a uniao EXATA dos CSV por UF, entao ele e usado
     SO como alternativa, nunca junto: ler os dois contaria cada candidatura duas vezes (foi assim
     que 21017 candidaturas de 2026 foram afirmadas como 42034). Zip que traga so o agregado e corpo
     completo e passa pelo agregado; zip sem nenhum csv levanta.
+
+    `ano` faz a conferencia da CONTAGEM de arquivos por UF, e sem ele a preferencia pelos csv por UF
+    pode descartar o agregado completo. O caso: zip MISTO, com alguns csv por UF mais o BRASIL
+    inteiro. `por_uf` ganhava, as UF que faltavam sumiam, e em ano SEM PISO DE LINHAS a validacao nao
+    olha a altura (medido: `validar_candidatos(5 linhas, 1998)` devolve 'parcial' sem reclamar,
+    contra `ValueError` em 2026). Como `ANO_MAIS_ANTIGO_MEDIDO` e 2010, DEZ das 19 eras nao tem piso,
+    e o resultado seria 1998 entrando como copia valida com uma fracao do dado, com o mesmo rotulo
+    'parcial' do 1998 completo. Com a contagem conferida, o agregado completo ganha do conjunto por
+    UF incompleto.
+
+    PONTO CEGO DECLARADO, e ele continua sendo a divida do piso que o brief declarou: zip com
+    conjunto por UF incompleto e SEM o agregado, em ano sem piso, ainda entra como 'parcial'. Nao ha
+    de onde tirar o dado que falta, e inventar piso de linhas para os dez anos nao medidos faria uma
+    era legitima ser recusada por um numero chutado.
 
     A conferencia da coluna de CPF mora AQUI, e nao em `proteger_cpf`, porque e aqui que ela tem
     como falar do corpo: sem ela, um corpo sem `NR_CPF_CANDIDATO` morria com o `ColumnNotFoundError`
@@ -125,7 +157,17 @@ def parse_candidatos(zip_bytes: bytes) -> pl.DataFrame:
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
         csvs = [n for n in sorted(z.namelist()) if n.lower().endswith(".csv")]
         por_uf = [n for n in csvs if not n.lower().endswith("_brasil.csv")]
+        agregado = [n for n in csvs if n.lower().endswith("_brasil.csv")]
         usados = por_uf or csvs
+        if ano is not None and por_uf and agregado and len(por_uf) < csvs_por_uf_esperados(ano):
+            # zip misto com conjunto por UF incompleto: o agregado e a uniao EXATA do conjunto
+            # completo, entao ele tem o que falta e as outras UF nao somem em silencio
+            logger.warning(
+                "zip do TSE %s traz %d csv por UF (esperado %d) mais o agregado: usando o AGREGADO, "
+                "porque o conjunto por UF esta incompleto e sumiria com %d UF. Por UF: %s",
+                ano, len(por_uf), csvs_por_uf_esperados(ano), csvs_por_uf_esperados(ano) - len(por_uf),
+                por_uf[:5])
+            usados = agregado
         if not usados:
             raise ValueError("zip do TSE sem nenhum csv")
         quadros = [_ler_csv(z, nome) for nome in usados]
@@ -168,6 +210,6 @@ def coletar_candidatos(conn, cliente: Cliente, ano: int, *, minimo_linhas: int |
     """
     minimo_linhas_producao(ano)   # recusa ano sem eleicao antes de baixar
     url = URL_CAND.format(ano=ano)
-    df = parse_candidatos(cliente.obter(url, tipo_esperado=TIPO_ZIP))
+    df = parse_candidatos(cliente.obter(url, tipo_esperado=TIPO_ZIP), ano)
     status = validar_candidatos(df, ano, minimo_linhas=minimo_linhas)
     return raw.gravar(conn, FONTE, f"consulta_cand_{ano}", url, df, status=status)

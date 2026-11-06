@@ -125,6 +125,23 @@ class InvarianteViolada(RuntimeError):
 # pos-condicao pega a transicao faltando.
 LIBERAR_LIGACAO_REBAIXADA = "update candidatura set pessoa_id = null where id = %s and pessoa_id = %s"
 
+# A TERCEIRA escrita do rebaixamento, pela chave que quem parte da LIGACAO tem (candidatura e
+# pessoa) em vez da chave do registro (sistema e id_externo), que e a que `resolver` usa na linha
+# equivalente. Ruling 89, com a razao escrita la: a linha tem de ficar no estado final (chave da
+# pessoa antiga, evidencia morta) SEM apontar para candidatura que nao e mais dela.
+#
+# Constante porque o reparo de `backfill.reparar_identidade` precisa dela: ele parte de
+# `ligacoes_sem_decisao_ativa`, que devolve (candidatura, pessoa), e nao do registro. Sem esta
+# escrita o reparo fazia UMA das tres e a docstring dele dizia que fazia "exatamente" o mesmo que o
+# rebaixamento, o que deixava identificador apontando para candidatura que nao e mais daquela
+# pessoa, com o metodo automatico intacto: o estado que o Ruling 89 foi escrito para impedir, e que
+# nenhuma das duas invariantes exportadas pega (as duas olham `candidatura.pessoa_id` contra
+# `identidade_decisao`).
+SOLTAR_PONTEIRO_REBAIXADO = (
+    "update pessoa_identificador set candidatura_id = null, metodo = %s "
+    "where sistema = %s and candidatura_id = %s and pessoa_id = %s and revisor is null"
+)
+
 INVARIANTE_ATRIBUICAO = """
 select 'ligacao publicada sem decisao ativa que a prove' as falha, c.id, c.pessoa_id, null::bigint
 from candidatura c

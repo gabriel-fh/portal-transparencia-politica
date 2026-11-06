@@ -463,12 +463,19 @@ def test_senado_nominal_e_o_que_a_fonte_declara_e_nao_o_que_ha_de_voto(banco, tm
                          ).fetchone()[0] == 0
 
 
-def test_senado_voto_de_senador_sem_pessoa_falha_nomeando_o_codigo(banco, tmp_raw, base_votos):
+def test_senado_voto_de_senador_sem_pessoa_falha_nomeando_o_codigo_e_o_comando(banco, tmp_raw, base_votos):
+    """E a mensagem diz COMO OBTER, o que so passou a ser possivel com a porta do achado 8.
+
+    Quem vota e nao esta na lista em exercicio e o ex-senador do Ruling 95, e ate esta rodada nao
+    havia comando nenhum que o trouxesse: a mensagem nomeava o codigo e o operador ficava sem saida.
+    Agora ela aponta `collect --senado-legislatura N`, que existe.
+    """
     itens = json.loads(_ler("senado_votacao_amostra.json"))
     itens[0]["votos"][0]["codigoParlamentar"] = 99999
     cid = _gravar(banco, senado.FONTE, "votacoes_20250101_20250301", senado.parse_votacoes(json.dumps(itens).encode()))
-    with pytest.raises(ValueError, match="99999"):
+    with pytest.raises(ValueError, match="99999") as erro:
         load.carregar_senado_votos(banco, cid)
+    assert "collect --senado-legislatura" in str(erro.value)
 
 
 def test_senado_voto_fora_do_vocabulario_falha(banco, tmp_raw, base_votos):

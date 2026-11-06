@@ -262,6 +262,53 @@ def unidades_de_legislatura(legislaturas: Collection[int]) -> list[Etapa]:
     ]) for n in sorted(set(legislaturas))]
 
 
+def unidades_de_votacao_do_senado(inicio: date, fim: date) -> list[Etapa]:
+    """A janela de votacoes do Senado, que porta nenhuma do entrypoint alcancava (achado 8).
+
+    `ORDEM_DE_CARGA` tem passo para este recurso desde a Tarefa 9 e `senado.coletar_votacoes` tem
+    teste proprio, e ainda assim nenhum registro de unidades o produzia: medido na base real, a
+    tabela `votacao` tem 17549 linhas da Camara e NENHUMA do Senado, e `senado_api` tem zero
+    `votacoes_*`. Fonte implementada e inalcancavel pelo `cli` e exatamente o que o Ruling 108 diz
+    que o `cli` existe para acabar.
+
+    A janela e conferida AQUI, antes de existir unidade, pela mesma razao que ano sem eleicao nao
+    recebe unidade do TSE: `coletar_votacoes` recusaria com `ValueError` antes da rede, e
+    `_rodar_unidade` gravaria isso como `erro` da fonte, que e erro que nao e erro de fonte. A regra
+    tem uma definicao so, em `senado.exigir_janela_de_votacao`.
+
+    O nome da etapa inclui a janela, porque o conjunto de unidades dela E a janela: duas janelas
+    diferentes sao duas etapas, e a retomada de uma nao salta a outra.
+    """
+    senado.exigir_janela_de_votacao(inicio, fim)
+    return [Etapa(f"senado_votacoes_{inicio:%Y%m%d}_{fim:%Y%m%d}", [
+        Unidade(senado.FONTE, senado.recurso_votacoes(inicio, fim), f"{senado.BASE}/votacao",
+                partial(_coletar_votacoes_do_senado, inicio=inicio, fim=fim)),
+    ])]
+
+
+def unidades_de_legislatura_do_senado(legislaturas: Collection[int]) -> list[Etapa]:
+    """A listagem de quem teve mandato na legislatura do Senado, em exercicio ou nao (achado 8).
+
+    E o que cadastra o EX-SENADOR QUE VOTOU (Ruling 95): `carregar_senado_senadores` aceita esta
+    coleta e so cria pessoa para codigo que ainda nao tem identificador 'senado'. Medido na fonte, a
+    legislatura 57 contem os 10 codigos que votaram em 2025 e nao estao na lista em exercicio. Sem
+    esta porta, a votacao do Senado traz voto de quem nao tem pessoa no banco.
+    """
+    return [Etapa(f"senado_legislatura_{n}", [
+        Unidade(senado.FONTE, senado.recurso_senadores_legislatura(n),
+                f"{senado.BASE}/senador/lista/legislatura/{n}",
+                partial(_coletar_senadores_legislatura, legislatura=n)),
+    ]) for n in sorted(set(legislaturas))]
+
+
+def _coletar_votacoes_do_senado(conn, cliente, *, inicio: date, fim: date) -> int:
+    return senado.coletar_votacoes(conn, cliente, inicio, fim)
+
+
+def _coletar_senadores_legislatura(conn, cliente, *, legislatura: int) -> int:
+    return senado.coletar_senadores_legislatura(conn, cliente, legislatura)
+
+
 def _coletar_legislatura(conn, cliente, *, legislatura: int) -> int:
     return camara.coletar_deputados_legislatura(conn, cliente, legislatura)
 
@@ -931,9 +978,23 @@ def reparar_identidade(conn: psycopg.Connection) -> int:
     A invariante do Ruling 84 tem dois ramos, e so um deles tem reparo que nao e julgamento:
 
     1. LIGACAO PUBLICADA SEM DECISAO ATIVA: o portal mostra atribuicao sem prova. O reparo seguro e
-       tirar a publicacao (`pessoa_id = null`), que e exatamente o que o rebaixamento do Ruling 78 ja
-       faz quando a evidencia morre, pela mesma constante (`LIBERAR_LIGACAO_REBAIXADA`). Nada e
-       perdido: se a pessoa certa for aquela, a proxima rodada religa COM evidencia.
+       tirar a publicacao (`pessoa_id = null`) E SOLTAR O PONTEIRO do identificador daquele par
+       (`pessoa_identificador.candidatura_id = null`, com o metodo rebaixado), que e o que o
+       rebaixamento do Ruling 78 faz quando a evidencia morre, pelas mesmas duas constantes
+       (`LIBERAR_LIGACAO_REBAIXADA` e `SOLTAR_PONTEIRO_REBAIXADO`). Nada e perdido: se a pessoa certa
+       for aquela, a proxima rodada religa COM evidencia, e o upsert de `resolver` reescreve o
+       ponteiro.
+
+       A SEGUNDA ESCRITA NAO E OPCIONAL, e a revisao mediu a falta dela: sem o ponteiro soltar, um
+       `pessoa_identificador` segue apontando para candidatura que nao e mais daquela pessoa, com o
+       metodo automatico intacto. E o estado que o Ruling 89 foi escrito para impedir, e NENHUMA das
+       duas invariantes exportadas o pega (as duas olham `candidatura.pessoa_id` contra
+       `identidade_decisao`), entao ele e residuo silencioso e nao falha. Que o residuo PROVAVELMENTE
+       se apague sozinho na proxima rodada nao basta: invariante mantida por implicacao em vez de
+       imposta foi a origem de quatro defeitos da Tarefa 8.
+
+       A chave aqui e (candidatura, pessoa), e nao (sistema, id_externo) como em `resolver`, porque o
+       reparo parte da LIGACAO: `ligacoes_sem_decisao_ativa` devolve o par, nao o registro.
     2. DECISAO ATIVA SEM A LIGACAO CORRESPONDENTE: a decisao diz uma pessoa e a ligacao diz outra (ou
        ninguem). Aqui nao existe reparo por calculo. Escolher qual das duas vale e julgamento de
        MERITO, e este modulo nao o faz: a funcao RECUSA, nomeia as linhas, e para.
@@ -957,6 +1018,9 @@ def reparar_identidade(conn: psycopg.Connection) -> int:
     with conn.transaction():
         for candidatura_id, pessoa_id in sem_prova:
             conn.execute(identidade.LIBERAR_LIGACAO_REBAIXADA, (candidatura_id, pessoa_id))
+            conn.execute(identidade.SOLTAR_PONTEIRO_REBAIXADO,
+                         (identidade.METODO_PERDIDO, identidade.SISTEMA_TSE,
+                          candidatura_id, pessoa_id))
     return len(sem_prova)
 
 

@@ -11,7 +11,7 @@ O que estes testes medem, e o que NAO medem:
   naquele ano. Mais um teste de ponta a ponta que leva o zip real do TSE pela unidade real ate a
   mensagem do validador real, para provar que o registro chama o coletor de verdade.
 """
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 import io
 import socket
@@ -413,6 +413,30 @@ def test_copia_valida_posterior_limpa_o_motivo_da_falha(banco, tmp_raw):
         "select status, erro_classe, erro_msg from coleta where fonte = 'tse_cdn'"
     ).fetchone() == ("ok", None, None)
     assert db.falhas_por_recurso(banco) == []        # nao esta quebrado agora
+
+
+def test_falha_superada_em_OUTRO_dia_nao_conta_como_quebrado_agora(banco, tmp_raw):
+    """A fonte que caiu em marco e voltou em abril nao e problema de hoje.
+
+    Este teste existe porque a MUTACAO o pediu: o teste do mesmo dia nao defendia o filtro. No mesmo
+    dia a linha e SUBSTITUIDA e nao sobra erro nenhum, entao remover o filtro de "sem copia valida
+    mais nova" mantinha a suite verde. O caso que separa os dois e o de dias diferentes, em que as
+    duas linhas ficam no banco de proposito (a proveniencia por dia e o registro autoritativo) e a
+    antiga nao pode afogar o que esta quebrado agora.
+    """
+    marco = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    abril = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", None, "erro", None, None,
+                        dt_coleta=marco, erro_classe="FonteIndisponivel", erro_msg="HTTP 503")
+    assert [recurso for _, recurso, *_ in db.falhas_por_recurso(banco)] == ["consulta_cand_2026"]
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 21017, None,
+                        dt_coleta=abril)
+    assert banco.execute("select count(*) from coleta").fetchone() == (2,)   # as duas linhas ficam
+    assert db.falhas_por_recurso(banco) == []
+    # e o erro de OUTRO recurso, que nao teve copia nova, continua sendo quebrado agora
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2022", "u", None, "erro", None, None,
+                        dt_coleta=marco, erro_classe="ShapeError", erro_msg="width 3 contra 2")
+    assert [recurso for _, recurso, *_ in db.falhas_por_recurso(banco)] == ["consulta_cand_2022"]
 
 
 def test_coleta_que_nao_e_erro_recusa_motivo_de_falha(banco, tmp_raw):
@@ -1204,6 +1228,108 @@ def test_coletar_a_legislatura_e_carregar_na_mesma_rodada_destrava_o_ano(banco, 
     assert backfill.lacunas_de_mandato(banco, [2018]) == {}
 
 
+# ------------------------------------------------------------------------------------------------
+# Achado 8: as duas fontes implementadas que o entrypoint nao alcancava
+# ------------------------------------------------------------------------------------------------
+def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw):
+    """A medicao do achado 8, virada em teste: coletor sem porta e dado que nunca chega.
+
+    Medido na base real antes do conserto: `votacao` tinha 17549 linhas da Camara e NENHUMA do
+    Senado, e `senado_api` tinha zero `votacoes_*` e zero `senadores_legislatura_*`, depois de
+    rodarem todas as portas que o `cli` oferecia. `ORDEM_DE_CARGA` ja tinha passo para os dois.
+
+    `camara.coletar_blocos` fica de fora de proposito e e o unico: a base usa a lista curada
+    `BLOCOS_COM_RECURSO`, bloco a bloco, para o 504 de um bloco nao levar os outros.
+    """
+    import inspect
+    coletores = {
+        f"{modulo.__name__.rsplit('.', 1)[-1]}.{nome}"
+        for modulo in (camara, senado, tse)
+        for nome, _ in inspect.getmembers(modulo, inspect.isfunction)
+        if nome.startswith("coletar_") and _.__module__ == modulo.__name__
+    }
+    registros = (
+        backfill.unidades_da_base() + backfill.unidades_dependentes(banco)
+        + backfill.unidades_de_legislatura([55]) + backfill.unidades_da_era(2026)
+        + backfill.unidades_de_votacao_do_senado(date(2025, 1, 1), date(2025, 12, 31))
+        + backfill.unidades_de_legislatura_do_senado([57])
+    )
+    fonte_do_modulo = {camara.FONTE: "camara", camara.FONTE_API: "camara",
+                       senado.FONTE: "senado", tse.FONTE: "tse"}
+    alcancados = set()
+    for etapa in registros:
+        for unidade in etapa.unidades:
+            alcancados.add((fonte_do_modulo[unidade.fonte], unidade.recurso))
+    # as duas que faltavam, agora alcancaveis, com o recurso que a carga consome
+    recursos = {recurso for _, recurso in alcancados}
+    assert any(r.startswith(senado.RECURSO_VOTACOES_PREFIXO) for r in recursos)
+    assert any(r.startswith(senado.RECURSO_LEGISLATURA_PREFIXO) for r in recursos)
+    assert "camara.coletar_blocos" in coletores        # o unico deliberadamente sem porta
+
+
+def test_unidade_de_votacao_do_senado_casa_com_o_passo_de_carga(banco):
+    etapas = backfill.unidades_de_votacao_do_senado(date(2025, 4, 1), date(2025, 12, 31))
+    assert [e.nome for e in etapas] == ["senado_votacoes_20250401_20251231"]
+    unidade = etapas[0].unidades[0]
+    assert (unidade.fonte, unidade.recurso) == (senado.FONTE, "votacoes_20250401_20251231")
+    assert unidade.url.endswith("/votacao")
+    assert any(p.casa(unidade.fonte, unidade.recurso) for p in backfill.ORDEM_DE_CARGA)
+
+
+def test_janela_invalida_do_senado_nao_vira_unidade_nem_erro_de_fonte(banco, tmp_raw):
+    """Erro que nao e erro de fonte estraga o relatorio que esta tarefa existe para produzir.
+
+    A regra do limite de 1 ano tem UMA definicao, em `senado.exigir_janela_de_votacao`, e a unidade
+    nem chega a existir: ela gravaria `coleta` com `erro` dizendo que a fonte caiu quando a fonte
+    nunca foi chamada.
+    """
+    for inicio, fim in [(date(2025, 5, 2), date(2025, 5, 1)), (date(2025, 1, 1), date(2026, 1, 2))]:
+        with pytest.raises(ValueError, match="intervalo"):
+            backfill.unidades_de_votacao_do_senado(inicio, fim)
+    assert banco.execute("select count(*) from coleta").fetchone() == (0,)
+
+
+def test_unidade_de_legislatura_do_senado_casa_com_o_passo_de_carga(banco):
+    etapas = backfill.unidades_de_legislatura_do_senado([57, 56])
+    assert [e.nome for e in etapas] == ["senado_legislatura_56", "senado_legislatura_57"]
+    for etapa in etapas:
+        unidade = etapa.unidades[0]
+        assert unidade.fonte == senado.FONTE
+        assert unidade.recurso.startswith(senado.RECURSO_LEGISLATURA_PREFIXO)
+        assert any(p.casa(unidade.fonte, unidade.recurso) for p in backfill.ORDEM_DE_CARGA)
+
+
+def test_cli_collect_senado_votacoes_coleta_a_janela(banco, tmp_raw, monkeypatch):
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    monkeypatch.setattr(senado, "coletar_votacoes", lambda conn, cliente, inicio, fim: raw.gravar(
+        conn, senado.FONTE, senado.recurso_votacoes(inicio, fim), "u", pl.DataFrame({"a": ["1"]})))
+    assert cli.main(["collect", "--senado-votacoes", "2025-01-01", "2025-12-31"],
+                    conexao=lambda: banco) == 0
+    assert banco.execute("select fonte, recurso from coleta").fetchall() == [
+        (senado.FONTE, "votacoes_20250101_20251231")]
+
+
+def test_cli_collect_senado_legislatura_coleta_a_listagem(banco, tmp_raw, monkeypatch):
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    monkeypatch.setattr(senado, "coletar_senadores_legislatura",
+                        lambda conn, cliente, n: raw.gravar(
+                            conn, senado.FONTE, senado.recurso_senadores_legislatura(n), "u",
+                            pl.DataFrame({"a": ["1"]})))
+    assert cli.main(["collect", "--senado-legislatura", "57"], conexao=lambda: banco) == 0
+    assert banco.execute("select recurso from coleta").fetchall() == [("senadores_legislatura_57",)]
+
+
+def test_cli_collect_senado_votacoes_com_janela_invalida_explica_em_vez_de_estourar(banco, capsys):
+    from portal import cli
+    assert cli.main(["collect", "--senado-votacoes", "2025-01-01", "2026-01-02"],
+                    conexao=lambda: banco) == 1
+    assert "passa de 1 ano" in capsys.readouterr().err
+
+
 def test_unidades_de_legislatura_pedem_o_recurso_que_a_carga_consome(banco):
     etapas = backfill.unidades_de_legislatura([55, 54])
     assert [e.nome for e in etapas] == ["camara_legislatura_54", "camara_legislatura_55"]
@@ -1371,6 +1497,58 @@ def test_reparo_libera_a_ligacao_sem_prova_e_a_rodada_destrava(banco):
     resumo = backfill.rodar_identidade(banco, "camara", 2026)
     assert resumo.aceites == 0 and resumo.sem_candidato == 0
     assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_reparo_solta_o_ponteiro_do_identificador_tambem(banco):
+    """Achado 11: o reparo fazia UMA das tres escritas do rebaixamento e dizia fazer "exatamente".
+
+    O Ruling 89 escreve a razao: a linha tem de ficar no estado final, com a chave da pessoa antiga e
+    a evidencia morta, SEM apontar para candidatura que nao e mais dela. Sem esta escrita, depois de
+    `--reparar` sobrava `pessoa_identificador` apontando para a candidatura com o metodo AUTOMATICO
+    intacto, e nenhuma das duas invariantes exportadas pega isso (as duas olham
+    `candidatura.pessoa_id` contra `identidade_decisao`): residuo silencioso, nao falha.
+    """
+    pessoa, candidatura = _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    coleta = banco.execute("select coleta_id from candidatura where id = %s",
+                           (candidatura,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "candidatura_id, coleta_id) values (%s, 'tse', '9001', 1.0, %s, %s, %s)",
+        (pessoa, identidade.METODO_AUTOMATICO, candidatura, coleta))
+    assert backfill.reparar_identidade(banco) == 1
+    assert banco.execute(
+        "select candidatura_id, metodo from pessoa_identificador where sistema = 'tse'"
+    ).fetchone() == (None, identidade.METODO_PERDIDO)
+    # e a chave do registro FICA: o identificador e proveniencia, nao a atribuicao
+    assert banco.execute(
+        "select id_externo, pessoa_id from pessoa_identificador where sistema = 'tse'"
+    ).fetchone() == ("9001", pessoa)
+
+
+def test_reparo_nao_toca_o_ponteiro_de_decisao_humana_nem_de_outra_pessoa(banco):
+    """As duas guardas do reparo, que a escrita nova nao pode afrouxar.
+
+    Linha com `revisor` nunca muda (decisao humana nao e reparada por calculo), e linha de OUTRA
+    pessoa apontando para a mesma candidatura nao e tomada: o filtro e por (candidatura, pessoa).
+    """
+    pessoa, candidatura = _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    coleta = banco.execute("select coleta_id from candidatura where id = %s",
+                           (candidatura,)).fetchone()[0]
+    outra = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('BIA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "revisor, candidatura_id, coleta_id) values (%s, 'tse', '9001', 1.0, %s, 'ana@exemplo', "
+        "%s, %s)", (pessoa, identidade.METODO_AUTOMATICO, candidatura, coleta))
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "candidatura_id, coleta_id) values (%s, 'tse', '9002', 1.0, %s, %s, %s)",
+        (outra, identidade.METODO_AUTOMATICO, candidatura, coleta))
+    backfill.reparar_identidade(banco)
+    assert banco.execute(
+        "select count(*) from pessoa_identificador where candidatura_id = %s", (candidatura,)
+    ).fetchone() == (2,)      # as duas intactas: uma por revisor, a outra por ser de outra pessoa
 
 
 def test_reparo_e_idempotente(banco):

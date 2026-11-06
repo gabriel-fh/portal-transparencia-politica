@@ -461,6 +461,61 @@ def test_nascimento_do_tse_e_lido_como_dia_mes_ano(banco, tmp_raw, zip_amostra):
     assert gravado[df["SQ_CANDIDATO"][0]] == date(1957, 9, 29)
 
 
+def _zip_com(arquivos: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        for nome, conteudo in arquivos.items():
+            z.writestr(nome, conteudo)
+    return buffer.getvalue()
+
+
+def _csv_de(df: pl.DataFrame) -> bytes:
+    return df.write_csv(separator=";").encode("latin-1")
+
+
+def test_zip_misto_incompleto_usa_o_agregado_em_vez_de_perder_as_uf(banco, tmp_raw, zip_amostra):
+    """Achado 12: `por_uf or csvs` podia escolher o corpo parcial e descartar o agregado completo.
+
+    O caso: zip com alguns csv por UF mais o `BRASIL` inteiro. `por_uf` ganhava, as outras UF sumiam,
+    e em ano SEM PISO a validacao nao olha a altura. Dez das 19 eras nao tem piso, entao 1998 podia
+    entrar como copia valida com uma fracao do dado e o mesmo rotulo 'parcial' do 1998 completo.
+    """
+    completo = tse.parse_candidatos(zip_amostra)
+    parcial = completo.head(5)
+    misto = _zip_com({
+        "consulta_cand_1998_SP.csv": _csv_de(parcial.with_columns(
+            NR_CPF_CANDIDATO=pl.lit("#NULO"), ANO_ELEICAO=pl.lit("1998")).drop("CPF_HASH", "CPF_4")),
+        "consulta_cand_1998_BRASIL.csv": _csv_de(completo.with_columns(
+            NR_CPF_CANDIDATO=pl.lit("#NULO"), ANO_ELEICAO=pl.lit("1998")).drop("CPF_HASH", "CPF_4")),
+    })
+    # com o ano, a contagem por UF (1 de 28 esperados) reprova o conjunto e o agregado ganha
+    assert tse.parse_candidatos(misto, 1998).height == completo.height
+    # sem o ano, o comportamento antigo: quem nao diz o ano nao tem como conferir a contagem
+    assert tse.parse_candidatos(misto).height == parcial.height
+
+
+def test_contagem_de_csv_por_uf_difere_entre_ano_geral_e_municipal():
+    """A armadilha que o brief descreve: o DF nao tem municipios e nao entra no ano municipal.
+
+    Ano geral: 27 UF mais ZZ (exterior). Ano municipal: 26, sem o DF e sem exterior. Esperar 27 em
+    ano municipal rejeitaria corpo bom; esperar 26 em ano geral aceitaria corpo truncado.
+    """
+    assert tse.csvs_por_uf_esperados(2026) == 28      # geral: 27 UF + ZZ
+    assert tse.csvs_por_uf_esperados(2024) == 26      # municipal: 27 UF menos o DF
+    with pytest.raises(ValueError, match="sem eleicao"):
+        tse.csvs_por_uf_esperados(2025)
+
+
+def test_zip_so_com_o_agregado_continua_passando_pelo_agregado(banco, tmp_raw, zip_amostra):
+    """O caso que ja funcionava nao pode quebrar: zip sem nenhum csv por UF usa o BRASIL."""
+    completo = tse.parse_candidatos(zip_amostra)
+    so_agregado = _zip_com({"consulta_cand_2026_BRASIL.csv": _csv_de(
+        completo.with_columns(NR_CPF_CANDIDATO=pl.lit("#NULO")).drop("CPF_HASH", "CPF_4"))})
+    assert tse.parse_candidatos(so_agregado, 2026).height == completo.height
+
+
 def test_nascimento_sentinela_ou_vazio_vira_nulo(banco, tmp_raw, zip_amostra):
     df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
         DT_NASCIMENTO=pl.Series(["#NULO", "", "01/02/1990"]))

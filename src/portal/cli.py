@@ -5,7 +5,8 @@ chamava (Ruling 108). Consequencia medida: tudo que ficou "nao medido" nas dez t
 nao havia como rodar. Este arquivo e o entrypoint, e os cinco comandos sao as cinco portas:
 
     migrate     aplica as migracoes pendentes (sem ele nenhum outro comando roda em banco novo)
-    collect     coleta a base (cadastro das casas, legislaturas, blocos) ou um ano da Camara
+    collect     coleta a base (casas, legislaturas, blocos), um ano da Camara, ou as fontes do
+                Senado que dependem do banco ou de uma janela
     load        transforma o bruto em nucleo, na ordem das dependencias. NAO toca a rede
     backfill    coleta as eras do TSE, retomavel, e carrega
     identity    resolve identidade, diagnostica e repara a invariante, e funde pessoas
@@ -26,6 +27,7 @@ operador precisa saber sem ler o log. Quem quer reprovar tambem por fonte caindo
 import argparse
 import sys
 from collections.abc import Callable
+from datetime import date
 
 import psycopg
 
@@ -177,6 +179,18 @@ def comando_collect(conn, args) -> int:
                 print("nenhum parlamentar do Senado carregado ainda: rode `collect`, `load` e so "
                       "entao `collect --dependentes`")
                 return 1
+            resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
+                                       unidades=lambda _: etapas, refazer=args.refazer)
+        elif args.senado_votacoes:
+            # achado 8: a votacao do Senado nao tinha porta nenhuma, e a carga tem passo para ela
+            # desde a Tarefa 9. A janela e conferida antes de a unidade existir.
+            inicio, fim = args.senado_votacoes
+            etapas = backfill.unidades_de_votacao_do_senado(inicio, fim)
+            resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
+                                       unidades=lambda _: etapas, refazer=args.refazer)
+        elif args.senado_legislatura:
+            # achado 8: e o que cadastra o ex-senador que votou (Ruling 95)
+            etapas = backfill.unidades_de_legislatura_do_senado(args.senado_legislatura)
             resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
                                        unidades=lambda _: etapas, refazer=args.refazer)
         elif args.legislatura:
@@ -340,6 +354,15 @@ def construir_parser() -> argparse.ArgumentParser:
                    help="os recursos por parlamentar do Senado, cujos nomes so existem depois do "
                         "`load` (sem eles nenhum senador tem data de nascimento, e sem data nenhum "
                         "senador e aceito nem entra na fusao)")
+    p.add_argument("--senado-votacoes", nargs=2, metavar=("INICIO", "FIM"),
+                   type=date.fromisoformat,
+                   help="votacoes do Senado na janela AAAA-MM-DD AAAA-MM-DD (a fonte recusa janela "
+                        "maior que 1 ano). Sem isto o portal nao tem NENHUMA votacao do Senado: a "
+                        "carga tem passo para ela desde a Tarefa 9 e faltava a porta")
+    p.add_argument("--senado-legislatura", type=int, action="append", default=[],
+                   help="listagem de senadores de uma legislatura (repetivel): quem teve mandato "
+                        "nela, em exercicio ou nao. E o que cadastra o ex-senador que votou, sem o "
+                        "qual a votacao do Senado traz voto de quem nao tem pessoa no banco")
     p.add_argument("--refazer", action="store_true", help="ignora o estado e recoleta")
     p.set_defaults(funcao=comando_collect)
 

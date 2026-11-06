@@ -926,7 +926,14 @@ def carregar_senado_votos(conn, coleta_id: int) -> int:
                                  f"(votacao {r['id_externo']}, senador {v.get('codigoParlamentar')})")
             votos.append((r["id_externo"], str(v["codigoParlamentar"]), sigla,
                           v.get("siglaPartidoParlamentar"), v.get("siglaUFParlamentar")))
-    pessoas = _pessoas_por_sistema(conn, "senado", sorted({v[1] for v in votos}), "voto de senador")
+    # A descricao diz COMO OBTER, e agora pode: quem vota e nao esta na lista em exercicio e o
+    # ex-senador do Ruling 95, e a porta que o traz (`collect --senado-legislatura N`) passou a
+    # existir nesta rodada. Antes dela a mensagem nomeava os codigos e nao tinha conselho possivel.
+    pessoas = _pessoas_por_sistema(
+        conn, "senado", sorted({v[1] for v in votos}),
+        "voto de senador (quem votou e nao esta em exercicio e o ex-senador do Ruling 95; obtenha "
+        "com `portal collect --senado-legislatura N` a legislatura da votacao e rode `portal load` "
+        "de novo)")
 
     with conn.transaction():
         conn.execute("update coleta set descartados = %s where id = %s", (ausencias, coleta_id))
