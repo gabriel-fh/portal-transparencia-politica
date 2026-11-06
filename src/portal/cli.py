@@ -14,9 +14,14 @@ nao havia como rodar. Este arquivo e o entrypoint, e os cinco comandos sao as ci
 `freshness` e o comando que responde a pergunta que o projeto nao sabia responder, e os outros
 quatro existem para que haja o que ele leia.
 
-Codigo de saida: 0 sucesso, 1 a rodada terminou com fonte caindo ou banco inconsistente, 2 uso
-errado. Fonte fora do ar NAO e codigo 2 nem excecao: e 1 com o numero na tela, que e a restricao
-central do backfill.
+Codigo de saida: 0 sucesso, 1 a rodada terminou com corpo ruim, lacuna acionavel ou banco
+inconsistente, 2 uso errado.
+
+FONTE FORA DO AR SAI 0, e isso e Ruling 112, nao descuido. Ela e condicao esperada, a `freshness` ja
+a publica com o motivo, e usa-la para reprovar a rodada fazia um 503 do Senado indistinguivel de um
+zip truncado. Falha de QUALQUER outra classe sai 1, porque ai e corpo ruim ou defeito nosso e o
+operador precisa saber sem ler o log. Quem quer reprovar tambem por fonte caindo roda
+`freshness --exigir-tudo-ok`, que existe exatamente para isso.
 """
 import argparse
 import sys
@@ -102,15 +107,26 @@ def comando_freshness(conn, args) -> int:
 
 
 def _imprimir_resumo_de_coleta(resumo: backfill.Resumo) -> int:
+    """Imprime a rodada de coleta e devolve o codigo de saida, pela regra do Ruling 112.
+
+    So `FonteIndisponivel` sai com 0: fonte fora do ar e condicao esperada, a `freshness` ja a
+    publica e o operador nao precisa de codigo de saida para descobri-la. Falha de outra classe
+    (corpo que chegou inteiro e nao presta, ou defeito nosso) sai nao zero, porque dessa o operador
+    precisa saber sem ler o log inteiro.
+    """
     print(f"eras percorridas: {len(resumo.eras_concluidas)} {resumo.eras_concluidas}")
     print(f"eras completas (nenhuma unidade caiu): {len(resumo.eras_completas)} {resumo.eras_completas}")
     if resumo.eras_sem_unidade:
         print(f"eras sem unidade nenhuma (a fonte nao publica o ano): {resumo.eras_sem_unidade}")
-    print(f"unidades: {resumo.unidades_ok} com copia valida, {resumo.unidades_com_erro} com erro, "
+    print(f"unidades: {resumo.unidades_ok} com copia valida, {resumo.unidades_com_erro} com erro "
+          f"({resumo.erros_de_fonte} por fonte fora do ar), "
           f"{resumo.etapas_saltadas} etapa(s) saltada(s) por ja estarem concluidas")
     for falha in resumo.falhas:
         print(f"  ERRO  {falha}")
-    return 1 if resumo.unidades_com_erro else 0
+    if resumo.unidades_com_erro and not resumo.erros_que_nao_sao_da_fonte:
+        print("todas as falhas foram fonte fora do ar: condicao esperada, saida 0. O que o portal "
+              "deixou de saber esta em `freshness`; use `freshness --exigir-tudo-ok` para reprovar.")
+    return 1 if resumo.erros_que_nao_sao_da_fonte else 0
 
 
 def comando_collect(conn, args) -> int:

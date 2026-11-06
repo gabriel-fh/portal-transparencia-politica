@@ -11,9 +11,12 @@ Tres responsabilidades, e a primeira e a razao de o modulo existir:
    capturada POR UNIDADE, a falha vira linha `coleta` com `status = 'erro'` mais uma linha em
    `freshness`, e a era continua com as demais unidades. Nenhuma coleta `erro` era gravada em lugar
    nenhum antes desta tarefa, e `freshness` existia desde a Tarefa 1 sem nunca ter sido escrita.
+   A fronteira captura `Exception`, nao uma lista de classes (Ruling 112): ver `_rodar_unidade`.
 
 2. RETOMADA. `backfill_estado` guarda o par (era, etapa). Etapa com `concluida_em` preenchido e
-   saltada; etapa que teve unidade falhando fica com `concluida_em` nulo e e tentada de novo. Ver a
+   saltada QUANDO TODA UNIDADE DELA JA TEM COPIA VALIDA; se o conjunto de unidades cresceu desde a
+   ultima rodada, a etapa roda de novo so para o que falta (Ruling 113, ver `_sem_copia_valida`).
+   Etapa que teve unidade falhando fica com `concluida_em` nulo e e tentada de novo. Ver a
    justificativa da chave composta na migracao 026.
 
 3. ORDEM DE CARGA. A transformacao do bruto para o nucleo nao e livre: mandato antes de voto e de
@@ -120,6 +123,20 @@ class Resumo:
     # a mensagem de cada unidade que caiu, inteira: a falha e trabalho pendente, e quem le o Resumo
     # precisa saber qual fonte parou e por que, sem ir ao log
     falhas: tuple[str, ...] = ()
+    # quantas das `unidades_com_erro` foram `FonteIndisponivel`, que e a condicao ESPERADA
+    erros_de_fonte: int = 0
+
+    @property
+    def erros_que_nao_sao_da_fonte(self) -> int:
+        """Falhas que NAO sao fonte fora do ar: corpo que chegou inteiro e nao presta, ou bug nosso.
+
+        E este numero, e nao `unidades_com_erro`, que decide o codigo de saida da rodada (Ruling 112).
+        Fonte fora do ar e condicao esperada e a `freshness` ja a publica, entao ela nao reprova a
+        rodada; qualquer outra classe reprova, porque ai o operador precisa saber sem ler o log
+        inteiro. "Fonte indisponivel nao falha a rodada" sempre significou que ela nao ABORTA o resto,
+        nunca que todo o resto vira silencio.
+        """
+        return self.unidades_com_erro - self.erros_de_fonte
 
 
 class Clientes:
@@ -361,25 +378,71 @@ def _gravar_estado(conn, era: int, etapa: str, unidades: int, falhas: int) -> No
             (era, etapa, falhas, unidades, falhas))
 
 
-def _rodar_unidade(conn, clientes, unidade: Unidade) -> str | None:
-    """Roda uma unidade. Devolve None em sucesso, ou a mensagem da falha.
+@dataclass(frozen=True)
+class Falha:
+    """A falha de uma unidade: a classe da excecao, a mensagem, e se ela e da FONTE.
 
-    DUAS naturezas de falha sao capturadas, e as duas significam a mesma coisa para o banco (nenhuma
-    copia valida deste recurso existe hoje), mas coisas diferentes para quem le:
+    `da_fonte` existe porque as duas naturezas significam a mesma coisa para o banco (nenhuma copia
+    valida deste recurso existe hoje) e coisas diferentes para quem le e para o codigo de saida.
+    """
+    fonte: str
+    recurso: str
+    classe: str
+    da_fonte: bool
+    motivo: str
 
-    - `FonteIndisponivel`: a fonte nao respondeu, ou respondeu lixo. 503, ReadTimeout, 504, disjuntor
-      aberto, tipo de conteudo inesperado.
-    - `ValueError`: a fonte respondeu e o corpo foi RECUSADO pela validacao (colunas faltando, ano
-      errado, menos linhas que o piso). Tambem nao derruba a rodada, pela mesma razao: um arquivo com
-      layout diferente em 1998 nao pode custar as outras quatorze eras. A distincao fica na mensagem,
-      que vai para `freshness.ultimo_erro_msg` e para o `Resumo`.
+    def __str__(self) -> str:
+        return f"{self.fonte}/{self.recurso}: {self.motivo}"
 
-    O que NAO e capturado, e nao deve ser: `InvarianteViolada`, `ResiduoDeFusao`, `LookupError` e o
-    resto. Esses sao defeito de codigo, e defeito de codigo para a rodada (a mesma regra de
-    `fusao.resolver_todas`).
 
-    O status da `freshness` e LIDO da linha `coleta` que o coletor gravou, em vez de assumido: o TSE
-    grava `parcial` em ano sem piso medido, e assumir 'ok' aqui publicaria validacao que nao houve.
+def _classificar(unidade: Unidade, erro: BaseException) -> Falha:
+    """Classifica a excecao de uma unidade, SEMPRE carregando o nome da classe para a mensagem.
+
+    O nome da classe e o que torna a captura larga segura: sem ele o operador nao distingue corpo
+    ruim de bug nosso sem abrir traceback, e e justamente por isso que a lista de `except` foi
+    abolida (Ruling 112). `BadZipFile` e `ShapeError` aparecem na mensagem com esse nome.
+    """
+    classe = type(erro).__name__
+    if isinstance(erro, FonteIndisponivel):
+        rotulo, da_fonte = "fonte fora do ar", True
+    elif isinstance(erro, ValueError):
+        rotulo, da_fonte = "corpo recusado pela validacao", False
+    else:
+        rotulo, da_fonte = "corpo ilegivel ou defeito de codigo", False
+    return Falha(unidade.fonte, unidade.recurso, classe, da_fonte, f"{rotulo} ({classe}): {erro}")
+
+
+def _rodar_unidade(conn, clientes, unidade: Unidade) -> Falha | None:
+    """Roda uma unidade. Devolve None em sucesso, ou a `Falha`, com a classe da excecao dentro.
+
+    A FRONTEIRA CAPTURA `Exception`, e a lista de classes foi ABOLIDA (Ruling 112). Enumerar classes
+    de excecao de biblioteca de terceiros e aposta que se perde a cada versao nova, e esta tarefa a
+    perdeu tres vezes: `InvalidOperationError` nao e `ValueError` (achado da rodada 1), e nem
+    `zipfile.BadZipFile` nem nenhuma excecao do polars e `ValueError` (medido em polars 2.1.0:
+    `ShapeError`, `ComputeError`, `SchemaError` e `ColumnNotFoundError` descem direto de
+    `PolarsError(Exception)`). Com a lista, um zip truncado de uma era custava as outras dezoito,
+    sem deixar linha de `coleta` nem de `freshness`: nada do que a tarefa existe para produzir.
+
+    `KeyboardInterrupt` e `SystemExit` NAO sao `Exception` e seguem subindo, que e o que se quer.
+
+    O preco da captura larga, declarado: um defeito NOSSO num coletor fica registrado como `erro`
+    daquela fonte em vez de derrubar a rodada. Ele e pago em dois lugares: o nome da classe vai para
+    a mensagem (`ShapeError` nao se confunde com `FonteIndisponivel`), e so `FonteIndisponivel` deixa
+    a rodada sair com codigo 0 (ver `Resumo.erros_que_nao_sao_da_fonte`).
+
+    ONDE A CLASSE E A MENSAGEM FICAM: em `freshness.ultimo_erro_msg` da fonte (ultima falha dela, que
+    e o que o relatorio imprime) e em `Resumo.falhas`, uma linha por unidade, que o `cli` imprime
+    inteira. A tabela `coleta` da migracao 001 nao tem coluna de mensagem, e esta rodada nao a
+    acrescentou: coluna sem leitor foi o achado 10 desta mesma revisao.
+
+    O status da `freshness` e LIDO da linha `coleta` em vez de assumido, e o que isso compra e MENOS
+    do que ja se afirmou aqui: `db.atualizar_freshness` trata `'ok'` e `'parcial'` de forma IDENTICA
+    (as duas movem `ultima_coleta_ok`, e a tabela da migracao 001 nao tem coluna de status), entao
+    ler nao publica nada diferente de assumir `'ok'`. A distincao entre copia validada pelo piso e
+    copia de ano sem piso vive em `coleta.status`, e so la. A leitura fica porque e de graca e porque
+    o dia em que a `freshness` guardar o status (decisao da Tarefa 12, com a tela na mao) ela passa a
+    valer; ela nao esta aqui impedindo "publicar validacao que nao houve", porque nao ha o que
+    impedir.
     """
     cliente = clientes.para(unidade.fonte)
     try:
@@ -388,10 +451,8 @@ def _rodar_unidade(conn, clientes, unidade: Unidade) -> str | None:
             status = conn.execute(
                 "select status from coleta where id = %s", (coleta_id,)).fetchone()[0]
             db.atualizar_freshness(conn, unidade.fonte, status=status)
-    except FonteIndisponivel as erro:
-        motivo = f"fonte fora do ar: {erro}"
-    except ValueError as erro:
-        motivo = f"corpo recusado: {erro}"
+    except Exception as erro:
+        falha = _classificar(unidade, erro)
     else:
         return None
     with conn.transaction():
@@ -400,8 +461,39 @@ def _rodar_unidade(conn, clientes, unidade: Unidade) -> str | None:
         # Ruling 59 ainda vale: este erro nao rebaixa linha `ok` ou `parcial` do mesmo dia.
         db.registrar_coleta(conn, unidade.fonte, unidade.recurso, unidade.url,
                             None, "erro", None, None)
-        db.atualizar_freshness(conn, unidade.fonte, status="erro", erro=motivo)
-    return f"{unidade.fonte}/{unidade.recurso}: {motivo}"
+        db.atualizar_freshness(conn, unidade.fonte, status="erro", erro=falha.motivo)
+    return falha
+
+
+def _sem_copia_valida(conn, unidades: list[Unidade]) -> list[Unidade]:
+    """As unidades da etapa que NAO tem copia valida no banco hoje.
+
+    Ruling 113: `concluida_em` marca a ETAPA, e o conjunto de unidades de tres etapas NAO e fixo.
+    `senado_por_parlamentar` deriva os codigos de `pessoa_identificador` em tempo de execucao, e
+    `blocos` e `camara_legislaturas` saem de constantes que uma tarefa futura pode crescer. Com a
+    retomada por etapa sozinha, "concluida" queria dizer "concluida para as unidades que existiam
+    naquele dia": senador novo no banco nunca mais era coletado, EM SILENCIO, e a propria `Lacuna`
+    que o `freshness` publica mandava rodar `collect --dependentes`, que a retomada saltava. Medido
+    na revisao: o conselho impresso dava `ok = 0, saltadas = 1` e a lacuna persistia; so `--refazer`
+    coletava, isto e o operador tinha de pedir "refaz tudo" para obter "faz o que falta".
+
+    Entao a etapa concluida nao e mais saltada as cegas: a retomada passa a ser POR UNIDADE, que e o
+    que o dado pede. Uma consulta por etapa concluida, e a etapa inteira volta a ser saltada quando
+    nada falta, que e o caso normal.
+
+    "Copia valida" e a mesma definicao de `COLETAS_CARREGAVEIS`: `status in ('ok', 'parcial')` com
+    `caminho_raw` nao nulo. Linha de `erro` nao conta, e e por isso que uma unidade que falhou
+    continua pendente mesmo se a etapa tiver sido marcada concluida por outro caminho.
+    """
+    if not unidades:
+        return []
+    fontes = sorted({u.fonte for u in unidades})
+    tem = {
+        (fonte, recurso) for fonte, recurso in conn.execute(
+            "select distinct fonte, recurso from coleta where fonte = any(%s) "
+            "and status in ('ok', 'parcial') and caminho_raw is not null", (fontes,))
+    }
+    return [u for u in unidades if (u.fonte, u.recurso) not in tem]
 
 
 def executar(
@@ -423,14 +515,14 @@ def executar(
     registro pequeno; o registro real e medido declarativamente.
 
     `refazer` ignora `backfill_estado` e recoleta. A coleta e idempotente por dia (mesma linha
-    `coleta`, mesma particao Parquet substituida), entao refazer nao duplica nada.
+    `coleta`, mesma particao Parquet substituida), entao refazer nao duplica nada. Ele NAO e mais a
+    unica forma de coletar unidade nova numa etapa concluida: ver `_sem_copia_valida`.
 
     `clientes` e um provedor com `para(fonte)`, nao um `Cliente`: ver `Clientes`.
     """
     registro = unidades or unidades_da_era
-    resumo = Resumo()
     concluidas, completas, sem_unidade, falhas = [], [], [], []
-    saltadas = ok = com_erro = 0
+    saltadas = ok = com_erro = de_fonte = 0
     for era in ERAS if eras is None else list(eras):
         etapas = registro(era)
         if not etapas:
@@ -438,20 +530,26 @@ def executar(
             continue
         falhas_da_era = 0
         for etapa in etapas:
+            a_rodar = list(etapa.unidades)
             if not refazer and _concluida(conn, era, etapa.nome):
-                saltadas += 1
-                continue
-            da_etapa = [m for m in (_rodar_unidade(conn, clientes, u) for u in etapa.unidades)
-                        if m is not None]
-            ok += len(etapa.unidades) - len(da_etapa)
+                # etapa concluida salta SO o que ja tem copia valida: ver `_sem_copia_valida`
+                a_rodar = _sem_copia_valida(conn, etapa.unidades)
+                if not a_rodar:
+                    saltadas += 1
+                    continue
+            da_etapa = [f for f in (_rodar_unidade(conn, clientes, u) for u in a_rodar)
+                        if f is not None]
+            ok += len(a_rodar) - len(da_etapa)
             com_erro += len(da_etapa)
+            de_fonte += sum(1 for f in da_etapa if f.da_fonte)
             falhas_da_era += len(da_etapa)
-            falhas += da_etapa
-            _gravar_estado(conn, era, etapa.nome, len(etapa.unidades), len(da_etapa))
+            falhas += [str(f) for f in da_etapa]
+            _gravar_estado(conn, era, etapa.nome, len(a_rodar), len(da_etapa))
         concluidas.append(era)
         if falhas_da_era == 0:
             completas.append(era)
-    return Resumo(concluidas, completas, sem_unidade, saltadas, ok, com_erro, tuple(falhas))
+    return Resumo(concluidas, completas, sem_unidade, saltadas, ok, com_erro,
+                  tuple(falhas), de_fonte)
 
 
 def coletar_base(conn: psycopg.Connection, clientes, *, refazer: bool = False) -> Resumo:
@@ -642,6 +740,12 @@ def carregar_tudo(conn: psycopg.Connection, *, parar_no_erro: bool = True) -> Re
     quase sempre significam ORDEM ERRADA ou pai ausente (Ruling 105), e esconder isso atras de uma
     contagem foi como quatro defeitos desta sessao viveram rodadas inteiras. O operador que precisa
     terminar a carga com um corpo ruim no meio passa `--continuar` no `cli`.
+
+    Com `parar_no_erro=True` a excecao sobe COMO VEIO, com a classe original: `cli.main` tem ramo
+    para `LookupError`, `ValueError` e `BancoInconsistente` e imprime a frase; qualquer outra classe
+    sai com traceback, de proposito, porque `load` sem `--continuar` existe para falhar alto. Com
+    `parar_no_erro=False` nenhuma classe escapa e toda falha entra em `ResumoDeCarga.falhas` com o
+    nome da classe.
     """
     carregaveis = conn.execute(COLETAS_CARREGAVEIS).fetchall()
     _exigir_todo_recurso_com_passo(carregaveis)
@@ -690,8 +794,16 @@ def carregar_tudo(conn: psycopg.Connection, *, parar_no_erro: bool = True) -> Re
             try:
                 with conn.transaction():
                     gravadas = passo.loader(conn, *argumentos)
-            except (LookupError, ValueError) as erro:
-                falhas.append(f"{passo.loader.__name__} de {fonte}/{recurso}: {erro}")
+            except Exception as erro:
+                # `Exception`, e nao uma lista de classes (Ruling 112). `--continuar` prometia
+                # "segue apos corpo recusado" e nao seguia na forma MAIS COMUM de corpo ruim: a fonte
+                # troca o formato de data, o `to_date` estrito levanta `InvalidOperationError`, que
+                # nao e `ValueError` nem `LookupError`, e a carga INTEIRA morria (todos os recursos,
+                # nao so o ruim). `FileNotFoundError` (particao bruta movida) e `OSError` e fazia o
+                # mesmo. O nome da classe entra na mensagem para o operador distinguir corpo ruim de
+                # bug nosso sem abrir traceback.
+                falhas.append(
+                    f"{passo.loader.__name__} de {fonte}/{recurso} ({type(erro).__name__}): {erro}")
                 if parar_no_erro:
                     raise
                 continue

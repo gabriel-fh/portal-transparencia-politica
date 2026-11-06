@@ -12,7 +12,10 @@ O que estes testes medem, e o que NAO medem:
   mensagem do validador real, para provar que o registro chama o coletor de verdade.
 """
 from datetime import UTC, datetime
+from pathlib import Path
+import io
 import socket
+import zipfile
 
 import polars as pl
 import pytest
@@ -21,6 +24,8 @@ from portal import db, raw
 from portal.http import FonteIndisponivel
 from portal.pipeline import backfill, identidade
 from portal.sources import camara, senado, tse
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 @pytest.fixture
@@ -275,7 +280,14 @@ def test_erro_da_rodada_nao_rebaixa_a_copia_boa_do_mesmo_dia(banco, tmp_raw):
 
 
 def test_corpo_recusado_pelo_validador_tambem_nao_derruba_a_rodada(banco, tmp_raw):
-    """Corpo truncado e a fonte falhando de outro jeito: nao e defeito de codigo, e nao para o run."""
+    """O `ValueError` que o VALIDADOR levanta (piso de linhas, colunas faltando): nao para a rodada.
+
+    O que este teste NAO mede, e a docstring dizia que media: corpo truncado de verdade. Corpo
+    truncado nao chega como `ValueError`, chega como `zipfile.BadZipFile`, e um `raise ValueError`
+    escrito a mao aqui deixava esse caminho aberto com o teste verde. Quem mede o corpo truncado e
+    o layout divergente sao `test_zip_truncado_nao_custa_as_outras_eras` e
+    `test_dois_csv_com_layouts_diferentes_nao_derrubam_a_rodada`, pelo coletor real.
+    """
     def registro(era):
         def cai(conn, cliente):
             raise ValueError(f"candidatos do TSE {era} implausivel: 400 linhas (minimo 15000)")
@@ -295,8 +307,172 @@ def test_defeito_de_codigo_para_a_rodada(banco, tmp_raw):
             raise identidade.InvarianteViolada("atribuicao e evidencia em desacordo")
         return [backfill.Etapa("tse", [backfill.Unidade(tse.FONTE, "x", "u", cai)])]
 
-    with pytest.raises(identidade.InvarianteViolada):
-        backfill.executar(banco, ClienteFalso(), eras=[2026], unidades=registro)
+    # Ruling 112: a fronteira captura `Exception`, entao esta classe NAO sobe mais; ela e registrada
+    # como erro daquela unidade, com o nome da classe na mensagem, e a rodada sai NAO ZERO por isso.
+    r = backfill.executar(banco, ClienteFalso(), eras=[2026], unidades=registro)
+    assert r.unidades_com_erro == 1 and r.erros_de_fonte == 0
+    assert r.erros_que_nao_sao_da_fonte == 1
+    assert any("InvarianteViolada" in f for f in r.falhas), r.falhas
+
+
+# ------------------------------------------------------------------------------------------------
+# Ruling 112: a fronteira de resiliencia captura `Exception`, e nao uma lista de classes
+#
+# Medido em polars 2.1.0: NENHUMA excecao do polars e subclasse de `ValueError`
+# (`ShapeError`, `InvalidOperationError`, `ComputeError`, `SchemaError` e `ColumnNotFoundError`
+# descem direto de `PolarsError(Exception)`), e `zipfile.BadZipFile` tambem nao e. A lista de
+# `except` ja foi perdida tres vezes nesta tarefa, e nas tres o custo foi o mesmo: corpo que chegou
+# INTEIRO e nao e parseavel escapava da fronteira, sem linha de `coleta` e sem linha de `freshness`.
+# ------------------------------------------------------------------------------------------------
+def _zip_de(arquivos: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        for nome, conteudo in arquivos.items():
+            z.writestr(nome, conteudo)
+    return buffer.getvalue()
+
+
+class ClienteDoCorpo:
+    """Provedor que entrega um corpo fixo, para o COLETOR REAL do TSE processa-lo de verdade."""
+
+    def __init__(self, corpo: bytes):
+        self.corpo = corpo
+
+    def para(self, fonte):
+        return self
+
+    def obter(self, url, *, tipo_esperado="application/json", params=None):
+        return self.corpo
+
+
+def _so_o_tse(era):
+    return [e for e in backfill.unidades_da_era(era) if e.nome == "tse"]
+
+
+def test_zip_truncado_nao_custa_as_outras_eras(banco, tmp_raw):
+    """HTTP 200 com corpo inutil: `zipfile.BadZipFile`, que NAO e `ValueError`.
+
+    E o caso que esta propria tarefa mediu na fonte real ("a fonte indisponivel de verdade nao
+    devolveu 503, devolveu 200 com corpo inutil"), e a licao foi aplicada a UMA classe. Pelo
+    registro real e pelo coletor real, para o zip morrer no `zipfile` de verdade.
+    """
+    r = backfill.executar(banco, ClienteDoCorpo(b"isto nao e um zip"), eras=[2026, 2022],
+                          unidades=_so_o_tse)
+    # a segunda era RODOU: a primeira nao a custou, que e a restricao central da tarefa
+    assert r.eras_concluidas == [2026, 2022]
+    assert r.unidades_com_erro == 2 and r.erros_de_fonte == 0
+    assert all("BadZipFile" in f for f in r.falhas), r.falhas
+    # as duas coisas que o operador nao tinha: a linha de `coleta` e a de `freshness`
+    assert banco.execute(
+        "select count(*) from coleta where fonte = 'tse_cdn' and status = 'erro' "
+        "and caminho_raw is null").fetchone() == (2,)
+    assert banco.execute(
+        "select ultimo_erro_msg like '%%BadZipFile%%' from freshness where fonte = 'tse_cdn'"
+    ).fetchone() == (True,)
+
+
+def test_dois_csv_com_layouts_diferentes_nao_derrubam_a_rodada(banco, tmp_raw):
+    """`polars.exceptions.ShapeError`, a classe que a concatenacao estrita do TSE levanta.
+
+    A docstring de `_rodar_unidade` prometia este caso por extenso ("um arquivo com layout diferente
+    em 1998 nao pode custar as outras quatorze eras") e `tse.parse_candidatos` o levantava numa
+    classe que a fronteira nao capturava: os dois comentarios falavam do mesmo caso e um contradizia
+    o outro. Medido antes do conserto: o arquivo com layout diferente custava as outras dezoito eras.
+    """
+    # o CPF entra como a sentinela do TSE, nao como digito: nenhum arquivo versionado deste
+    # repositorio carrega sequencia de 11 digitos, e aqui o corpo morre antes de `proteger_cpf`
+    cliente = ClienteDoCorpo(_zip_de({
+        "consulta_cand_2026_SP.csv": b"ANO_ELEICAO;NR_CPF_CANDIDATO\n2026;#NULO\n",
+        "consulta_cand_2026_RJ.csv": b"ANO_ELEICAO;NR_CPF_CANDIDATO;SG_UF\n2026;#NULO;RJ\n",
+    }))
+    r = backfill.executar(banco, cliente, eras=[2026], unidades=_so_o_tse)
+    assert r.eras_concluidas == [2026] and r.unidades_com_erro == 1
+    assert any("ShapeError" in f for f in r.falhas), r.falhas
+    assert banco.execute(
+        "select status, caminho_raw from coleta where fonte = 'tse_cdn'").fetchone() == ("erro", None)
+
+
+def test_so_fonte_fora_do_ar_sai_zero_e_qualquer_outra_classe_sai_um(banco, tmp_raw, monkeypatch):
+    """Ruling 112, o codigo de saida: "nao falha a rodada" e sobre nao ABORTAR, nao sobre silencio.
+
+    Fonte fora do ar e condicao esperada e a `freshness` ja a publica, entao ela nao reprova a
+    rodada. Corpo ruim e defeito nosso reprovam, porque dessas o operador precisa saber sem ler o
+    log inteiro. Pelo caminho do operador: `cli.main`, nao a funcao.
+    """
+    from portal import cli
+
+    def registro_que_levanta(erro):
+        def registro(era):
+            def cai(conn, cliente):
+                raise erro
+            return [backfill.Etapa(
+                "tse", [backfill.Unidade(tse.FONTE, f"consulta_cand_{era}", "u", cai)])]
+        return registro
+
+    argumentos = ["backfill", "--era", "2026", "--sem-base", "--sem-carga"]
+    monkeypatch.setattr(backfill, "unidades_da_era",
+                        registro_que_levanta(FonteIndisponivel(tse.FONTE, "u", "HTTP 503")))
+    assert cli.main(argumentos, conexao=lambda: banco) == 0
+    _zerar(banco)
+    monkeypatch.setattr(backfill, "unidades_da_era",
+                        registro_que_levanta(zipfile.BadZipFile("File is not a zip file")))
+    assert cli.main(argumentos, conexao=lambda: banco) == 1
+
+
+# ------------------------------------------------------------------------------------------------
+# Ruling 112 na fronteira da CARGA: `load --continuar` tem de continuar
+# ------------------------------------------------------------------------------------------------
+def _deputados_no_disco(conn, nascimento: str) -> int:
+    """Grava um `deputados.csv` bruto com a data de nascimento no formato pedido."""
+    df = pl.DataFrame({
+        "uri": ["https://dadosabertos.camara.leg.br/api/v2/deputados/1"],
+        "nome": ["ANA"], "nomeCivil": ["ANA DE TESTE"], "dataNascimento": [nascimento],
+        "ufNascimento": ["SP"], "municipioNascimento": ["SAO PAULO"], "siglaSexo": ["F"],
+    })
+    return raw.gravar(conn, camara.FONTE, camara.RECURSO, "u", df)
+
+
+def _candidatos_no_disco(conn, zip_amostra: bytes) -> int:
+    return raw.gravar(conn, tse.FONTE, "consulta_cand_2026", "u",
+                      tse.parse_candidatos(zip_amostra), status="parcial")
+
+
+def test_continuar_segue_apos_formato_novo_de_data_na_fonte(banco, tmp_raw, zip_amostra):
+    """A forma MAIS COMUM de corpo ruim: a fonte troca o formato da data.
+
+    `29/09/1957` contra o `to_date("%Y-%m-%d")` estrito levanta `InvalidOperationError`, que nao e
+    `ValueError` nem `LookupError`. Medido antes do conserto: escapava do laco, nao entrava em
+    `ResumoDeCarga.falhas` e matava a carga INTEIRA, todos os recursos e nao so o ruim, com
+    `--continuar` ligado. A licao ja estava escrita no repositorio, em `test_sources_tse.py`.
+    """
+    _deputados_no_disco(banco, "29/09/1957")
+    _candidatos_no_disco(banco, zip_amostra)
+    resumo = backfill.carregar_tudo(banco, parar_no_erro=False)
+    assert any("InvalidOperationError" in f and "carregar_camara_deputados" in f
+               for f in resumo.falhas), resumo.falhas
+    # e o OUTRO recurso carregou, que e o que `--continuar` promete no proprio help
+    assert resumo.linhas["carregar_tse_candidatos"] == 400
+    assert banco.execute("select count(*) from pessoa").fetchone() == (0,)
+
+
+def test_continuar_segue_apos_particao_bruta_ausente(banco, tmp_raw, zip_amostra):
+    """A outra classe medida: `FileNotFoundError` e `OSError`, particao bruta movida ou apagada."""
+    db.registrar_coleta(banco, camara.FONTE, camara.RECURSO, "u", "raw/nao/existe", "ok", 1, None)
+    _candidatos_no_disco(banco, zip_amostra)
+    resumo = backfill.carregar_tudo(banco, parar_no_erro=False)
+    assert any("FileNotFoundError" in f for f in resumo.falhas), resumo.falhas
+    assert resumo.linhas["carregar_tse_candidatos"] == 400
+
+
+def test_sem_continuar_a_carga_para_e_a_classe_original_sobe(banco, tmp_raw):
+    """`parar_no_erro=True` continua sendo falha alta, e com a classe de origem intacta.
+
+    A captura larga nao pode virar "engole tudo e conta": sem `--continuar` a excecao sobe como veio,
+    porque ordem errada e pai ausente tem de doer.
+    """
+    _deputados_no_disco(banco, "29/09/1957")
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        backfill.carregar_tudo(banco)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -399,6 +575,144 @@ def test_refazer_ignora_o_estado_e_recoleta(banco, tmp_raw):
     r = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas, refazer=True)
     assert len(cliente.chamadas) > chamadas
     assert r.etapas_saltadas == 0
+
+
+# ------------------------------------------------------------------------------------------------
+# Ruling 113: a retomada e por UNIDADE, porque o conjunto de unidades de tres etapas nao e fixo
+# ------------------------------------------------------------------------------------------------
+def test_unidade_nova_em_etapa_concluida_e_coletada_e_as_antigas_nao(banco, tmp_raw):
+    """A forma e da CHAVE da etapa, e existe em tres: `senado_por_parlamentar`, `blocos` e
+    `camara_legislaturas`.
+
+    O conjunto de `blocos` sai de `camara.BLOCOS_COM_RECURSO` e o de `camara_legislaturas` de
+    `LEGISLATURAS_MEDIDAS`. Se uma dessas listas crescer numa tarefa futura, a etapa ja esta marcada
+    concluida e o item novo nunca e coletado, EM SILENCIO. Medir a orquestracao com uma etapa que
+    cresce cobre as tres de uma vez, que e o nivel em que o defeito mora.
+    """
+    cliente = ClienteFalso()
+    quantas = {"n": 1}
+
+    def registro(era):
+        return [backfill.Etapa("etapa_que_cresce", [
+            _unidade_de_teste(camara.FONTE_API, f"bloco_{i}", era) for i in range(quantas["n"])])]
+
+    primeira = backfill.executar(banco, cliente, eras=[backfill.ERA_DA_BASE], unidades=registro)
+    assert primeira.unidades_ok == 1 and primeira.etapas_saltadas == 0
+    quantas["n"] = 3
+    segunda = backfill.executar(banco, cliente, eras=[backfill.ERA_DA_BASE], unidades=registro)
+    assert segunda.etapas_saltadas == 0            # a etapa concluida NAO foi saltada as cegas
+    assert segunda.unidades_ok == 2                # e so as duas novas foram a fonte
+    assert [url for _, url in cliente.chamadas[1:]] == [
+        "https://exemplo.invalido/camara_api/bloco_1",
+        "https://exemplo.invalido/camara_api/bloco_2"]
+    # terceira rodada, nada novo: a etapa volta a ser saltada inteira, que e o caso normal
+    terceira = backfill.executar(banco, cliente, eras=[backfill.ERA_DA_BASE], unidades=registro)
+    assert terceira.etapas_saltadas == 1 and terceira.unidades_ok == 0
+    assert len(cliente.chamadas) == 3              # nenhuma chamada nova
+
+
+def test_unidade_que_falhou_continua_pendente_mesmo_com_a_etapa_marcada_concluida(banco, tmp_raw):
+    """Linha de `erro` nao e copia valida: a unidade que caiu segue pendente.
+
+    Importa porque `concluida_em` e marcado por etapa e alguem pode marca-la de fora (ou um caminho
+    futuro pode marcar com falha). A pendencia passa a ser propriedade do DADO, nao do estado.
+    """
+    cliente = ClienteFalso()
+    cliente.derrubar(senado.FONTE)
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    banco.execute("update backfill_estado set concluida_em = now(), falhas = 0")
+    cliente.levantar(senado.FONTE)
+    segunda = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    assert segunda.unidades_ok == 1                # a do Senado, que so tinha linha de `erro`
+    assert segunda.etapas_saltadas == 1            # a do TSE, que tinha copia valida
+    assert banco.execute(
+        "select status from coleta where fonte = %s", (senado.FONTE,)).fetchone() == ("ok",)
+
+
+class ClienteDoSenado:
+    """Responde `/senador/{codigo}` e `/senador/{codigo}/mandatos` com as amostras REAIS.
+
+    O codigo da amostra e trocado pelo pedido, porque `validar_detalhe` e `validar_mandatos` recusam
+    corpo de outro parlamentar. Entra pelos coletores reais, entao o Parquet bruto que a carga le
+    tambem e o real.
+    """
+
+    DETALHE = (FIXTURES / "senado_detalhe_5672.json").read_bytes()
+    MANDATOS = (FIXTURES / "senado_mandatos_5672.json").read_bytes()
+
+    def __init__(self):
+        self.pedidas: list[str] = []
+
+    def para(self, fonte):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
+    def obter(self, url, *, tipo_esperado="application/json", params=None):
+        self.pedidas.append(url)
+        codigo = url.rstrip("/").split("/senador/")[1].split("/")[0]
+        amostra = self.MANDATOS if url.endswith("/mandatos") else self.DETALHE
+        return amostra.replace(b'"5672"', f'"{codigo}"'.encode())
+
+
+def _senador_no_banco(conn, codigo: str, coleta: int) -> int:
+    pessoa = conn.execute(
+        "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+        (f"SENADOR {codigo} DE TESTE", coleta)).fetchone()[0]
+    conn.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'senado', %s, 1.0, 'fonte_direta', %s)", (pessoa, codigo, coleta))
+    return pessoa
+
+
+def test_o_conselho_da_lacuna_fecha_a_lacuna_quando_executado(banco, tmp_raw, monkeypatch):
+    """Ruling 113, a prova do CAMINHO: instrucao que o codigo imprime tem de destravar.
+
+    Medido na revisao, antes do conserto: a `Lacuna` acusava um senador sem data, mandava rodar
+    `portal collect --dependentes && portal load`, e o comando SALTAVA a etapa (`ok = 0,
+    saltadas = 1`), com a lacuna intacta. So `--refazer` coletava, isto e o operador tinha de pedir
+    "refaz tudo" para obter "faz o que falta". E a forma 10 do padrao, a que nasceu na rodada 1
+    desta mesma tarefa.
+
+    Aqui a instrucao e rodada EXATAMENTE como o codigo a imprime, sem `--refazer`, e a lacuna e
+    medida antes e depois.
+    """
+    from portal import cli
+    cliente = ClienteDoSenado()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: cliente)
+    # a lista de senadores entra como `erro` de proposito: o que este teste exercita e a etapa
+    # DEPENDENTE, e um caminho_raw inventado para a lista faria a carga morrer por outro motivo
+    coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u",
+                                 None, "erro", None, None)
+    _senador_no_banco(banco, "5672", coleta)
+    assert cli.main(["collect", "--dependentes"], conexao=lambda: banco) == 0
+    assert cli.main(["load"], conexao=lambda: banco) == 0
+    assert backfill.lacunas(banco) == []
+    assert banco.execute(
+        "select concluida_em is not null from backfill_estado where etapa = %s",
+        ("senado_por_parlamentar",)).fetchone() == (True,)
+
+    # senador NOVO no banco: outra legislatura carregada, recomposicao, suplente que assumiu
+    _senador_no_banco(banco, "6336", coleta)
+    acusada = [l for l in backfill.lacunas(banco) if l.acionavel]
+    assert [l.o_que for l in acusada] == ["1 senador(es) sem data de nascimento"]
+    assert acusada[0].como_resolver.startswith("portal collect --dependentes && portal load")
+
+    # a instrucao, rodada como o codigo a imprime
+    ja_pedidas = len(cliente.pedidas)
+    assert cli.main(["collect", "--dependentes"], conexao=lambda: banco) == 0
+    assert cli.main(["load"], conexao=lambda: banco) == 0
+    assert backfill.lacunas(banco) == []                          # a lacuna FECHOU
+    assert banco.execute(
+        "select nascimento is not null from pessoa p join pessoa_identificador i "
+        "on i.pessoa_id = p.id where i.id_externo = '6336'").fetchone() == (True,)
+    # e so as duas unidades do senador novo foram a fonte: a retomada e por unidade
+    assert sorted(cliente.pedidas[ja_pedidas:]) == [
+        f"{senado.BASE}/senador/6336", f"{senado.BASE}/senador/6336/mandatos"]
 
 
 def test_era_sem_nenhuma_unidade_nao_conta_como_concluida(banco, tmp_raw):
