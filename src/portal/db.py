@@ -155,12 +155,14 @@ def atualizar_freshness(
 # abril nao e problema de hoje, e listar a queda de marco afogaria o que esta quebrado agora. Tambem
 # nao e `freshness.ultimo_erro`, que e por FONTE: aqui a granularidade e o RECURSO, que e a unidade
 # em que o backfill falha (19 eras do TSE sao 19 recursos da mesma fonte).
+#
+# A consulta em si mora na view `vw_coleta_falha_por_recurso` (migracao 029) desde que o portal da
+# Tarefa 12 passou a ler o mesmo frescor de TypeScript: duas copias do mesmo texto, em duas
+# linguagens, divergem no primeiro conserto que um lado receber e o outro nao. A ordem fica aqui,
+# porque view nao garante ordem e e esta funcao que promete uma.
 FALHAS_POR_RECURSO = (
-    "select c.fonte, c.recurso, c.dt_coleta, c.erro_classe, c.erro_msg from coleta c "
-    "where c.status = 'erro' and not exists ("
-    "  select 1 from coleta b where b.fonte = c.fonte and b.recurso = c.recurso "
-    "  and b.status in ('ok', 'parcial') and b.dt_coleta > c.dt_coleta) "
-    "order by c.dt_coleta desc, c.fonte, c.recurso"
+    "select fonte, recurso, dt_coleta, erro_classe, erro_msg from vw_coleta_falha_por_recurso "
+    "order by dt_coleta desc, fonte, recurso"
 )
 
 
@@ -185,21 +187,13 @@ def freshness(conn: psycopg.Connection) -> list[tuple]:
 
     Devolve (fonte, ultima_coleta_ok, ultimo_erro, ultimo_erro_msg, recursos, ok, parcial, erro,
     registros), em ordem de fonte. `recursos` conta recursos distintos, nao linhas de coleta.
+
+    A consulta mora na view `vw_freshness_fonte` (migracao 029), com a razao do `full outer join`
+    junto dela, porque o rodape do portal (Tarefa 12) le o mesmo frescor de TypeScript e duas copias
+    do mesmo texto divergem no primeiro conserto que um lado receber e o outro nao. A ordem fica
+    aqui: view nao garante ordem e esta funcao promete uma.
     """
     return conn.execute(
-        # `full outer join` com coalesce na fonte: ha fonte em `coleta` sem linha de resumo (coletada
-        # antes desta tarefa existir) e, no outro sentido, fonte com erro registrado e nenhuma linha
-        # `coleta` do dia (a guarda do Ruling 59 preserva a boa e nao grava a de erro). As duas
-        # aparecem, e e justamente a segunda que responde "o que o portal NAO sabe".
-        "select coalesce(f.fonte, c.fonte), f.ultima_coleta_ok, f.ultimo_erro, f.ultimo_erro_msg, "
-        "coalesce(c.recursos, 0), coalesce(c.ok, 0), coalesce(c.parcial, 0), coalesce(c.erro, 0), "
-        "coalesce(c.registros, 0) "
-        "from freshness f full outer join ("
-        "  select fonte, count(distinct recurso) as recursos, "
-        "         count(*) filter (where status = 'ok') as ok, "
-        "         count(*) filter (where status = 'parcial') as parcial, "
-        "         count(*) filter (where status = 'erro') as erro, "
-        "         coalesce(sum(registros), 0) as registros "
-        "  from coleta group by fonte) c on c.fonte = f.fonte "
-        "order by coalesce(f.fonte, c.fonte)"
+        "select fonte, ultima_coleta_ok, ultimo_erro, ultimo_erro_msg, recursos, ok, parcial, "
+        "erro, registros from vw_freshness_fonte order by fonte"
     ).fetchall()
