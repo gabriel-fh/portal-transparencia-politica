@@ -420,6 +420,14 @@ def _gravar_estado(conn, era: int, etapa: str, unidades: int, falhas: int) -> No
     explicitamente, entao o default era inalcancavel e a declaracao da migracao nao valia nada.
     Agora o banco carimba. `excluded.tentada_em` no update e o valor que o default acabou de produzir
     para a linha proposta, entao a recarimbada continua acontecendo.
+
+    `unidades` e QUANTAS UNIDADES A ETAPA TEM, e nao quantas foram tentadas nesta tentativa, que e o
+    que o comentario da coluna na 026 promete e o que o relatorio do `freshness` publica. Com a
+    retomada por unidade (Ruling 113) as duas coisas deixaram de coincidir: etapa concluida com uma
+    unidade nova pendente roda SO a nova, e gravar o tamanho da tentativa fazia o relatorio dizer "a
+    etapa tem 1 unidade e 1 falhou" numa etapa de tres (medido, achado novo 4). `falhas` continua
+    sendo da ultima tentativa, como a 026 tambem diz: as duas juntas se leem "a etapa tem N unidades
+    e M falharam na ultima vez que ela rodou".
     """
     with conn.transaction():
         conn.execute(
@@ -621,7 +629,9 @@ def executar(
             de_fonte += sum(1 for f in da_etapa if f.da_fonte)
             falhas_da_era += len(da_etapa)
             falhas += [str(f) for f in da_etapa]
-            _gravar_estado(conn, era, etapa.nome, len(a_rodar), len(da_etapa))
+            # `len(etapa.unidades)` e nao `len(a_rodar)`: a coluna significa o TAMANHO DA ETAPA, que
+            # e o que a 026 promete e o que o relatorio publica (achado novo 4)
+            _gravar_estado(conn, era, etapa.nome, len(etapa.unidades), len(da_etapa))
         concluidas.append(era)
         if falhas_da_era == 0:
             completas.append(era)
@@ -1001,9 +1011,9 @@ def reparar_identidade(conn: psycopg.Connection) -> int:
 
     O ramo 2 e conferido PRIMEIRO, para nunca fazer meio reparo e deixar o banco em terceiro estado.
 
-    O que esta funcao NAO faz: tocar decisao humana. Ela so apaga `candidatura.pessoa_id`, e nunca
-    escreve nem apaga linha de `identidade_decisao`. Ligacao de decisao humana tem decisao `ativa`
-    por construcao, entao o ramo 1 nunca a alcanca.
+    O que esta funcao NAO faz: tocar decisao humana. Ela nunca escreve nem apaga linha de
+    `identidade_decisao`, e as duas escritas que ela faz filtram `revisor is null`. Ligacao de decisao
+    humana tem decisao `ativa` por construcao, entao o ramo 1 nunca a alcanca.
     """
     merito = identidade.decisoes_sem_ligacao(conn)
     if merito:
@@ -1107,6 +1117,39 @@ PESSOAS_SEM_NASCIMENTO_POR_SISTEMA = (
 CANDIDATURAS_SEM_NASCIMENTO = "select count(*) from candidatura where nascimento is null"
 DATAS_ANULADAS_NA_CARGA = "select coalesce(sum(datas_anuladas), 0) from coleta"
 
+# Achado novo 1: o estado que o Ruling 112 tornou ALCANCAVEL, e que nenhum leitor contava.
+#
+# Antes do 112, falha de carga matava a rodada, entao "coletado e nunca carregado" era inalcancavel
+# por acidente. Com `--continuar` continuando de verdade, o recurso que falhou fica com a linha
+# `coleta` intacta em `status='ok'` e a lista de falhas morre com o processo, que e a mesma forma dos
+# achados 5 e 10 um eixo adiante.
+#
+# O detector ja existia: pela definicao da migracao 018, `coleta.descartados` nulo significa
+# "nenhuma carga rodou nesta coleta" (toda carga a escreve, com 0 quando nada foi descartado).
+#
+# `distinct on` pela mais recente, e nao toda linha: a copia de ontem que falhou e foi SUPERADA pela
+# de hoje ja carregada nao e trabalho pendente, porque `COLETAS_CARREGAVEIS` escolhe a mais recente e
+# e nela que `load` trabalha. Sem isso a lacuna acusaria para sempre uma falha que ja passou.
+COLETAS_NUNCA_CARREGADAS = (
+    "select fonte, recurso from ("
+    "  select distinct on (fonte, recurso) fonte, recurso, descartados from coleta "
+    "  where status in ('ok', 'parcial') order by fonte, recurso, dt_coleta desc) mais_recente "
+    "where descartados is null order by fonte, recurso"
+)
+
+
+def coletas_nunca_carregadas(conn: psycopg.Connection) -> list[tuple[str, str]]:
+    """(fonte, recurso) com copia valida que a carga nunca promoveu ao nucleo.
+
+    O RECURSO DE COMPANHEIRO fica de fora, e isso e medido, nao suposto: `legislaturas.csv` nao tem
+    passo de carga proprio (`carregar_camara_mandatos` o le JUNTO com a listagem da legislatura e
+    escreve `descartados` na coleta DA LISTAGEM), entao o `descartados` dele nunca e preenchido e ele
+    seria lacuna permanente. Sem esta exclusao o relatorio passaria a acusar, para sempre, um recurso
+    que nao tem como ser carregado sozinho.
+    """
+    return [(fonte, recurso) for fonte, recurso in conn.execute(COLETAS_NUNCA_CARREGADAS)
+            if (fonte, recurso) not in RECURSOS_SO_DE_COMPANHEIRO]
+
 
 def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
     """O que o portal NAO sabe, com numero, lido do nucleo e nao de `coleta`.
@@ -1118,6 +1161,9 @@ def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
       aceito pela identidade (o aceite automatico exige data confirmada nas duas bases), e a fusao de
       pessoas propoe ZERO candidatas sem que nada reclame. O operador que rodasse so `backfill` veria
       zero fusoes e nao teria como saber que a causa foi uma etapa que ele nao rodou.
+    - coleta com copia valida que a carga nunca promoveu: o estado que o Ruling 112 tornou
+      alcancavel, porque `--continuar` passou a continuar de verdade e a lista de falhas da carga
+      morre com o processo (achado novo 1).
     - ano de voto ou presenca sem o mandato que o cobre: Ruling 110.
 
     E DUAS que NAO sao acionaveis, e estao aqui para nao serem confundidas com as outras: pessoa da
@@ -1135,6 +1181,15 @@ def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
             senadores,
             "portal collect --dependentes && portal load: sem a data nenhum senador e aceito pela "
             "identidade e a fusao de pessoas propoe zero candidatas, em silencio"))
+    nunca_carregadas = coletas_nunca_carregadas(conn)
+    if nunca_carregadas:
+        achadas.append(Lacuna(
+            f"{len(nunca_carregadas)} coleta(s) com copia valida que a carga nunca promoveu ao "
+            f"nucleo: {[f'{fonte}/{recurso}' for fonte, recurso in nunca_carregadas[:5]]}",
+            len(nunca_carregadas),
+            "portal load (ou `portal load --continuar`, se outro recurso estiver travando a rodada): "
+            "o corpo esta no disco e o nucleo nao tem as linhas dele. Com `--continuar` a lista de "
+            "falhas morre com o processo, e e por isso que esta lacuna existe"))
     anos = {
         int(recurso.rsplit("_", 1)[1])
         for (recurso,) in conn.execute(

@@ -22,7 +22,13 @@ FONTE FORA DO AR SAI 0, e isso e Ruling 112, nao descuido. Ela e condicao espera
 a publica com o motivo, e usa-la para reprovar a rodada fazia um 503 do Senado indistinguivel de um
 zip truncado. Falha de QUALQUER outra classe sai 1, porque ai e corpo ruim ou defeito nosso e o
 operador precisa saber sem ler o log. Quem quer reprovar tambem por fonte caindo roda
-`freshness --exigir-tudo-ok`, que existe exatamente para isso.
+`freshness --exigir-tudo-ok`, ou `backfill --exigir-tudo-ok`, que encadeia o mesmo portao no fim da
+rodada (Ruling 117).
+
+O PORTAO (`--exigir-tudo-ok`, nos dois comandos) decide POR RECURSO, nao por fonte: ele reprova por
+fonte caindo, por fonte sem copia valida nenhuma, por RECURSO quebrado agora (de qualquer classe) e
+por lacuna acionavel. Saida 0 dele significa "o portal sabe o que devia saber", e e essa leitura que
+torna a captura larga do Ruling 112 segura.
 """
 import argparse
 import sys
@@ -67,8 +73,67 @@ def _caindo(ultima_ok, ultimo_erro) -> bool:
     return ultima_ok is None or ultimo_erro > ultima_ok
 
 
+def razoes_para_reprovar(conn) -> list[str]:
+    """Por que o portao `--exigir-tudo-ok` reprova. Lista vazia = o portal sabe o que devia saber.
+
+    Ruling 117: O PORTAO DECIDE POR RECURSO, e nao por fonte. A versao antiga olhava so
+    `_caindo` (por fonte) e as lacunas acionaveis, e ignorava a secao `RECURSO QUEBRADO AGORA` que o
+    Ruling 115 criou. Medido: `consulta_cand_2018` quebrado por `ShapeError` as 10h e
+    `consulta_cand_2026` com copia valida as 11h, mesma fonte, davam portao 0 com o recurso quebrado
+    impresso na tela logo acima. O comando IMPRIMIA O PROBLEMA E APROVAVA.
+
+    No backfill isso e o caso normal e nao o excepcional: 19 eras sao 19 recursos de `tse_cdn`, e a
+    rodada de amanha que colete 2026 com sucesso apagaria do portao o erro de 2018 que continua la.
+
+    RECURSO QUEBRADO DE QUALQUER CLASSE REPROVA, inclusive `FonteIndisponivel`, e isto e mais largo
+    do que o conserto que o revisor recomendou (so classe diferente de `FonteIndisponivel`). A razao
+    e consistencia com o que o portao JA fazia: ele sempre reprovou por `fonte caindo`, que e
+    exatamente a condicao de fonte fora do ar. Isentar fonte fora do ar POR RECURSO e continuar
+    reprovando POR FONTE deixaria o portao mais fraco por recurso do que por fonte, e tiraria dele a
+    unica leitura que torna o Ruling 112 seguro: saida 0 significa "o portal sabe o que devia saber".
+    A classe fica na mensagem, que e onde ela serve: ela diz se o operador espera ou investiga.
+
+    Isto NAO desfaz o Ruling 112: a rodada de `collect` e `backfill` continua saindo 0 com fonte fora
+    do ar, porque a decisao dela e outra (nao abortar o resto). Quem quer a semantica estrita pede o
+    portao, e e por isso que ele e uma bandeira e nao o padrao.
+    """
+    razoes = []
+    linhas = db.freshness(conn)
+    caindo = [linha[0] for linha in linhas if _caindo(linha[1], linha[2])]
+    if caindo:
+        razoes.append(f"{len(caindo)} fonte(s) caindo agora: {', '.join(caindo)}")
+    sem_copia = [linha[0] for linha in linhas if linha[1] is None]
+    if sem_copia:
+        razoes.append(f"{len(sem_copia)} fonte(s) que nunca produziram copia valida: "
+                      f"{', '.join(sem_copia)}")
+    quebrados = db.falhas_por_recurso(conn)
+    if quebrados:
+        de_fonte = sum(1 for *_, classe, _ in quebrados if classe == "FonteIndisponivel")
+        razoes.append(
+            f"{len(quebrados)} recurso(s) quebrado(s) agora, {len(quebrados) - de_fonte} por corpo "
+            f"ruim ou defeito nosso e {de_fonte} por fonte fora do ar: "
+            f"{', '.join(f'{fonte}/{recurso}' for fonte, recurso, *_ in quebrados[:LIMITE_DE_LINHAS])}")
+    acionaveis = [lacuna.o_que for lacuna in backfill.lacunas(conn) if lacuna.acionavel]
+    if acionaveis:
+        razoes.append(f"{len(acionaveis)} lacuna(s) acionavel(is): {'; '.join(acionaveis)}")
+    return razoes
+
+
+def _imprimir_portao(razoes: list[str]) -> int:
+    """Imprime o veredito do portao e devolve o codigo de saida dele."""
+    print()
+    if not razoes:
+        print("PORTAO (--exigir-tudo-ok): PASSOU. Nenhuma fonte caindo, nenhum recurso quebrado, "
+              "nenhuma lacuna acionavel: o portal sabe o que devia saber.")
+        return 0
+    print(f"PORTAO (--exigir-tudo-ok): REPROVOU, por {len(razoes)} motivo(s):")
+    for razao in razoes:
+        print(f"  {razao}")
+    return 1
+
+
 def comando_freshness(conn, args) -> int:
-    """O que o portal sabe e o que ele nao sabe, com numero, por fonte."""
+    """O que o portal sabe e o que ele nao sabe, com numero, por fonte e por recurso."""
     linhas = db.freshness(conn)
     if not linhas:
         print("nenhuma fonte coletada: o portal nao sabe nada ainda")
@@ -142,8 +207,7 @@ def comando_freshness(conn, args) -> int:
         if len(paradas) > LIMITE_DE_LINHAS:
             print(f"  ... e mais {len(paradas) - LIMITE_DE_LINHAS} etapa(s); a lista inteira esta em "
                   f"`backfill_estado` com `concluida_em` nulo")
-    acionaveis = [l for l in faltando if l.acionavel]
-    return 1 if (args.exigir_tudo_ok and (caindo or sem_copia or acionaveis)) else 0
+    return _imprimir_portao(razoes_para_reprovar(conn)) if args.exigir_tudo_ok else 0
 
 
 def _imprimir_resumo_de_coleta(resumo: backfill.Resumo) -> int:
@@ -236,9 +300,18 @@ def comando_backfill(conn, args) -> int:
     codigo = _imprimir_resumo_de_coleta(resumo)
     if args.sem_carga:
         print("carga nao feita (--sem-carga): rode `load` quando quiser transformar o bruto")
-        return codigo
-    print("== carga ==")
-    return max(codigo, comando_load(conn, args))
+    else:
+        print("== carga ==")
+        codigo = max(codigo, comando_load(conn, args))
+    if args.exigir_tudo_ok:
+        # Ruling 117: um comando so com a semantica estrita, sem desfazer o 112. Sem a bandeira, uma
+        # rodada em que TODAS as fontes cairam sai 0 (medido: 3 eras, 3 fontes fora, codigo 0), que e
+        # a decisao do 112 e esta certa para "nao abortar o resto"; so que um cron que rode apenas
+        # `backfill` ficaria verde com o portal sem aprender nada. Com a bandeira, o mesmo comando
+        # responde "o portal sabe o que devia saber?", pelo MESMO leitor do `freshness`.
+        print("== portao ==")
+        codigo = max(codigo, _imprimir_portao(razoes_para_reprovar(conn)))
+    return codigo
 
 
 def _resolver_identidade(conn, args) -> int:
@@ -378,6 +451,10 @@ def construir_parser() -> argparse.ArgumentParser:
     p.add_argument("--sem-carga", action="store_true", help="coleta e nao carrega")
     p.add_argument("--continuar", action="store_true", help="na carga, segue apos corpo recusado")
     p.add_argument("--refazer", action="store_true", help="ignora o estado e recoleta")
+    p.add_argument("--exigir-tudo-ok", action="store_true",
+                   help="no fim, roda o portao do `freshness` e sai 1 se o portal nao sabe o que "
+                        "devia saber (fonte caindo, recurso quebrado, lacuna acionavel). Sem isto a "
+                        "rodada segue a regra do Ruling 112 e fonte fora do ar sai 0")
     p.set_defaults(funcao=comando_backfill)
 
     p = sub.add_parser("identity", help="resolve identidade, diagnostica/repara a invariante, funde")

@@ -126,6 +126,15 @@ def _retrato(conn) -> list[tuple]:
     return [coletas, estado]
 
 
+def _marcar_carregadas(conn) -> None:
+    """Marca toda coleta como ja carregada, que e o que a carga faz ao escrever `descartados`.
+
+    Existe para o teste do PORTAO medir so a dimensao que ele diz medir: coleta com copia valida e
+    sem carga e lacuna acionavel por si (achado novo 1) e tem teste proprio.
+    """
+    conn.execute("update coleta set descartados = 0 where descartados is null")
+
+
 def _zerar(conn) -> None:
     conn.execute("truncate coleta, backfill_estado, freshness restart identity cascade")
 
@@ -302,7 +311,13 @@ def test_corpo_recusado_pelo_validador_tambem_nao_derruba_a_rodada(banco, tmp_ra
     ).fetchone() == (True,)
 
 
-def test_defeito_de_codigo_para_a_rodada(banco, tmp_raw):
+def test_defeito_de_codigo_vira_erro_da_unidade_e_reprova_a_rodada(banco, tmp_raw):
+    """O nome diz o que o corpo faz, e o corpo mudou com o Ruling 112.
+
+    Antes do 112 este teste se chamava `test_defeito_de_codigo_para_a_rodada` e media isso: a excecao
+    subia. O corpo foi invertido com cuidado e ganhou tres assertivas, e o nome ficou dizendo o
+    contrario, no teste que um leitor futuro abre para entender a decisao mais importante do diff.
+    """
     def registro(era):
         def cai(conn, cliente):
             raise identidade.InvarianteViolada("atribuicao e evidencia em desacordo")
@@ -1231,7 +1246,7 @@ def test_coletar_a_legislatura_e_carregar_na_mesma_rodada_destrava_o_ano(banco, 
 # ------------------------------------------------------------------------------------------------
 # Achado 8: as duas fontes implementadas que o entrypoint nao alcancava
 # ------------------------------------------------------------------------------------------------
-def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw):
+def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw, monkeypatch):
     """A medicao do achado 8, virada em teste: coletor sem porta e dado que nunca chega.
 
     Medido na base real antes do conserto: `votacao` tinha 17549 linhas da Camara e NENHUMA do
@@ -1240,31 +1255,54 @@ def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw):
 
     `camara.coletar_blocos` fica de fora de proposito e e o unico: a base usa a lista curada
     `BLOCOS_COM_RECURSO`, bloco a bloco, para o 504 de um bloco nao levar os outros.
+
+    COMO ELE MEDE, e a primeira versao disto nao media: cada `coletar_*` dos tres modulos de fonte e
+    trocado por um gravador, os registros sao montados DEPOIS (a `Unidade` guarda a funcao, entao a
+    troca tem de vir antes) e cada unidade e CHAMADA. O que sobra em `coletores - chamados` e a lista
+    de coletores sem porta, comparada contra a unica excecao deliberada.
+
+    A primeira versao calculava `coletores` e nunca o comparava; asseverava `votacoes_` num conjunto
+    que tem `votacoes_2026` da CAMARA (entao esvaziar a porta do Senado sobrevivia); e fechava com
+    `"camara.coletar_blocos" in coletores`, tautologia sobre o conjunto que ela mesma acabara de
+    construir. Coletor novo sem porta nenhuma SOBREVIVIA, que e exatamente o caso que o nome promete.
+    Um teste declarativo que nao declara nada e pior que a ausencia dele: a Tarefa 12 herdaria a
+    confianca sem a guarda.
     """
     import inspect
-    coletores = {
-        f"{modulo.__name__.rsplit('.', 1)[-1]}.{nome}"
-        for modulo in (camara, senado, tse)
-        for nome, _ in inspect.getmembers(modulo, inspect.isfunction)
-        if nome.startswith("coletar_") and _.__module__ == modulo.__name__
-    }
+    chamados = set()
+    coletores = set()
+    for modulo in (camara, senado, tse):
+        nome_do_modulo = modulo.__name__.rsplit(".", 1)[-1]
+        for nome, funcao in inspect.getmembers(modulo, inspect.isfunction):
+            if not nome.startswith("coletar_") or funcao.__module__ != modulo.__name__:
+                continue
+            qualificado = f"{nome_do_modulo}.{nome}"
+            coletores.add(qualificado)
+            monkeypatch.setattr(
+                modulo, nome,
+                (lambda q: lambda *a, **k: chamados.add(q))(qualificado))
+    # `ANUAIS_DA_CAMARA` e CONSTANTE DE MODULO: ela guarda os oito coletores anuais desde o import do
+    # `backfill`, antes de qualquer troca, entao trocar o atributo do modulo da fonte nao a alcanca.
+    # Sem esta linha os oito aparecem como chamados de verdade e o teste sai para a rede.
+    monkeypatch.setattr(backfill, "ANUAIS_DA_CAMARA", tuple(
+        (nome, url, recurso, getattr(camara, coletor.__name__))
+        for nome, url, recurso, coletor in backfill.ANUAIS_DA_CAMARA))
+    # um senador no banco, senao o registro dependente vem vazio e os coletores por parlamentar
+    # apareceriam como "sem porta" por falta de ENTRADA, nao por falta de porta
+    coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u", "raw/x",
+                                 "ok", 1, None)
+    _senador_no_banco(banco, "5672", coleta)
     registros = (
         backfill.unidades_da_base() + backfill.unidades_dependentes(banco)
         + backfill.unidades_de_legislatura([55]) + backfill.unidades_da_era(2026)
         + backfill.unidades_de_votacao_do_senado(date(2025, 1, 1), date(2025, 12, 31))
         + backfill.unidades_de_legislatura_do_senado([57])
     )
-    fonte_do_modulo = {camara.FONTE: "camara", camara.FONTE_API: "camara",
-                       senado.FONTE: "senado", tse.FONTE: "tse"}
-    alcancados = set()
     for etapa in registros:
         for unidade in etapa.unidades:
-            alcancados.add((fonte_do_modulo[unidade.fonte], unidade.recurso))
-    # as duas que faltavam, agora alcancaveis, com o recurso que a carga consome
-    recursos = {recurso for _, recurso in alcancados}
-    assert any(r.startswith(senado.RECURSO_VOTACOES_PREFIXO) for r in recursos)
-    assert any(r.startswith(senado.RECURSO_LEGISLATURA_PREFIXO) for r in recursos)
-    assert "camara.coletar_blocos" in coletores        # o unico deliberadamente sem porta
+            unidade.coletar(banco, None)
+    assert len(coletores) == 19, coletores        # o conjunto medido, para a conta nao andar sozinha
+    assert coletores - chamados == {"camara.coletar_blocos"}
 
 
 def test_unidade_de_votacao_do_senado_casa_com_o_passo_de_carga(banco):
@@ -1355,7 +1393,7 @@ def test_lacuna_acusa_senador_sem_data_de_nascimento_com_numero(banco, tmp_raw):
             "coleta_id) values (%s, 'senado', %s, 1.0, 'fonte_direta', %s)",
             (pessoa, str(5000 + i), coleta))
     achadas = backfill.lacunas(banco)
-    senadores = [l for l in achadas if "senador" in l.o_que]
+    senadores = [l for l in achadas if "senador(es) sem data de nascimento" in l.o_que]
     assert len(senadores) == 1
     assert senadores[0].quantas == 3 and senadores[0].acionavel is True
     assert "collect --dependentes" in senadores[0].como_resolver
@@ -1625,6 +1663,165 @@ def test_cli_freshness_devolve_codigo_de_erro_quando_ha_fonte_caindo(banco):
     db.atualizar_freshness(banco, "senado_api", status="ok",
                            instante=datetime(2030, 1, 1, tzinfo=UTC))
     assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 0
+
+
+# ------------------------------------------------------------------------------------------------
+# Ruling 117: o portao decide POR RECURSO, e a rodada que coletou nada tem como reprovar
+# ------------------------------------------------------------------------------------------------
+def test_o_portao_reprova_por_recurso_quebrado_mesmo_com_a_fonte_nao_caindo(banco, tmp_raw, capsys):
+    """Achado novo 2: o portao imprimia o problema e aprovava.
+
+    Ele decidia por FONTE (`ultimo_erro > ultima_coleta_ok`), e o Ruling 115 existe porque a
+    granularidade real e o RECURSO: basta outro recurso da MESMA fonte produzir copia valida depois
+    do erro e a fonte deixa de estar "caindo". No backfill isso e o caso normal, nao o excepcional:
+    19 eras sao 19 recursos de `tse_cdn`, e a rodada de amanha apagaria do portao o erro de hoje.
+    """
+    from portal import cli
+    dez = datetime(2026, 11, 6, 10, tzinfo=UTC)
+    onze = datetime(2026, 11, 6, 11, tzinfo=UTC)
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2018", "u", None, "erro", None, None,
+                        dt_coleta=dez, erro_classe="ShapeError", erro_msg="width 3 contra 2")
+    db.atualizar_freshness(banco, tse.FONTE, status="erro", erro="width 3 contra 2", instante=dez)
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 21017, None,
+                        dt_coleta=onze)
+    db.atualizar_freshness(banco, tse.FONTE, status="ok", instante=onze)
+    _marcar_carregadas(banco)      # senao a lacuna do achado novo 1 entra na conta, e ela tem teste proprio
+    # a fonte NAO esta caindo: a copia valida das 11h e mais nova que o erro das 10h
+    assert cli._caindo(*db.freshness(banco)[0][1:3]) is False
+    # e ainda assim o recurso de 2018 esta quebrado, e o portao tem de reprovar por ele
+    razoes = cli.razoes_para_reprovar(banco)
+    assert any("recurso(s) quebrado(s) agora" in r and "consulta_cand_2018" in r for r in razoes)
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 1
+    saida = capsys.readouterr().out
+    assert "PORTAO (--exigir-tudo-ok): REPROVOU" in saida
+    # e quando o recurso volta, o portao passa: o portao e sobre estado, nao sobre historia
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2018", "u", "raw/x", "ok", 29287, None,
+                        dt_coleta=datetime(2026, 11, 6, 12, tzinfo=UTC))
+    _marcar_carregadas(banco)
+    assert cli.razoes_para_reprovar(banco) == []
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 0
+    assert "PORTAO (--exigir-tudo-ok): PASSOU" in capsys.readouterr().out
+
+
+def test_o_portao_reprova_por_recurso_quebrado_por_fonte_fora_do_ar_tambem(banco, tmp_raw):
+    """A escolha que eu fiz mais larga do que o conserto recomendado, e a razao.
+
+    O revisor recomendou reprovar so por classe diferente de `FonteIndisponivel`. O portao SEMPRE
+    reprovou por "fonte caindo", que e exatamente a condicao de fonte fora do ar: isentar fonte fora
+    do ar por RECURSO e continuar reprovando por FONTE deixaria o portao mais fraco por recurso do
+    que por fonte, e tiraria dele a leitura que torna o Ruling 112 seguro (saida 0 = o portal sabe o
+    que devia saber). A classe fica na mensagem, que e onde ela serve.
+    """
+    from portal import cli
+    dez = datetime(2026, 11, 6, 10, tzinfo=UTC)
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2018", "u", None, "erro", None, None,
+                        dt_coleta=dez, erro_classe="FonteIndisponivel", erro_msg="HTTP 503")
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 21017, None,
+                        dt_coleta=datetime(2026, 11, 6, 11, tzinfo=UTC))
+    db.atualizar_freshness(banco, tse.FONTE, status="ok",
+                           instante=datetime(2026, 11, 6, 11, tzinfo=UTC))
+    _marcar_carregadas(banco)
+    razoes = cli.razoes_para_reprovar(banco)
+    assert any("1 por fonte fora do ar" in r for r in razoes), razoes
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 1
+
+
+def test_backfill_exigir_tudo_ok_reprova_a_rodada_que_coletou_nada(banco, tmp_raw, monkeypatch, capsys):
+    """Ruling 117, a outra metade: uma rodada que coletou NADA saia 0.
+
+    Medido pelo revisor: 3 eras, 3 fontes fora do ar, `eras_completas = []`, codigo 0. Isso esta
+    certo para o Ruling 112 (a fonte fora do ar nao aborta o resto), e deixa um cron que rode so
+    `backfill` verde com o portal sem aprender nada. A bandeira da ao operador um comando so com a
+    semantica estrita, pelo MESMO leitor do `freshness`, sem desfazer o 112.
+    """
+    from portal import cli
+    provedor = ProvedorFalso()
+    provedor.derrubar(tse.FONTE)
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    monkeypatch.setattr(backfill, "unidades_da_era", _unidades_falsas)
+    argumentos = ["backfill", "--era", "2026", "--sem-base", "--sem-carga"]
+
+    # sem a bandeira: a regra do Ruling 112 vale, e fonte fora do ar sai 0
+    assert cli.main(argumentos, conexao=lambda: banco) == 0
+    assert "todas as falhas foram fonte fora do ar" in capsys.readouterr().out
+    # com a bandeira: o mesmo comando reprova, e diz por que
+    assert cli.main(argumentos + ["--exigir-tudo-ok"], conexao=lambda: banco) == 1
+    saida = capsys.readouterr().out
+    assert "== portao ==" in saida and "PORTAO (--exigir-tudo-ok): REPROVOU" in saida
+    assert "quebrado(s) agora" in saida
+
+
+def test_o_portao_tem_uma_definicao_so_para_os_dois_comandos(banco, tmp_raw, monkeypatch):
+    """A regra do portao nao pode ter duas definicoes divergentes (a licao da janela do Senado)."""
+    from portal import cli
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2018", "u", None, "erro", None, None,
+                        erro_classe="ShapeError", erro_msg="x")
+    vistas = []
+    real = cli.razoes_para_reprovar
+    monkeypatch.setattr(cli, "razoes_para_reprovar",
+                        lambda conn: vistas.append("chamado") or real(conn))
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: ProvedorFalso())
+    monkeypatch.setattr(backfill, "unidades_da_era", lambda era: [])
+    cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco)
+    cli.main(["backfill", "--era", "2026", "--sem-base", "--sem-carga", "--exigir-tudo-ok"],
+             conexao=lambda: banco)
+    assert vistas == ["chamado", "chamado"]
+
+
+def test_lacuna_acusa_a_coleta_que_a_carga_nunca_promoveu(banco, tmp_raw, zip_amostra):
+    """Achado novo 1: o estado que o Ruling 112 tornou alcancavel e que nenhum leitor contava.
+
+    Antes do 112 a falha de carga matava a rodada, entao "coletado e nunca carregado" era
+    inalcancavel por acidente. Com `--continuar` continuando de verdade, a lista de falhas da carga
+    morre com o processo e o banco ficava sem ninguem dizendo que o recurso nao virou nucleo. O
+    detector ja existia: `coleta.descartados` nulo, pela definicao da migracao 018.
+    """
+    _deputados_no_disco(banco, "29/09/1957")      # formato que o `to_date` estrito recusa
+    _candidatos_no_disco(banco, zip_amostra)
+    resumo = backfill.carregar_tudo(banco, parar_no_erro=False)
+    assert any("InvalidOperationError" in f for f in resumo.falhas)
+
+    nunca = backfill.coletas_nunca_carregadas(banco)
+    assert nunca == [(camara.FONTE, camara.RECURSO)]
+    acusadas = [l for l in backfill.lacunas(banco) if "nunca promoveu" in l.o_que]
+    assert len(acusadas) == 1 and acusadas[0].acionavel is True
+    assert "portal load" in acusadas[0].como_resolver
+    # e o portao reprova por ela, que e o que fecha a escotilha
+    from portal import cli
+    assert any("lacuna(s) acionavel(is)" in r for r in cli.razoes_para_reprovar(banco))
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 1
+
+
+def test_o_recurso_de_companheiro_nao_vira_lacuna_permanente(banco, tmp_raw):
+    """Medido, nao suposto: `legislaturas.csv` nao tem passo de carga proprio.
+
+    `carregar_camara_mandatos` o le JUNTO com a listagem da legislatura e escreve `descartados` na
+    coleta DA LISTAGEM, entao o `descartados` do companheiro nunca e preenchido. Sem a exclusao, o
+    relatorio acusaria para sempre um recurso que nao tem como ser carregado sozinho.
+    """
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    assert banco.execute(
+        "select descartados from coleta where recurso = %s", (camara.RECURSO_LEGISLATURAS,)
+    ).fetchone() == (None,)
+    assert backfill.coletas_nunca_carregadas(banco) == []
+    assert [l for l in backfill.lacunas(banco) if "nunca promoveu" in l.o_que] == []
+
+
+def test_a_copia_superada_por_uma_carregada_depois_nao_e_lacuna(banco, tmp_raw):
+    """A falha de ontem que a coleta de hoje resolveu nao e trabalho pendente.
+
+    `COLETAS_CARREGAVEIS` escolhe a mais recente, e e nela que `load` trabalha; acusar a de ontem
+    seria lacuna que nenhum comando fecha, que e o oposto de "acionavel".
+    """
+    ontem = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    hoje = datetime(2026, 4, 1, 12, tzinfo=UTC)
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 1, None,
+                        dt_coleta=ontem)
+    assert backfill.coletas_nunca_carregadas(banco) == [(tse.FONTE, "consulta_cand_2026")]
+    cid = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/y", "ok", 2, None,
+                              dt_coleta=hoje)
+    banco.execute("update coleta set descartados = 0 where id = %s", (cid,))
+    assert backfill.coletas_nunca_carregadas(banco) == []
 
 
 def test_cli_sem_comando_explica_os_comandos(capsys):
