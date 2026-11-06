@@ -759,6 +759,40 @@ def test_as_listas_de_blocos_e_legislaturas_que_crescem_voltam_a_ser_pendentes(b
         camara.recurso_deputados_legislatura(56)]
 
 
+def test_unidades_da_etapa_e_o_tamanho_dela_e_nao_o_da_tentativa(banco, tmp_raw):
+    """Achado novo 4: o numero PUBLICADO passou a mentir quando a retomada ficou por unidade.
+
+    Medido pelo revisor: etapa que conclui com 2 unidades, uma 3a aparece e falha, e o relatorio
+    imprimia "a etapa tem 1 unidade e 1 falhou" numa etapa de TRES, porque `a_rodar` virou um
+    subconjunto com o Ruling 113. O comentario da coluna na 026 promete o tamanho da ETAPA, e e o
+    tamanho da etapa que `ETAPA DO BACKFILL PARADA` publica. Numero publicado que mente e pior que
+    numero nao publicado.
+
+    Este teste existe porque a MUTACAO o pediu: o conserto do numero sobreviveu a suite inteira
+    (`n4a`, 112 passed) antes dele.
+    """
+    cliente = ClienteFalso()
+    quantas = {"n": 2}
+
+    def registro(era):
+        return [backfill.Etapa("etapa_que_cresce", [
+            _unidade_de_teste(camara.FONTE_API, f"bloco_{i}", era) for i in range(quantas["n"])])]
+
+    backfill.executar(banco, cliente, eras=[backfill.ERA_DA_BASE], unidades=registro)
+    assert banco.execute(
+        "select unidades, falhas, concluida_em is not null from backfill_estado").fetchone() == (
+        2, 0, True)
+    # a 3a unidade aparece e CAI: a etapa TEM tres, e so a nova rodou
+    quantas["n"] = 3
+    cliente.derrubar(camara.FONTE_API)
+    backfill.executar(banco, cliente, eras=[backfill.ERA_DA_BASE], unidades=registro)
+    assert banco.execute(
+        "select unidades, falhas, concluida_em is not null from backfill_estado").fetchone() == (
+        3, 1, False)
+    # e e esse numero que o relatorio imprime
+    assert [(u, f) for _, _, u, f, _ in backfill.etapas_paradas(banco)] == [(3, 1)]
+
+
 def test_unidade_que_falhou_continua_pendente_mesmo_com_a_etapa_marcada_concluida(banco, tmp_raw):
     """Linha de `erro` nao e copia valida: a unidade que caiu segue pendente.
 
