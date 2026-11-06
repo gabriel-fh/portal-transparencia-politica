@@ -22,7 +22,26 @@ export default async function Perfil({
   const numeroId = Number(id);
   if (!Number.isInteger(numeroId) || numeroId <= 0) notFound();
 
-  const p = await pessoa(numeroId);
+  // Banco ilegivel aqui diz a mesma coisa que na busca, e pela mesma razao: a pagina de erro do
+  // framework nao conta ao leitor o que aconteceu nem o que fazer. `notFound()` fica separado de
+  // proposito, porque "esta pessoa nao existe" e resposta, e "nao consegui ler o banco" nao e.
+  let p;
+  try {
+    p = await pessoa(numeroId);
+  } catch (erro) {
+    return (
+      <div className="aviso">
+        <p>
+          O portal não conseguiu ler o banco em que foi apontado. A causa que o banco deu:{" "}
+          <code>{erro instanceof Error ? erro.message : String(erro)}</code>
+        </p>
+        <p>
+          Se o banco é novo, <code>python -m portal.cli migrate</code> cria o schema inteiro. As
+          duas leem a mesma variável que o portal: <code>PORTAL_PG_DSN</code>.
+        </p>
+      </div>
+    );
+  }
   if (!p) notFound();
 
   const pagina = Math.max(1, Number((await searchParams).pagina ?? 1) || 1);
