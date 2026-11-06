@@ -87,7 +87,7 @@ from portal.pipeline import identidade
 # pega: `movidos` traz uma chave por tabela mesmo quando a contagem e zero, e a pos-condicao
 # `_exigir_nada_sobrou` reconfere linha por linha.
 TABELAS = ("pessoa_alias", "pessoa_identificador", "mandato", "candidatura", "filiacao",
-           "identidade_decisao", "voto", "presenca", "proposicao_autoria")
+           "identidade_decisao", "voto", "presenca", "proposicao_autoria", "orgao_membro")
 
 # Os sistemas do indice unico parcial da 009 (`where sistema in ('camara','senado','tse')`). 'tcu' e
 # 'cgu' ficam de fora la porque podem ter varios identificadores por pessoa, e por isso tambem nao
@@ -100,8 +100,8 @@ EVIDENCIA_CPF = "cpf_hash"
 LIMITE_DO_GRUPO = 2
 
 # Tabelas em que sobrar linha na absorvida e DEFEITO, e nao caso legitimo. Fora da lista ficam
-# `pessoa_alias` e `filiacao` (fato identico nas duas pessoas nao e movido nem apagado) e
-# `pessoa_identificador` (o 'tse' retido pelo Ruling 89).
+# `pessoa_alias`, `filiacao` e `orgao_membro` (fato identico nas duas pessoas nao e movido nem
+# apagado) e `pessoa_identificador` (o 'tse' retido pelo Ruling 89).
 SEM_RESIDUO = ("mandato", "candidatura", "identidade_decisao", "voto", "presenca", "proposicao_autoria")
 
 # Ruling 93: identidade POR LINHA do que moveu, nao so a contagem, porque desfazer uma fusao errada
@@ -119,6 +119,11 @@ CHAVE_DA_LINHA = {
     # presenca: uma pessoa registra presenca uma vez por evento. autoria: a chave unica da tabela
     "presenca": "evento_id::text",
     "proposicao_autoria": "proposicao_id::text || ':' || ordem::text",
+    # a chave unica da 034, inteira: (orgao, cargo, inicio, fim) e o que distingue duas participacoes
+    # da mesma pessoa no mesmo orgao, e `fim` entra nela porque a fonte publica a mesma participacao
+    # aberta e fechada (ver o `comment on` da coluna)
+    "orgao_membro": "orgao_id::text || '|' || cargo || '|' || coalesce(inicio::text, '') "
+                    "|| '|' || coalesce(fim::text, '')",
 }
 
 # Uma reatribuicao por tabela, em constante, pelo mesmo motivo que `LIBERAR_LIGACAO_REBAIXADA` em
@@ -171,6 +176,17 @@ MOVER: dict[str, str] = {
         "update presenca set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
     "proposicao_autoria":
         "update proposicao_autoria set pessoa_id = %(manter)s where pessoa_id = %(absorver)s",
+    # Mesmo mecanismo de `pessoa_alias`, e pela mesma razao: o filtro de NAO MOVER tem de ser a chave
+    # UNICA da tabela, aqui a da 034 inteira, `(orgao_id, cargo, inicio, fim)` ao lado da pessoa.
+    # Mover a linha de chave repetida morreria em `duplicate key value violates unique constraint`;
+    # deduplicar seria apagar. A participacao identica nas duas pessoas e o mesmo fato gravado duas
+    # vezes: ela fica onde esta e entra em `movidos.nao_movidos`.
+    "orgao_membro":
+        "update orgao_membro set pessoa_id = %(manter)s where pessoa_id = %(absorver)s "
+        "and not exists (select 1 from orgao_membro m where m.pessoa_id = %(manter)s "
+        "and m.orgao_id = orgao_membro.orgao_id and m.cargo = orgao_membro.cargo "
+        "and m.inicio is not distinct from orgao_membro.inicio "
+        "and m.fim is not distinct from orgao_membro.fim)",
 }
 
 # Ruling 92: mesma `(partido, inicio)` com `fim` diferente NAO e duplicata, e conflito de dado entre
@@ -490,8 +506,8 @@ def _exigir_nada_sobrou(conn, absorver: int) -> None:
     Irma da do Ruling 84, e necessaria porque aquela nao ve estas tabelas: `_exigir_invariante`
     confere ligacao contra evidencia (candidatura e identidade_decisao) e nao sabe que `mandato`
     existe. Esquecer `mandato` passaria limpo por ela, e tabela esquecida e o defeito tipico desta
-    operacao. `pessoa_alias`, `filiacao` e `pessoa_identificador` ficam de fora porque neles o
-    residuo e legitimo e registrado.
+    operacao. `pessoa_alias`, `filiacao`, `orgao_membro` e `pessoa_identificador` ficam de fora
+    porque neles o residuo e legitimo e registrado.
     """
     sobrou = {
         tabela: conn.execute(

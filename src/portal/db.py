@@ -1,4 +1,5 @@
 """Acesso ao Postgres: conexao, migracoes e registro de proveniencia."""
+import hashlib
 from datetime import date, datetime
 from pathlib import Path
 
@@ -11,25 +12,127 @@ def connect() -> psycopg.Connection:
     return psycopg.connect(Settings().pg_dsn)
 
 
+class MigracaoEditada(ValueError):
+    """Uma migracao JA APLICADA mudou no disco. `migrate` recusa rodar, nomeando o arquivo."""
+
+
+def _soma_da_migracao(texto: str) -> str:
+    """sha256 (hex) do texto da migracao, com as quebras de linha normalizadas para `\\n`.
+
+    A NORMALIZACAO E OBRIGATORIA, nao cosmetica: `core.autocrlf=true` nesta arvore, entao os bytes no
+    disco NAO sao os bytes no git e variam por checkout e por plataforma. Somar os bytes crus faria
+    o mesmo commit acusar migracao editada em Windows e nao acusar em Linux, que e alarme falso no
+    lugar exato onde o alarme precisa ser crivel. Esta e a UNICA definicao da soma.
+    """
+    return hashlib.sha256(texto.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")).hexdigest()
+
+
+def _texto_da_migracao(arquivo: Path) -> str:
+    """Le os BYTES do arquivo e decodifica, SEM a traducao de quebra de linha do modo texto.
+
+    Nao e preciosismo: `Path.read_text` abre em modo texto com universal newlines, entao ele ja
+    devolve `\\n` sozinho e a normalizacao de `_soma_da_migracao` fica INERTE. Medido por mutacao
+    nesta tarefa: com a leitura em `read_text`, APAGAR a normalizacao nao quebrava nenhum teste, e a
+    guarda do CRLF passava a depender de um efeito colateral da biblioteca padrao em vez da regra
+    escrita aqui. Lendo bytes, a regra e a unica coisa que normaliza, e a mutacao morre.
+    """
+    return arquivo.read_bytes().decode("utf-8")
+
+
+def _tem_coluna_soma(conn: psycopg.Connection) -> bool:
+    """A coluna nasce na migracao 034, entao `migrate` roda em banco que ainda nao a tem."""
+    return conn.execute(
+        "select 1 from information_schema.columns where table_schema = current_schema() "
+        "and table_name = 'schema_migracao' and column_name = 'soma'").fetchone() is not None
+
+
+def _exigir_aplicadas_intactas(ja: dict[str, str | None], no_disco: dict[str, Path]) -> None:
+    """Recusa rodar quando uma migracao com soma gravada diverge do arquivo de hoje (Ruling 134).
+
+    O QUE ISSO CUSTOU SEM A GUARDA, medido nesta sessao: a 004 foi aplicada, o commit 966371f editou
+    o arquivo nove minutos depois, e `migrate` passou a morrer com `UndefinedObject: constraint
+    "candidatura_ano_turno_sq_candidato_key" does not exist`, sem dizer uma palavra sobre a causa. O
+    banco teve de ser derrubado e recriado para destravar.
+
+    Soma nula (linha anterior a 034, ou arquivo que sumiu do disco) nao acusa nada: ver
+    `_preencher_somas`. Arquivo ausente tambem nao, porque apagar migracao e outro problema e acusar
+    "editada" seria mentir sobre o que aconteceu.
+    """
+    editadas = sorted(
+        nome for nome, soma in ja.items()
+        if soma is not None and nome in no_disco
+        and _soma_da_migracao(_texto_da_migracao(no_disco[nome])) != soma)
+    if editadas:
+        raise MigracaoEditada(
+            f"{len(editadas)} migracao(oes) ja aplicada(s) mudou(mudaram) no disco: "
+            f"{', '.join(editadas)}. A regra violada e 'nunca edite migracao que ja rodou': o banco "
+            f"tem o esquema da versao ANTIGA e o disco tem o texto novo, entao nada aqui sabe qual "
+            f"dos dois vale. Reverta o arquivo e ponha a mudanca numa migracao NOVA.")
+
+
+def _preencher_somas(conn: psycopg.Connection, no_disco: dict[str, Path]) -> int:
+    """Preenche a soma das linhas que ainda nao a tem; devolve quantas preencheu.
+
+    Duas populacoes caem aqui, e a diferenca entre elas e o que a coluna promete:
+
+    - a migracao que ACABOU de ser aplicada nesta rodada: a soma e do arquivo que de fato rodou, e a
+      promessa e exata;
+    - a linha ANTERIOR a 034: a soma e do arquivo de hoje, e a promessa e so "igual ao arquivo de
+      quando a 034 rodou". Essa confianca e RETROATIVA e nao prova nada sobre o passado; recusar
+      essas linhas em vez de preenche-las quebraria todo banco que ja existe, que e o preco de
+      chegar tarde. Esta escrito tambem no `comment on` da coluna, para quem le o banco e nao o
+      codigo.
+
+    Migracao aplicada cujo arquivo sumiu do disco fica com soma nula: nao ha texto para somar.
+    """
+    if not _tem_coluna_soma(conn):
+        return 0
+    pendentes = [nome for (nome,) in conn.execute(
+        "select nome from schema_migracao where soma is null order by nome")]
+    preenchidas = 0
+    with conn.transaction():
+        for nome in pendentes:
+            arquivo = no_disco.get(nome)
+            if arquivo is None:
+                continue
+            conn.execute(
+                "update schema_migracao set soma = %s where nome = %s",
+                (_soma_da_migracao(_texto_da_migracao(arquivo)), nome))
+            preenchidas += 1
+    return preenchidas
+
+
 def migrate(conn: psycopg.Connection, sql_dir: Path) -> list[str]:
     """Aplica em ordem de nome os .sql ainda nao registrados; devolve os nomes aplicados.
 
     Cada arquivo roda numa transacao propria junto com o seu registro em schema_migracao.
+
+    ORDEM DAS TRES COISAS (Ruling 134), e ela importa porque a propria 034 cria a coluna da soma:
+    conferir o que ja tem soma, aplicar o que falta, e so entao preencher o que ficou sem soma. A
+    conferencia vem ANTES de aplicar porque um esquema divergente faz a proxima migracao morrer com
+    mensagem que nao fala da causa; o preenchimento vem DEPOIS porque e a 034 que cria a coluna onde
+    ele escreve.
     """
     with conn.transaction():
         conn.execute(
             "create table if not exists schema_migracao ("
             "nome text primary key, aplicada_em timestamptz not null default now())"
         )
-        ja = {linha[0] for linha in conn.execute("select nome from schema_migracao")}
+        if _tem_coluna_soma(conn):
+            ja = {nome: soma for nome, soma in conn.execute("select nome, soma from schema_migracao")}
+        else:
+            ja = {nome: None for (nome,) in conn.execute("select nome from schema_migracao")}
+    no_disco = {arquivo.name: arquivo for arquivo in sql_dir.glob("*.sql")}
+    _exigir_aplicadas_intactas(ja, no_disco)
     aplicadas = []
-    for arquivo in sorted(sql_dir.glob("*.sql"), key=lambda p: p.name):
-        if arquivo.name in ja:
+    for nome in sorted(no_disco):
+        if nome in ja:
             continue
         with conn.transaction():
-            conn.execute(arquivo.read_text(encoding="utf-8"))
-            conn.execute("insert into schema_migracao (nome) values (%s)", (arquivo.name,))
-        aplicadas.append(arquivo.name)
+            conn.execute(no_disco[nome].read_text(encoding="utf-8"))
+            conn.execute("insert into schema_migracao (nome) values (%s)", (nome,))
+        aplicadas.append(nome)
+    _preencher_somas(conn, no_disco)
     return aplicadas
 
 
