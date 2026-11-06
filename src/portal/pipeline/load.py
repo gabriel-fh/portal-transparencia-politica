@@ -26,6 +26,16 @@ def _registrar_descartados(conn, coleta_id: int, descartados: int) -> None:
     conn.execute("update coleta set descartados = %s where id = %s", (descartados, coleta_id))
 
 
+def _registrar_datas_anuladas(conn, coleta_id: int, anuladas: int) -> None:
+    """Grava `coleta.datas_anuladas`: campo de data anulado COM A LINHA GRAVADA (Ruling 111).
+
+    Coluna separada de `descartados` de proposito. `descartados` e "linha que a carga nao promoveu ao
+    nucleo" (migracao 018); uma candidatura de data anulada FOI promovida, esta em `candidatura` e e
+    publicavel. Somar as duas faria `descartados` mentir sobre o que o portal perdeu.
+    """
+    conn.execute("update coleta set datas_anuladas = %s where id = %s", (anuladas, coleta_id))
+
+
 def _caminho_da_coleta(conn, coleta_id: int, fonte: str, aceita_recurso, descricao: str) -> str:
     """Caminho do Parquet da coleta pedida; unico ponto que confere fonte, recurso e status.
 
@@ -110,7 +120,8 @@ def _sentinela_para_nulo(coluna: str) -> pl.Expr:
 ANO_NASCIMENTO_MINIMO = 1900
 IDADE_MINIMA_CANDIDATO = 16
 
-# Ruling 109: data ruim e DESCARTADA E CONTADA, nao reprova o corpo. O que reprova o corpo e o caso
+# Ruling 109, corrigido pelo Ruling 111: data ruim ANULA O CAMPO e a linha e gravada; o numero vai
+# para `coleta.datas_anuladas`. Nao reprova o corpo. O que reprova o corpo e o caso
 # que o Ruling 73 realmente queria pegar: MUDANCA DE FORMATO DA FONTE, que nao produz uma linha ruim,
 # produz o arquivo inteiro ruim (ano de dois digitos virando 0090 bate em 100% das linhas).
 #
@@ -133,18 +144,23 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     fica nulo (a resolucao de identidade e outra etapa) e nunca e tocado aqui. Devolve as linhas
     gravadas.
 
-    Candidatura com `DT_NASCIMENTO` ilegivel ou fora da faixa de plausibilidade e DESCARTADA e
-    CONTADA em `coleta.descartados` (Ruling 109), com o motivo e os exemplos no log. O corpo inteiro
-    so reprova quando a proporcao de datas ruins passa de `LIMITE_DE_DATA_RUIM`, que e o caso que o
-    Ruling 73 queria pegar: mudanca de formato da fonte.
+    Candidatura com `DT_NASCIMENTO` ilegivel ou fora da faixa de plausibilidade tem a DATA ANULADA e
+    a LINHA GRAVADA (Ruling 111), com o motivo e os exemplos no log e a contagem em
+    `coleta.datas_anuladas`. O corpo inteiro so reprova quando a proporcao de datas ruins passa de
+    `LIMITE_DE_DATA_RUIM`, que e o caso que o Ruling 73 queria pegar: mudanca de formato da fonte.
 
-    CUSTO ACEITO, e e perda de dado real: a candidatura descartada desaparece do portal inteira, nao
-    so a data dela. Medido nos seis anos coletados: 4 em 1994, 29 em 1998, 13 em 2002, 1 em 2018,
-    zero em 2022 e 2026. A alternativa seria anular so o campo e manter a candidatura, que preserva
-    o fato "esta pessoa concorreu" e perde so a data; ela nao foi escolhida porque `coleta.descartados`
-    conta linha que NAO virou linha do nucleo, e porque e assim que o voto com campo vazio ja e
-    tratado. Se as 29 candidaturas de 1998 importarem, a decisao se inverte sem dificuldade: a carga
-    e idempotente e uma recarga com a regra nova as insere.
+    POR QUE ANULAR E NAO DESCARTAR, e esta ordem importa: a candidatura e o FATO que o portal
+    publica (alguem concorreu a um cargo num ano) e ele aconteceu independentemente de a data estar
+    podre; a data e EVIDENCIA para casar identidade, nao o fato. Descartar a linha perdia o fato para
+    proteger uma heuristica de casamento, que e ao contrario. Medido: a regra anterior fazia
+    desaparecerem 29 candidaturas reais de 1998, 13 de 2002, 4 de 1994 e 1 de 2018.
+
+    O desfecho conservador acontece SOZINHO, sem apagar nada: candidatura sem data nao casa
+    automaticamente, porque o portao do aceite exige data confirmada nas duas bases. O custo e que
+    ela nunca e indexada pela identidade, e e esse o numero que `datas_anuladas` guarda.
+
+    `coleta.descartados` fica em ZERO aqui, e isso nao e descuido: a 018 define aquela coluna como
+    linha que a carga nao promoveu ao nucleo, e estas linhas foram promovidas.
     """
     caminho = _caminho_da_coleta(conn, coleta_id, tse.FONTE, lambda r: r.startswith("consulta_cand_"),
                                  "um arquivo de candidatos do TSE")
@@ -194,6 +210,7 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     com_texto = df.filter(tinha_texto).height
     ruins = df.filter(data_ruim)
     # O corpo inteiro reprova so na MUDANCA DE FORMATO, que e proporcao grande e nao linha solta.
+    # Este gatilho NAO mudou com o Ruling 111: o que mudou e o destino da linha individual.
     if com_texto >= MINIMO_PARA_PROPORCAO and ruins.height >= com_texto * LIMITE_DE_DATA_RUIM:
         raise ValueError(
             f"DT_NASCIMENTO ruim em {ruins.height} de {com_texto} datas nao nulas "
@@ -201,16 +218,20 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
             f"nao e linha podre, e mudanca de formato da fonte. Exemplos: "
             f"{ruins['nascimento_texto'].to_list()[:5]}. Conferir o layout do ano antes de carregar"
         )
-    if ruins.height:
+    anuladas = ruins.height
+    if anuladas:
         logger.warning(
-            "%d candidatura(s) com DT_NASCIMENTO ruim descartada(s) de %d com data (%.4f%%), "
-            "%d ilegivel(eis) e %d fora da faixa [%d, %d]; exemplos: %s",
-            ruins.height, com_texto, 100 * ruins.height / max(com_texto, 1),
+            "%d candidatura(s) com DT_NASCIMENTO ruim: data ANULADA e candidatura GRAVADA, de %d com "
+            "data (%.4f%%), %d ilegivel(eis) e %d fora da faixa [%d, %d]; exemplos: %s",
+            anuladas, com_texto, 100 * anuladas / max(com_texto, 1),
             df.filter(ilegivel).height, df.filter(fora_da_faixa).height,
             ANO_NASCIMENTO_MINIMO, df["ano"][0] - IDADE_MINIMA_CANDIDATO if df.height else 0,
             ruins["nascimento_texto"].to_list()[:5])
-        df = df.filter(~data_ruim)
-    descartadas = ruins.height
+        # Ruling 111: ANULA O CAMPO, nao descarta a linha. A candidatura e o fato que o portal
+        # publica e ela aconteceu; a data e evidencia para casar identidade, nao o fato.
+        df = df.with_columns(nascimento=pl.when(data_ruim)
+                             .then(pl.lit(None, dtype=pl.Date))
+                             .otherwise(pl.col("nascimento")))
     df = df.drop("nascimento_texto")
     obrigatorias = ["ano", "cargo", "sq_candidato"]
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
@@ -255,7 +276,10 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
-    _registrar_descartados(conn, coleta_id, descartadas)
+    # `descartados` fica em zero: nenhuma linha deixou de entrar. O que houve esta em
+    # `datas_anuladas`, e a separacao e o ponto do Ruling 111.
+    _registrar_descartados(conn, coleta_id, 0)
+    _registrar_datas_anuladas(conn, coleta_id, anuladas)
     return gravadas
 
 

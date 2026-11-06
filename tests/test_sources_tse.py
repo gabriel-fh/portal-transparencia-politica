@@ -482,24 +482,26 @@ def test_formato_novo_de_data_reprova_o_corpo(banco, tmp_raw, zip_amostra):
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
 
 
-def test_uma_linha_ruim_num_corpo_bom_e_descartada_e_contada(banco, tmp_raw, zip_amostra):
-    """A regressao exata que o Ruling 109 conserta: UMA linha de 29179 impedia 2018 de carregar.
+def test_uma_linha_ruim_num_corpo_bom_anula_a_data_e_grava_a_candidatura(banco, tmp_raw, zip_amostra):
+    """Ruling 111: a candidatura e o FATO publicado e ela fica; a data e evidencia e ela sai.
 
-    `26/12/1193` e a linha real do arquivo do TSE 2018.
+    `26/12/1193` e a linha real do arquivo do TSE 2018, e era ela que impedia o ano de carregar.
     """
     df = tse.parse_candidatos(zip_amostra)
     datas = df["DT_NASCIMENTO"].to_list()
     datas[7] = "26/12/1193"
     cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
-    assert load.carregar_tse_candidatos(banco, cid) == df.height - 1
-    assert banco.execute("select count(*) from candidatura").fetchone()[0] == df.height - 1
-    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (1,)
-    # a candidatura descartada nao fica no nucleo, e e isso que `descartados` conta
-    assert banco.execute("select count(*) from candidatura where sq_candidato = %s",
-                         (df["SQ_CANDIDATO"][7],)).fetchone() == (0,)
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == df.height
+    # a candidatura EXISTE, com a data nula: o fato sobrevive e a evidencia ruim nao
+    assert banco.execute("select nascimento from candidatura where sq_candidato = %s",
+                         (df["SQ_CANDIDATO"][7],)).fetchone() == (None,)
+    # e os dois numeros ficam em colunas diferentes, que e o ponto do ruling
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 1)
 
 
-def test_data_ilegivel_tambem_e_descartada_e_contada(banco, tmp_raw, zip_amostra):
+def test_data_ilegivel_tambem_e_anulada_e_contada(banco, tmp_raw, zip_amostra):
     """Medido nos arquivos reais: 1998 traz 12 linhas `00/00/1900` e 2002 traz `2508196`.
 
     Estas nao sao "fora da faixa": nao viram data nenhuma. Em modo estrito o polars levantava
@@ -509,23 +511,56 @@ def test_data_ilegivel_tambem_e_descartada_e_contada(banco, tmp_raw, zip_amostra
     datas = df["DT_NASCIMENTO"].to_list()
     datas[1], datas[2] = "00/00/1900", "2508196"
     cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
-    assert load.carregar_tse_candidatos(banco, cid) == df.height - 2
-    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (2,)
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 2)
+    nulas = banco.execute("select count(*) from candidatura where nascimento is null").fetchone()[0]
+    assert nulas == 2 + sum(1 for d in df["DT_NASCIMENTO"] if not d.strip())
+
+
+def test_a_data_anulada_nao_casa_automaticamente_e_o_desfecho_conservador_sai_de_graca(
+        banco, tmp_raw, zip_amostra):
+    """Por que anular e seguro, e qual e o preco. Medido, nao deduzido.
+
+    SEGURO: o portao do aceite exige data confirmada nas duas bases, e sem data a candidatura nao e
+    nem INDEXADA pelo bloqueio, entao `casar` nao devolve par nenhum para ela. A linha gravada nao
+    pode produzir aceite errado, e o desfecho conservador sai de graca: nao e preciso apagar a linha.
+
+    O PRECO, que e o outro lado da mesma medida: ela tambem nunca e proposta para revisao humana por
+    este caminho. E por isso que `coleta.datas_anuladas` existe como numero, e nao como linha de log.
+    """
+    from portal import identity
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[7] = "26/12/1193"
+    load.carregar_tse_candidatos(banco, _gravar(banco, df.with_columns(
+        DT_NASCIMENTO=pl.Series(datas))))
+    nome, = banco.execute("select nome_civil from candidatura where sq_candidato = %s",
+                          (df["SQ_CANDIDATO"][7],)).fetchone()
+    sem_data = identity.Registro("tse", "x", nome, None)
+    com_data = identity.Registro("camara", "y", nome, date(1957, 9, 29))
+    # nome identico e data so de um lado nao chega a ACEITE nem na funcao pura
+    assert identity.decidir(
+        identity.pontuar(nome, nome, None, date(1957, 9, 29))) is not identity.Decisao.ACEITE
+    # e o candidato sem data nao e indexado: nao sai par nenhum, nem para a fila
+    assert identity.casar([com_data], [sem_data]) == []
+    # com data dos dois lados, o mesmo nome casa: o que bloqueia e a data ausente, nao o nome
+    assert identity.casar([com_data], [identity.Registro("tse", "x", nome, date(1957, 9, 29))])
 
 
 def test_corpo_minusculo_nao_e_julgado_pela_proporcao(banco, tmp_raw, zip_amostra):
     """Abaixo de `MINIMO_PARA_PROPORCAO` a proporcao e ruido: 1 de 3 e 33% e nao e formato novo.
 
-    PONTO CEGO DECLARADO: corpo minusculo com formato novo e descartado em vez de reprovado. Nao e
-    cenario real (de 2010 em diante o piso de linhas da coleta recusa corpo desse tamanho antes de
-    chegar aqui), e o preco de nao ter o ponto cego seria voltar a reprovar corpo bom por uma linha,
-    que e o defeito que o Ruling 109 existe para consertar.
+    PONTO CEGO DECLARADO: corpo minusculo com formato novo tem as datas anuladas em vez de reprovar.
+    Nao e cenario real (de 2010 em diante o piso de linhas da coleta recusa corpo desse tamanho antes
+    de chegar aqui), e o preco de nao ter o ponto cego seria reprovar corpo bom por uma linha.
     """
     base = tse.parse_candidatos(zip_amostra).head(3)
     cid = _gravar(banco, base.with_columns(
         DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", "01/02/90"])))
-    assert load.carregar_tse_candidatos(banco, cid) == 2
-    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (1,)
+    assert load.carregar_tse_candidatos(banco, cid) == 3
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 1)
 
 
 def test_nome_civil_da_candidatura_vem_de_nm_candidato(banco, tmp_raw, zip_amostra):
@@ -563,11 +598,12 @@ def test_a_faixa_de_plausibilidade_continua_e_so_a_consequencia_mudou(banco, tmp
         DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
     cid = _gravar(banco, nos_limites)
     assert load.carregar_tse_candidatos(banco, cid) == 3
-    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (0,)
+    assert banco.execute(
+        "select datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0,)
     for ruim in ("01/02/90", "29/09/0057", "01/01/1850", "01/01/2020"):   # o ultimo: 6 anos em 2026
         cid = _gravar(banco, base.with_columns(
             DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim])))
         load.carregar_tse_candidatos(banco, cid)
         assert banco.execute(
-            "select descartados from coleta where id = %s", (cid,)).fetchone() == (1,), ruim
+            "select datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (1,), ruim
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 3
