@@ -32,8 +32,9 @@ export default async function Rodape() {
         <strong>De quando é o que você está lendo</strong>
         {fontes.length === 0 ? (
           <p>
-            Nenhuma fonte coletada: o portal não sabe nada ainda. `python -m portal.cli freshness`
-            diz, por fonte, o que foi coletado e o que falta.
+            Nenhuma fonte coletada: o portal não sabe nada ainda.{" "}
+            <code>python -m portal.cli freshness</code> diz o que o portal já sabe e o que falta, e
+            nomeia o próximo comando a rodar.
           </p>
         ) : (
           <table>

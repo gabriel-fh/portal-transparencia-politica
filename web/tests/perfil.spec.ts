@@ -37,8 +37,8 @@ test("rodape mostra o frescor de cada fonte", async ({ page }) => {
 // laco dele nao assegura nada sozinho. Este fixa o piso, e o piso vem da fixture declarada.
 test("a pagina do deputado tem fatos (o laco acima nao pode passar vazio)", async ({ page }) => {
   await page.goto(`/politico/${ID_DEPUTADO}`);
-  expect(await page.getByTestId("fato").count()).toBeGreaterThanOrEqual(15);
-  expect(await page.getByTestId("voto").count()).toBeGreaterThanOrEqual(4);
+  expect(await page.getByTestId("fato").count()).toBeGreaterThanOrEqual(16);
+  expect(await page.getByTestId("voto").count()).toBeGreaterThanOrEqual(5);
 });
 
 // O brief pede a linha do tempo "ordenada por data desconhecida ao final". Candidatura e o caso: a
@@ -54,14 +54,22 @@ test("fato sem dia publicado fica no fim da linha do tempo", async ({ page }) =>
   expect(primeiraSemDia).toBeGreaterThan(ultimaComDia);
 });
 
-// Votacao em que a bancada nao orientou nao some da linha do tempo, e a tela diz o que houve em
-// vez de deixar a coluna vazia: vazio o leitor le como falha nossa, e a fonte nao falhou.
-test("votacao sem orientacao aparece, dizendo que nao houve orientacao", async ({ page }) => {
+// Votacao sem orientacao aplicada nao some da linha do tempo, e a tela distingue OS DOIS MUNDOS.
+// Medido no banco de medicao: 197.230 dos 295.468 votos estao em votacao sem orientacao nenhuma
+// no portal, entao tratar os dois como "a bancada nao orientou" publicaria, em 67% das linhas,
+// uma afirmacao sobre o partido de uma pessoa nomeada a partir de uma lacuna nossa.
+test("sem orientacao aplicada, a tela diz de quem e a lacuna", async ({ page }) => {
   await page.goto(`/politico/${ID_DEPUTADO}`);
-  const semOrientacao = page.getByTestId("fato").filter({ hasText: "MPV 1100/2026" });
-  await expect(semOrientacao).toHaveCount(1);
-  await expect(semOrientacao.getByTestId("orientacao-bancada"))
-    .toContainText("A bancada não orientou");
+
+  const semNenhuma = page.getByTestId("fato").filter({ hasText: "MPV 1100/2026" });
+  await expect(semNenhuma).toHaveCount(1);
+  await expect(semNenhuma.getByTestId("orientacao-bancada"))
+    .toContainText("não tem nenhuma orientação de bancada no portal");
+
+  const deOutraBancada = page.getByTestId("fato").filter({ hasText: "PLP 7/2026" });
+  await expect(deOutraBancada).toHaveCount(1);
+  await expect(deOutraBancada.getByTestId("orientacao-bancada"))
+    .toContainText("O partido não orientou nesta votação");
 });
 
 // A fixture tem de ser a que o teste pensa que e: id trocado sem nome trocado deixaria todos os

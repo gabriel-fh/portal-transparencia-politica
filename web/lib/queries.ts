@@ -217,7 +217,16 @@ const LINHA_DO_TEMPO = `
          jsonb_build_object(
            'voto', v.voto, 'partido', v.partido, 'uf', v.uf, 'casa', vt.casa,
            'descricao', vt.descricao, 'orgao', vt.orgao, 'aprovacao', vt.aprovacao,
-           'orientacao', o.orientacao, 'bancada', o.bancada, 'origem', o.origem) as dados,
+           'orientacao', o.orientacao, 'bancada', o.bancada, 'origem', o.origem,
+           -- SEM ESTE CAMPO A TELA MENTE. Sem orientacao aplicada ha dois mundos: a bancada desta
+           -- pessoa nao orientou numa votacao em que outras orientaram (afirmacao sobre o partido,
+           -- que a fonte sustenta), ou o portal nao tem orientacao nenhuma desta votacao (afirmacao
+           -- sobre o nosso dado). Medido no banco de medicao em 2026-11-06: 197.230 dos 295.468
+           -- votos estao em votacao sem UMA orientacao sequer (so 302 das 885 votacoes nominais tem
+           -- orientacao, e so de 2018 e 2026), entao a frase errada cairia em 67% das linhas, cada
+           -- uma sobre uma pessoa nomeada.
+           'tem_orientacao_na_votacao',
+           exists (select 1 from orientacao oz where oz.votacao_id = vt.id)) as dados,
          c.url as fonte_url, c.dt_coleta as fonte_em
     from voto v
     join votacao vt on vt.id = v.votacao_id

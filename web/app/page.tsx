@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { buscar, quantasPessoas } from "@/lib/queries";
-import { cargo } from "@/lib/texto";
+import { cargo, numero } from "@/lib/texto";
 
 // Server component: le o Postgres direto, sem rota de API no meio.
 // `force-dynamic` porque a pagina e uma consulta ao banco, e nao um documento: com o padrao de
@@ -15,15 +15,32 @@ export default async function Busca({
 }) {
   const { q } = await searchParams;
   const termo = (q ?? "").trim();
-  const resultados = termo.length >= 2 ? await buscar(termo) : [];
-  const total = await quantasPessoas();
+
+  // Banco que o portal nao consegue ler NAO pode virar pagina de erro do framework: a primeira
+  // tela que um operador ve, num banco recem-criado, tem de dizer o que fazer. Medido em
+  // 2026-11-06: sem este ramo a rota devolvia 500 com rastro de pilha, e a instrucao util
+  // (`migrate`) nao aparecia em lugar nenhum da tela.
+  let resultados: Awaited<ReturnType<typeof buscar>> = [];
+  let total = 0;
+  let semBanco: string | null = null;
+  try {
+    resultados = termo.length >= 2 ? await buscar(termo) : [];
+    total = await quantasPessoas();
+  } catch (erro) {
+    semBanco = erro instanceof Error ? erro.message : String(erro);
+  }
 
   return (
     <>
       <h1>Quem você procura?</h1>
-      <p className="sub">
-        Busca por nome civil, nome de urna e grafias alternativas. {total} pessoa(s) no portal.
-      </p>
+      {semBanco ? (
+        <p className="sub">O portal não conseguiu ler o banco.</p>
+      ) : (
+        <p className="sub">
+          Busca por nome civil, nome de urna e grafias alternativas.{" "}
+          {numero(total, "pessoa", "pessoas")} no portal.
+        </p>
+      )}
 
       <form className="busca" action="/" method="get">
         <input
@@ -36,11 +53,25 @@ export default async function Busca({
         <button type="submit">Buscar</button>
       </form>
 
-      {termo.length === 0 && total === 0 && (
+      {semBanco && (
+        <div className="aviso">
+          <p>
+            O portal não conseguiu ler o banco em que foi apontado. A causa que o banco deu:{" "}
+            <code>{semBanco}</code>
+          </p>
+          <p>
+            Se o banco é novo, <code>python -m portal.cli migrate</code> cria o schema inteiro;
+            depois, <code>python -m portal.cli freshness</code> diz o que já foi coletado. As duas
+            leem a mesma variável que o portal: <code>PORTAL_PG_DSN</code>.
+          </p>
+        </div>
+      )}
+
+      {!semBanco && termo.length === 0 && total === 0 && (
         <p className="aviso">
-          O portal não tem nenhuma pessoa carregada. O comando{" "}
-          <code>python -m portal.cli freshness</code> diz, por fonte, o que já foi coletado, o que
-          está quebrado agora e qual lacuna é acionável.
+          O schema existe e não há nenhuma pessoa carregada. O comando{" "}
+          <code>python -m portal.cli freshness</code> diz o que o portal já sabe e o que falta, e
+          nomeia o próximo comando a rodar.
         </p>
       )}
 

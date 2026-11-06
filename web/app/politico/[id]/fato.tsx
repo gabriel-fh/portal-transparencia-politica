@@ -1,5 +1,5 @@
 import type { Fato } from "@/lib/queries";
-import { cargo } from "@/lib/texto";
+import { cargo, numero } from "@/lib/texto";
 
 // Um fato da linha do tempo. DUAS invariantes, e as duas sao de requisito:
 //
@@ -29,18 +29,29 @@ function Voto({ d }: { d: Fato["dados"] }) {
       <p className="titulo">{(d.descricao as string) || "Votação sem descrição na fonte"}</p>
       <p className="par">
         <span data-testid="voto-parlamentar">
-          <span className="rotulo">Votou: </span>
+          <span className="rotulo">Votou:</span>{" "}
           <strong>{d.voto as string}</strong>
           {d.partido ? `, pelo ${d.partido}${d.uf ? `-${d.uf}` : ""}` : ""}
         </span>
       </p>
       <p className="par">
-        {/* Votacao em que a bancada nao orientou mostra a frase, e nao um espaco em branco: vazio
-            o leitor le como falha nossa, e a fonte nao falhou, ela nao orientou. */}
+        {/* A coluna da orientacao nunca fica vazia, e nunca diz mais do que a fonte sustenta.
+            Vazio o leitor le como falha nossa; "a bancada nao orientou" numa votacao da qual o
+            portal nao coletou orientacao nenhuma e afirmacao sobre o partido de uma pessoa
+            nomeada, feita a partir de uma lacuna nossa. Sao tres estados, nao dois. */}
         <span data-testid="orientacao-bancada">
-          {orientacao
-            ? <><span className="rotulo">Orientação {dono}: </span><strong>{orientacao}</strong></>
-            : "A bancada não orientou nesta votação."}
+          {orientacao ? (
+            <>
+              <span className="rotulo">Orientação {dono}:</span>{" "}
+              <strong>{orientacao}</strong>
+            </>
+          ) : d.tem_orientacao_na_votacao ? (
+            "O partido não orientou nesta votação: a fonte traz a orientação de outras bancadas "
+            + "nela, e nenhuma delas se aplica a esta pessoa."
+          ) : (
+            "Esta votação não tem nenhuma orientação de bancada no portal, então não há o que "
+            + "comparar com o voto."
+          )}
         </span>
       </p>
       <p className="nota">
@@ -90,7 +101,12 @@ function Autoria({ d }: { d: Fato["dados"] }) {
             publica, então o portal mostra só o nome
           </span>
         )}
-        {d.proponente ? " Proponente." : " Coautoria."}
+      </p>
+      {/* Em linha propria: colado no cinza acima, "Proponente." parecia parte do nome que a frase
+          anterior acabara de citar (visto na tela com dado real). */}
+      <p className="par">
+        <span className="rotulo">Papel na proposição: </span>
+        {d.proponente ? "proponente" : "coautoria"}.
       </p>
     </>
   );
@@ -114,7 +130,8 @@ function Mandato({ d, sexo }: { d: Fato["dados"]; sexo: string | null }) {
           isso a linha diz "legislatura de inicio" e nunca filtra por ela. */}
       {Number(d.exercicios) > 0 && (
         <p className="nota">
-          {d.exercicios} janela(s) de exercício publicadas pela fonte dentro deste mandato.
+          {numero(Number(d.exercicios), "janela de exercício publicada", "janelas de exercício publicadas")}{" "}
+          pela fonte dentro deste mandato.
         </p>
       )}
     </>

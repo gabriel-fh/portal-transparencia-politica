@@ -4,7 +4,7 @@ import {
   absorvidas, atribuicoesSemEvidencia, cargosDaPessoa, linhaDoTempo, paresNaoUnificados,
   pessoa, presencaPorAno, quantosFatos, sistemasDaPessoa,
 } from "@/lib/queries";
-import { CARGOS_COM_PRESENCA, cargo, linhaDePresenca } from "@/lib/texto";
+import { CARGOS_COM_PRESENCA, cargo, linhaDePresenca, numero } from "@/lib/texto";
 import ItemDoFato from "./fato";
 
 export const dynamic = "force-dynamic";
@@ -170,7 +170,8 @@ export default async function Perfil({
                         <p className="titulo">{linhaDePresenca(a)}</p>
                         <p className="par">
                           Primeira em {a.primeira}, última em {a.ultima}. Maior intervalo sem
-                          presença entre duas presenças: {a.maior_intervalo_sem_presenca} sessão(ões).
+                          presença entre duas presenças:{" "}
+                          {numero(a.maior_intervalo_sem_presenca, "sessão", "sessões")}.
                         </p>
                         <p className="nota">
                           Sessões Deliberativas do Plenário, não canceladas e com lista de presença.
@@ -263,7 +264,7 @@ export default async function Perfil({
       ) : (
         <>
           <p className="nota">
-            {contagem.total} fato(s): {Object.entries(contagem.porTipo)
+            {numero(contagem.total, "fato", "fatos")}: {Object.entries(contagem.porTipo)
               .map(([t, n]) => `${n} de ${t}`)
               .join(", ")}
             . Mostrando {primeiro} a {ultimo}, do mais recente para o mais antigo, com o que a fonte

@@ -181,35 +181,46 @@ select setval('pessoa_fusao_id_seq', 1, true);
 
 -- ---------------------------------------------------------------------------------------------
 -- VOTACOES, VOTOS E ORIENTACOES.
--- As quatro votacoes cobrem as quatro leituras possiveis da linha de voto: orientacao do proprio
--- partido (alinhado e contra), orientacao herdada da federacao, e votacao em que a bancada nao
--- orientou (que e o caso em que a tela NAO pode deixar a coluna de orientacao em branco).
+-- As cinco votacoes cobrem as CINCO leituras possiveis da linha de voto, e as duas ultimas sao
+-- diferentes entre si por uma razao medida: sem orientacao aplicada ha dois mundos, e confundi-los
+-- publica afirmacao sobre o partido de uma pessoa nomeada a partir de uma lacuna nossa.
+--   1 e 2: orientacao do proprio partido (alinhado e contra);
+--   4: orientacao herdada da federacao (e voto de abstencao, que a vw_infidelidade mantem fora de
+--      "contra", e a tela tambem nao rotula);
+--   3: a votacao NAO TEM orientacao nenhuma no portal (medido: 197.230 dos 295.468 votos do banco
+--      de medicao estao nessa situacao, porque so 302 das 885 votacoes nominais tem orientacao);
+--   5: a votacao TEM orientacao, de outra bancada, e nenhuma se aplica a esta pessoa.
 -- ---------------------------------------------------------------------------------------------
 insert into votacao (id, casa, id_externo, data, data_hora, orgao, descricao, aprovacao, nominal, coleta_id) values
  (1, 'camara', '2600001-45', '2026-03-10', '2026-03-10 19:40:00', 'PLEN', 'PL 1234/2025: aprovacao do texto base', true,  true, 2),
  (2, 'camara', '2600002-12', '2026-04-15', '2026-04-15 20:05:00', 'PLEN', 'PL 4321/2026: destaque do partido X',    false, true, 2),
  (3, 'camara', '2600003-07', '2026-05-20', '2026-05-20 18:12:00', 'PLEN', 'MPV 1100/2026: requerimento de urgencia', true,  true, 2),
- (4, 'camara', '2600004-33', '2026-06-02', '2026-06-02 21:30:00', 'PLEN', 'PEC 10/2026: segundo turno',              true,  true, 2);
+ (4, 'camara', '2600004-33', '2026-06-02', '2026-06-02 21:30:00', 'PLEN', 'PEC 10/2026: segundo turno',              true,  true, 2),
+ (5, 'camara', '2600005-19', '2026-06-10', '2026-06-10 17:05:00', 'PLEN', 'PLP 7/2026: votacao do substitutivo',     true,  true, 2);
 
-select setval('votacao_id_seq', 4, true);
+select setval('votacao_id_seq', 5, true);
 
 insert into orientacao (id, votacao_id, bancada, orientacao, coleta_id) values
  (1, 1, 'PP',                  'Sim', 4),
  (2, 2, 'PP',                  'Sim', 4),
- -- a votacao 3 nao tem orientacao nenhuma: a bancada nao orientou, e isso nao e dado faltando
+ -- a votacao 3 nao tem NENHUMA linha aqui: o portal nao sabe o que bancada nenhuma orientou nela
  (3, 4, 'Fdr PP-REPUBLICANOS', 'Não', 4),
- (4, 1, 'Governo',             'Não', 4);
+ (4, 1, 'Governo',             'Não', 4),
+ -- a votacao 5 tem orientacao, e nenhuma delas alcanca o PP desta pessoa
+ (5, 5, 'Governo',             'Sim', 4),
+ (6, 5, 'PT',                  'Sim', 4);
 
-select setval('orientacao_id_seq', 4, true);
+select setval('orientacao_id_seq', 6, true);
 
 insert into voto (id, votacao_id, pessoa_id, voto, partido, uf, data_hora, coleta_id) values
  (1, 1, 1, 'Sim',       'PP',  'MS', '2026-03-10 19:41:10', 3),
  (2, 2, 1, 'Não',       'PP',  'MS', '2026-04-15 20:06:30', 3),
  (3, 3, 1, 'Sim',       'PP',  'MS', '2026-05-20 18:13:00', 3),
  (4, 4, 1, 'Abstenção', 'PP',  'MS', '2026-06-02 21:31:45', 3),
- (5, 1, 5, 'Não',       'PSD', 'PE', '2026-03-10 19:41:20', 3);
+ (5, 1, 5, 'Não',       'PSD', 'PE', '2026-03-10 19:41:20', 3),
+ (6, 5, 1, 'Não',       'PP',  'MS', '2026-06-10 17:06:20', 3);
 
-select setval('voto_id_seq', 5, true);
+select setval('voto_id_seq', 6, true);
 
 -- ---------------------------------------------------------------------------------------------
 -- EVENTOS E PRESENCA.

@@ -46,7 +46,6 @@ ul.lista > li { border: 1px solid var(--borda); border-radius: 8px; padding: .7r
 .fato .corpo { min-width: 0; }
 .titulo { margin: 0 0 .2rem; font-weight: 600; }
 .par { margin: .15rem 0; }
-.par span { display: inline-block; }
 .rotulo { color: var(--tinta-fraca); }
 
 .fonte { font-size: .8rem; color: var(--tinta-fraca); text-decoration: none; }
