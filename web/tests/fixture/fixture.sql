@@ -50,7 +50,12 @@ insert into coleta (id, fonte, recurso, url, dt_coleta, dt_fato, caminho_raw, st
  (13, 'tse_cdn', 'consulta_cand_2018', 'https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_2018.zip', '2026-11-06 01:15:00+00', null, null, 'erro', null,
   'FonteIndisponivel', 'fonte fora do ar: HTTP 503 em cdn.tse.jus.br apos 3 tentativas');
 
-select setval('coleta_id_seq', 14, true);
+-- A coleta que SO `bloco_partido` referencia: no banco de medicao e assim que as coletas de
+-- `bloco_589` e `bloco_590` aparecem, e e o caso que a uniao incompleta da 029 escondia.
+insert into coleta (id, fonte, recurso, url, dt_coleta, dt_fato, caminho_raw, status, registros, descartados, datas_anuladas) values
+ (15, 'camara_api', 'bloco_589', 'https://dadosabertos.camara.leg.br/api/v2/blocos/589', '2026-11-05 08:00:00+00', '2026-11-05', 'raw/camara_api/bloco_589/dt=2026-11-05', 'ok', 3, 0, 0);
+
+select setval('coleta_id_seq', 15, true);
 
 -- Resumo por fonte. `tse_cdn` esta CAINDO AGORA (ultimo erro depois da ultima copia valida), e o
 -- erro nao e limpo por sucesso posterior, de proposito (migracao 026).
@@ -58,6 +63,7 @@ insert into freshness (fonte, ultima_coleta_ok, ultimo_erro, ultimo_erro_msg) va
  -- camara_arquivos coletou de novo em 06/11 07:00 e a carga nao rodou: o nucleo ainda usa a copia
  -- de 05/11 09:07, e o rodape tem de dizer isso em vez de deixar o leitor supor
  ('camara_arquivos', '2026-11-06 07:00:00+00', null, null),
+ ('camara_api',      '2026-11-05 08:00:00+00', null, null),
  ('senado_api',      '2026-11-05 08:30:00+00', null, null),
  ('tse_cdn',         '2026-11-04 22:30:00+00', '2026-11-06 01:15:00+00', 'fonte fora do ar: HTTP 503 em cdn.tse.jus.br apos 3 tentativas');
 
@@ -230,7 +236,15 @@ select setval('pessoa_fusao_id_seq', 1, true);
 --   6: a bancada DELA orientou `Liberado` (motivo `liberado`; 2.751 votos medidos). Era o pior
 --      caso: a tela dizia que o partido nao orientou, e ele orientou LIBERAR o voto;
 --   7: a pessoa presidiu e nao votou, `Artigo 17` (motivo `presidiu`; 716 votos medidos), e a
---      bancada dela orientou de verdade naquela votacao, que e o cruzamento que o caso exige.
+--      bancada dela orientou de verdade naquela votacao, que e o cruzamento que o caso exige;
+--   8: a bancada que orientou `Liberado` e um BLOCO, e nao o partido dela (medido: 1.340 dos 2.751
+--      votos de `liberado` sao de bloco e 59 de federacao, ou seja 1.399 de 270 pessoas nomeadas).
+--      A tela tem de dizer "do bloco", e nao apresentar `Bl UniPpPsd...` como a bancada dela;
+--   9: SINTETICA E DECLARADA COMO TAL. A pessoa presidiu (`Artigo 17`) E a bancada dela orientou
+--      `Liberado` na mesma votacao, que e o cruzamento em que os dois motivos valem. A ordem do
+--      `case` da view manda `presidiu` ganhar, e essa decisao e deliberada: sem este caso, trocar
+--      a ordem nao quebrava teste nenhum (o mutante sobrevivia com 46 passed). No dado real sao 2
+--      votos; aqui e 1, feito a mao.
 -- Os outros dois motivos da view (`casa_sem_orientacao` e `voto_sem_partido`) NAO estao aqui nem
 -- no banco de medicao: nao ha voto do Senado nem voto sem partido em lugar nenhum hoje.
 -- ---------------------------------------------------------------------------------------------
@@ -241,9 +255,11 @@ insert into votacao (id, casa, id_externo, data, data_hora, orgao, descricao, ap
  (4, 'camara', '2600004-33', '2026-06-02', '2026-06-02 21:30:00', 'PLEN', 'PEC 10/2026: segundo turno',              true,  true, 2),
  (5, 'camara', '2600005-19', '2026-06-10', '2026-06-10 17:05:00', 'PLEN', 'PLP 7/2026: votacao do substitutivo',     true,  true, 2),
  (6, 'camara', '2600006-21', '2026-06-17', '2026-06-17 16:40:00', 'PLEN', 'PL 99/2026: votacao em turno unico',      true,  true, 2),
- (7, 'camara', '2600007-08', '2026-06-24', '2026-06-24 15:20:00', 'PLEN', 'PEC 3/2026: primeiro turno',              true,  true, 2);
+ (7, 'camara', '2600007-08', '2026-06-24', '2026-06-24 15:20:00', 'PLEN', 'PEC 3/2026: primeiro turno',              true,  true, 2),
+ (8, 'camara', '2600008-44', '2026-07-01', '2026-07-01 18:10:00', 'PLEN', 'PDL 12/2026: votacao unica',              true,  true, 2),
+ (9, 'camara', '2600009-57', '2026-07-08', '2026-07-08 19:25:00', 'PLEN', 'MPV 1200/2026: texto base',               true,  true, 2);
 
-select setval('votacao_id_seq', 7, true);
+select setval('votacao_id_seq', 9, true);
 
 insert into orientacao (id, votacao_id, bancada, orientacao, coleta_id) values
  (1, 1, 'PP',                  'Sim', 4),
@@ -258,9 +274,14 @@ insert into orientacao (id, votacao_id, bancada, orientacao, coleta_id) values
  -- comparacao, e a tela da rodada anterior lia essa ausencia como "o partido nao orientou".
  (7, 6, 'PP',                  'Liberado', 4),
  -- a votacao 7: a bancada dela orientou de verdade, e ela presidiu a sessao (Artigo 17)
- (8, 7, 'PP',                  'Sim', 4);
+ (8, 7, 'PP',                  'Sim', 4),
+ -- a votacao 8: quem orienta e o BLOCO que cobre o PP dela, e o nome vem truncado pela fonte
+ (9, 8, 'Bl UniPpPsd...',      'Liberado', 4),
+ -- a votacao 9: a bancada DELA orientou Liberado E ela presidiu. Os dois motivos valem, e a ordem
+ -- do `case` manda `presidiu` ganhar, porque quem presidiu nao votou.
+ (10, 9, 'PP',                 'Liberado', 4);
 
-select setval('orientacao_id_seq', 8, true);
+select setval('orientacao_id_seq', 10, true);
 
 insert into voto (id, votacao_id, pessoa_id, voto, partido, uf, data_hora, coleta_id) values
  (1, 1, 1, 'Sim',       'PP',  'MS', '2026-03-10 19:41:10', 3),
@@ -271,9 +292,31 @@ insert into voto (id, votacao_id, pessoa_id, voto, partido, uf, data_hora, colet
  (6, 5, 1, 'Não',       'PP',  'MS', '2026-06-10 17:06:20', 3),
  (7, 6, 1, 'Sim',       'PP',  'MS', '2026-06-17 16:41:05', 3),
  -- `Artigo 17`: a fonte usa este texto no lugar do voto de quem preside a sessao
- (8, 7, 1, 'Artigo 17', 'PP',  'MS', '2026-06-24 15:21:30', 3);
+ (8, 7, 1, 'Artigo 17', 'PP',  'MS', '2026-06-24 15:21:30', 3),
+ (9, 8, 1, 'Sim',       'PP',  'MS', '2026-07-01 18:11:40', 3),
+ (10, 9, 1, 'Artigo 17','PP',  'MS', '2026-07-08 19:26:15', 3);
 
-select setval('voto_id_seq', 8, true);
+select setval('voto_id_seq', 10, true);
+
+-- O BLOCO, e a composicao DATADA que a 021 exige: a orientacao de bloco so vale para o partido que
+-- a abreviacao do nome nomeia. Sem estas tres tabelas a votacao 8 cairia em `bancada_nao_orientou`,
+-- e nao em `liberado` de bloco, que e o caso que ela existe para cobrir.
+--
+-- `bloco_partido` usa COLETA PROPRIA (a 15, de `camara_api`), e isso tambem e deliberado: ela e uma
+-- das seis tabelas que a uniao da `vw_freshness_nucleo` nao listava ate a migracao 032, e no banco
+-- de medicao as coletas de `bloco_589` e `bloco_590` sao referenciadas SO por ela. Sem uma coleta
+-- exclusiva aqui, o gate nao media o que o dado real mede, e o teste do frescor passava verde
+-- enquanto falharia no dado real.
+insert into bloco_partido (bloco_id, legislatura, bloco_nome, sigla, origem, coleta_id) values
+ ('589', 57, 'Bl UniPpPsd...', 'UNIAO', 'partidos', 15),
+ ('589', 57, 'Bl UniPpPsd...', 'PP',    'partidos', 15),
+ ('589', 57, 'Bl UniPpPsd...', 'PSD',   'partidos', 15);
+
+insert into bancada_bloco (bancada, bloco_id, motivo, coleta_id) values
+ ('Bl UniPpPsd...', '589', null, 4);
+
+insert into bancada_bloco_membro (bancada, sigla, bloco_id, coleta_id) values
+ ('Bl UniPpPsd...', 'PP', '589', 4);
 
 -- ---------------------------------------------------------------------------------------------
 -- EVENTOS E PRESENCA.

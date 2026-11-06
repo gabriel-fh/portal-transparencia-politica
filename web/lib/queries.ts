@@ -255,7 +255,10 @@ const LINHA_DO_TEMPO = `
            -- TypeScript garantia que as duas definicoes divergissem, e elas divergiram.
            'motivo', m.motivo,
            'bancada_da_pessoa', m.bancada_da_pessoa,
-           'orientacao_da_bancada', m.orientacao_da_bancada) as dados,
+           'orientacao_da_bancada', m.orientacao_da_bancada,
+           -- partido, federacao ou bloco: sem isto a frase do motivo liberado chamava de bancada
+           -- da pessoa um nome de BLOCO truncado pela fonte, em 1.399 votos de 270 pessoas
+           'origem_da_pessoa', m.origem_da_pessoa) as dados,
          c.url as fonte_url, c.dt_coleta as fonte_em
     from voto v
     join votacao vt on vt.id = v.votacao_id

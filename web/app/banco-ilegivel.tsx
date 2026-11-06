@@ -57,12 +57,24 @@ export default function BancoIlegivel({ erro }: { erro: unknown }) {
           <code>python -m portal.cli migrate</code> cria o schema inteiro. Ele lê a mesma variável
           que o portal, <code>PORTAL_PG_DSN</code>.
         </p>
+      ) : code ? (
+        // O BANCO RESPONDEU E RECUSOU A CONSULTA. Este ramo existe porque o "senao" abaixo era o
+        // de tudo: qualquer erro com `code` que nao fosse 3D000 nem 42P01 (por exemplo `22003`,
+        // valor fora da faixa do bigint) saia como falha de conexao, mandando subir um servidor
+        // que estava de pe e renderizando, no rodape da mesma pagina, dado vindo dele. Instrucao
+        // que nao sabe a causa nao deve afirmar qual e.
+        <p>
+          O servidor Postgres respondeu e recusou a consulta, com o código <code>{code}</code>.
+          Isso não é o banco fora do ar nem schema faltando: é a consulta que o portal enviou. A
+          variável em uso é <code>PORTAL_PG_DSN</code>, apontando para o banco <code>{banco}</code>.
+        </p>
       ) : (
         <p>
-          O portal não conseguiu falar com o servidor Postgres. Neste repositório ele sobe com{" "}
-          <code>docker compose up -d</code>; depois, <code>python -m portal.cli migrate</code> cria
-          o schema. As duas coisas leem a mesma variável que o portal,{" "}
-          <code>PORTAL_PG_DSN</code>, que agora aponta para o banco <code>{banco}</code>.
+          O portal não conseguiu falar com o servidor Postgres, e o erro não traz código do banco.
+          Neste repositório ele sobe com <code>docker compose up -d</code>; depois,{" "}
+          <code>python -m portal.cli migrate</code> cria o schema. As duas coisas leem a mesma
+          variável que o portal, <code>PORTAL_PG_DSN</code>, que agora aponta para o banco{" "}
+          <code>{banco}</code>.
         </p>
       )}
     </div>

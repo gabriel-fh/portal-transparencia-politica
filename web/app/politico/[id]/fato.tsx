@@ -16,7 +16,14 @@ function Fonte({ f }: { f: Fato }) {
   );
 }
 
-/** Como a bancada que orientou se chama na frase, pela origem que a view publica. */
+/** Como a bancada que orientou se chama na frase, pela origem que a view publica.
+ *
+ *  TODA frase que nomeia quem orientou passa por aqui, e isso e requisito: a frase do `liberado`
+ *  nao passava, e escrevia "O Bl UniPpPsd... orientou liberar o voto", apresentando um nome de
+ *  BLOCO, truncado em 16 caracteres pela propria fonte, como se fosse a bancada partidaria da
+ *  pessoa. Medido: 1.340 dos 2.751 votos de `liberado` sao de bloco e 59 de federacao, ou seja
+ *  1.399 votos de 270 pessoas nomeadas, metade do motivo. Duas rotas para a mesma afirmacao
+ *  divergem, e foi assim que o defeito que reprovou a rodada 1 nasceu. */
 function dono(bancada: string | null, origem: string | null): string {
   if (origem === "federacao") return `da federação ${bancada}`;
   if (origem === "bloco") return `do bloco ${bancada}`;
@@ -30,7 +37,7 @@ function dono(bancada: string | null, origem: string | null): string {
  *  voto, que e das informacoes mais politicas do ano) e `Artigo 17` e fato sobre a pessoa (ela
  *  presidiu a sessao e nao votou). */
 function frasePorMotivo(d: Fato["dados"]): React.ReactNode {
-  const bancadaDela = (d.bancada_da_pessoa as string | null) ?? "bancada não identificada";
+  const dela = dono(d.bancada_da_pessoa as string | null, d.origem_da_pessoa as string | null);
   switch (d.motivo as string) {
     case "aplicada":
       return (
@@ -42,7 +49,7 @@ function frasePorMotivo(d: Fato["dados"]): React.ReactNode {
         </>
       );
     case "liberado":
-      return `O ${bancadaDela} orientou liberar o voto nesta votação: a bancada orientou, e a `
+      return `A orientação ${dela} nesta votação foi liberar o voto: a bancada orientou, e a `
         + `orientação foi deixar cada parlamentar votar como quisesse.`;
     case "presidiu":
       return "Esta pessoa presidiu a votação (Artigo 17 do regimento) e não votou, então não há "
@@ -51,8 +58,13 @@ function frasePorMotivo(d: Fato["dados"]): React.ReactNode {
       return "O partido não orientou nesta votação: a fonte traz a orientação de outras bancadas "
         + "nela, e nenhuma delas se aplica a esta pessoa.";
     case "casa_sem_orientacao":
-      return "A fonte do Senado não publica orientação de bancada, então não há o que comparar "
-        + "com o voto.";
+      // A FRASE DIZ O ESCOPO QUE A MEDICAO SUSTENTA (Ruling 127). Medido: `orientacao` e
+      // alimentada por UMA fonte, `camara_arquivos`, e a 017 registra a tabela como "orientacao de
+      // bancada (Camara)". Isso prova que NOS nao coletamos orientacao do Senado; nao prova que a
+      // fonte do Senado nao a publica. Hoje sao 0 votos do Senado, e na Tarefa 13 sao 100%: a
+      // frase que vira falsa quando o escopo cresce se conserta ANTES de o escopo crescer.
+      return "O portal não coleta orientação de bancada do Senado, então não há orientação a "
+        + "comparar com este voto.";
     case "voto_sem_partido":
       return "A fonte não publica o partido deste voto, então não há bancada a que comparar.";
     default:
@@ -68,12 +80,31 @@ function Voto({ d }: { d: Fato["dados"] }) {
     <div data-testid="voto">
       <p className="titulo">{(d.descricao as string) || "Votação sem descrição na fonte"}</p>
       <p className="par">
+        {/* O ROTULO SEGUE O MOTIVO. "Votou: Artigo 17" contradizia, na mesma linha, a frase ao lado
+            que diz que a pessoa nao votou, em 716 votos de 37 pessoas nomeadas: `Artigo 17` e o
+            codigo que a fonte grava no lugar do voto de quem preside a sessao (registrado desde a
+            migracao 017), e nao um voto. A rodada anterior tinha o mesmo rotulo e a contradicao
+            nao aparecia porque a outra metade tambem estava errada. */}
         <span data-testid="voto-parlamentar">
-          <span className="rotulo">Votou:</span>{" "}
-          <strong>{d.voto as string}</strong>
+          {d.motivo === "presidiu" ? (
+            <>
+              <span className="rotulo">Presidiu a votação:</span>{" "}
+              <strong>não votou</strong>
+            </>
+          ) : (
+            <>
+              <span className="rotulo">Votou:</span>{" "}
+              <strong>{d.voto as string}</strong>
+            </>
+          )}
           {d.partido ? `, pelo ${d.partido}${d.uf ? `-${d.uf}` : ""}` : ""}
         </span>
       </p>
+      {d.motivo === "presidiu" && (
+        <p className="nota">
+          A fonte grava o código <code>Artigo 17</code> no lugar do voto de quem preside.
+        </p>
+      )}
       <p className="par">
         {/* A coluna da orientacao nunca fica vazia, e nunca diz mais do que a fonte sustenta. O
             MOTIVO vem de `vw_voto_motivo` (migracao 030), com uma definicao so, no banco: a versao

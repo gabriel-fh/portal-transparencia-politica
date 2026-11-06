@@ -63,8 +63,12 @@ const MOTIVOS: [string, string, string][] = [
   ["PL 1234/2025", "Orientação do PP:", "não orientou"],
   ["MPV 1100/2026", "não tem nenhuma orientação de bancada no portal", "O partido não orientou"],
   ["PLP 7/2026", "O partido não orientou nesta votação", "orientou liberar"],
-  ["PL 99/2026", "O PP orientou liberar o voto nesta votação", "não orientou"],
+  ["PL 99/2026", "A orientação do PP nesta votação foi liberar o voto", "não orientou"],
   ["PEC 3/2026", "presidiu a votação (Artigo 17", "não orientou"],
+  // a bancada que liberou e um BLOCO, e a frase tem de dizer isso
+  ["PDL 12/2026", "A orientação do bloco Bl UniPpPsd... nesta votação foi liberar", "não orientou"],
+  // os dois motivos valem: presidiu ganha, por decisao registrada na view
+  ["MPV 1200/2026", "presidiu a votação (Artigo 17", "liberar o voto"],
 ];
 
 for (const [votacao, temDeDizer, naoPodeDizer] of MOTIVOS) {
@@ -83,10 +87,51 @@ for (const [votacao, temDeDizer, naoPodeDizer] of MOTIVOS) {
 test("bancada que orientou Liberado nao e lida como bancada que nao orientou", async ({ page }) => {
   await page.goto(`/politico/${ID_DEPUTADO}`);
   const liberado = page.getByTestId("fato").filter({ hasText: "PL 99/2026" });
-  await expect(liberado.getByTestId("orientacao-bancada")).toContainText("orientou liberar o voto");
+  await expect(liberado.getByTestId("orientacao-bancada")).toContainText("liberar o voto");
   await expect(liberado.getByTestId("orientacao-bancada")).not.toContainText("não orientou");
   await expect(liberado.getByTestId("orientacao-bancada"))
     .not.toContainText("não tem nenhuma orientação");
+});
+
+// Ruling 126: TODA frase que nomeia quem orientou passa pela mesma funcao. A do `liberado` nao
+// passava, e chamava de bancada da pessoa um nome de BLOCO truncado pela fonte, em 1.399 votos de
+// 270 pessoas nomeadas (1.340 de bloco e 59 de federacao, dos 2.751 do motivo).
+test("a frase do Liberado diz se a bancada e partido, federacao ou bloco", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  const doBloco = page.getByTestId("fato").filter({ hasText: "PDL 12/2026" });
+  await expect(doBloco).toHaveCount(1);
+  await expect(doBloco.getByTestId("orientacao-bancada")).toContainText("do bloco Bl UniPpPsd...");
+
+  const doPartido = page.getByTestId("fato").filter({ hasText: "PL 99/2026" });
+  await expect(doPartido.getByTestId("orientacao-bancada")).toContainText("do PP");
+  await expect(doPartido.getByTestId("orientacao-bancada")).not.toContainText("do bloco");
+});
+
+// A ordem do `case` da view e decisao deliberada (quem presidiu NAO VOTOU, entao nao ha voto a
+// comparar), e ate esta rodada nada a defendia: trocar a ordem passava com o portao verde, porque
+// a fixture nao tinha o cruzamento. No dado real sao 2 votos; aqui e um, sintetico e declarado.
+test("quem presidiu E tinha bancada liberando aparece como quem presidiu", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  const cruzamento = page.getByTestId("fato").filter({ hasText: "MPV 1200/2026" });
+  await expect(cruzamento).toHaveCount(1);
+  await expect(cruzamento.getByTestId("orientacao-bancada")).toContainText("presidiu a votação");
+  await expect(cruzamento.getByTestId("orientacao-bancada")).not.toContainText("liberar o voto");
+});
+
+// "Votou: Artigo 17" contradizia, na mesma linha, a frase ao lado que diz que a pessoa nao votou:
+// 716 votos de 37 pessoas nomeadas. `Artigo 17` e o codigo que a fonte grava no lugar do voto de
+// quem preside, e nao um voto.
+test("quem presidiu nao aparece como tendo votado Artigo 17", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  const presidiu = page.getByTestId("fato").filter({ hasText: "PEC 3/2026" });
+  const rotulo = presidiu.getByTestId("voto-parlamentar");
+  await expect(rotulo).toContainText("Presidiu a votação");
+  await expect(rotulo).toContainText("não votou");
+  await expect(rotulo).not.toContainText("Votou:");
+  await expect(rotulo).not.toContainText("Artigo 17");
+  // e o rotulo de quem votou de verdade continua dizendo o voto
+  const votou = page.getByTestId("fato").filter({ hasText: "PL 1234/2025" });
+  await expect(votou.getByTestId("voto-parlamentar")).toContainText("Votou:");
 });
 
 // URL QUE QUALQUER UM DIGITA. A rodada anterior respondia HTTP 200 a `/politico/<id gigante>`
@@ -95,6 +140,8 @@ test("bancada que orientou Liberado nao e lida como bancada que nao orientou", a
 // invalido virando afirmacao operacional falsa. E `?pagina=1.2` dava HTTP 500.
 const ROTAS_INVALIDAS = [
   "/politico/99999999999999999999",  // passa por Number.isInteger e estoura o bigint
+  "/politico/9999999999999999999",   // 19 digitos: acima do bigint, e o regex antigo aceitava
+  "/politico/9223372036854775808",   // bigint maximo + 1, com 19 digitos
   "/politico/1e3",                   // Number() aceita, e servia a MESMA pessoa da /politico/1000
   "/politico/0x3e8",                 // idem, em hexadecimal
   "/politico/1.2",

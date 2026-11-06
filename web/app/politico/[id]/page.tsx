@@ -27,7 +27,13 @@ export default async function Perfil({
   // id invalido virando afirmacao operacional falsa. E `Number()` aceita `1e3` e `0x3e8`, entao
   // tres enderecos diferentes serviam a MESMA pessoa nomeada, que num portal publico sobre gente
   // nomeada deveria ter um endereco so. Id fora do formato e 404, que e a resposta certa.
-  if (!/^[1-9][0-9]{0,18}$/.test(id)) notFound();
+  // TETO DE 18 DIGITOS, e o teto importa: `bigint` vai ate 9223372036854775807, que tem 19, entao
+  // um regex de ate 19 digitos deixava passar `9999999999999999999` e `9223372036854775808`. O
+  // Postgres recusava com `22003`, o ramo de "banco ilegivel" pegava, e a tela dizia que o portal
+  // nao conseguiu falar com o servidor Postgres enquanto o rodape da MESMA pagina renderizava dado
+  // vindo dele. Com 18 digitos o maior id aceito e 999.999.999.999.999.999, folgado para qualquer
+  // id que este projeto venha a ter, e nada fora da faixa do bigint chega ao banco.
+  if (!/^[1-9][0-9]{0,17}$/.test(id)) notFound();
   const numeroId = Number(id);
 
   // Banco ilegivel aqui diz a mesma coisa que na busca, e pela mesma razao: a pagina de erro do
