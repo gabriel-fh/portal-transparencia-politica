@@ -34,6 +34,11 @@ from portal.pipeline import backfill
 
 COMANDOS = ("migrate", "collect", "load", "backfill", "identity", "freshness")
 
+# Teto de linhas das listas do relatorio. A saida e para terminal: 19 eras do TSE fora do ar dao 19
+# recursos quebrados, e o resto do relatorio nao pode sair da tela por causa disso. O total continua
+# impresso, e a lista inteira vive em `coleta`.
+LIMITE_DE_LINHAS = 20
+
 
 def _tabela(cabecalho: list[str], linhas: list[list[str]]) -> str:
     """Tabela de largura fixa, sem dependencia: a saida e para terminal, nao para parser."""
@@ -90,6 +95,22 @@ def comando_freshness(conn, args) -> int:
     if sem_copia:
         print(f"FONTE SEM COPIA VALIDA ({len(sem_copia)}): {', '.join(sem_copia)} nunca produziram "
               f"copia valida.")
+    # Ruling 115: a tabela acima e por FONTE e guarda so o ultimo motivo. O backfill falha por
+    # RECURSO (as 19 eras do TSE sao 19 recursos da mesma fonte), e e aqui que a classe da excecao
+    # aparece, que e o que separa corpo ruim de defeito nosso sem abrir traceback.
+    quebrados = db.falhas_por_recurso(conn)
+    if quebrados:
+        print()
+        print(f"RECURSO QUEBRADO AGORA ({len(quebrados)}), sem copia valida depois do erro:")
+        print(_tabela(["fonte", "recurso", "quando", "classe", "motivo"], [
+            [fonte, recurso, _instante(quando), classe or "(antes da 028)", (msg or "")[:70]]
+            for fonte, recurso, quando, classe, msg in quebrados[:LIMITE_DE_LINHAS]]))
+        if len(quebrados) > LIMITE_DE_LINHAS:
+            print(f"  ... e mais {len(quebrados) - LIMITE_DE_LINHAS} recurso(s); a lista inteira esta "
+                  f"em `coleta` com status 'erro'")
+        de_fonte = sum(1 for *_, classe, _ in quebrados if classe == "FonteIndisponivel")
+        print(f"{de_fonte} de {len(quebrados)} e fonte fora do ar (condicao esperada); "
+              f"{len(quebrados) - de_fonte} e corpo que chegou inteiro e nao presta, ou defeito nosso.")
     # O que `freshness` sozinha nao responde: faltou uma ETAPA? As duas lacunas acionaveis sao
     # silenciosas e caras (senador sem data de nascimento zera a fusao sem nada reclamar).
     faltando = backfill.lacunas(conn)
@@ -102,6 +123,23 @@ def comando_freshness(conn, args) -> int:
             marca = "ACIONAVEL" if lacuna.acionavel else "DA FONTE "
             print(f"  {marca}  {lacuna.o_que}")
             print(f"             {lacuna.como_resolver}")
+    # Achado 10: as colunas `unidades` e `falhas` da migracao 026 existem, pelo comentario dela, para
+    # este relatorio dizer "a etapa parou com 1 de 9 fontes fora" sem reler `coleta`, e o relatorio
+    # nunca as leu. E o complemento da lacuna: ela diz o que falta no NUCLEO, isto diz em que ponto
+    # da COLETA a rodada parou, e por isso a proxima rodada vai tentar estas etapas de novo.
+    paradas = backfill.etapas_paradas(conn)
+    print()
+    if not paradas:
+        print("ETAPA DO BACKFILL PARADA: nenhuma (toda etapa tentada concluiu).")
+    else:
+        print(f"ETAPA DO BACKFILL PARADA ({len(paradas)}), que a proxima rodada tenta de novo:")
+        print(_tabela(["era", "etapa", "unidades", "falhas", "ultima tentativa"], [
+            [("base" if era == backfill.ERA_DA_BASE else str(era)), etapa, str(unidades),
+             str(falhas), _instante(quando)]
+            for era, etapa, unidades, falhas, quando in paradas[:LIMITE_DE_LINHAS]]))
+        if len(paradas) > LIMITE_DE_LINHAS:
+            print(f"  ... e mais {len(paradas) - LIMITE_DE_LINHAS} etapa(s); a lista inteira esta em "
+                  f"`backfill_estado` com `concluida_em` nulo")
     acionaveis = [l for l in faltando if l.acionavel]
     return 1 if (args.exigir_tudo_ok and (caindo or sem_copia or acionaveis)) else 0
 

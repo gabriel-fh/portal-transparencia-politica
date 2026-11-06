@@ -367,15 +367,42 @@ def _gravar_estado(conn, era: int, etapa: str, unidades: int, falhas: int) -> No
     todas elas e recomecaria do zero, que e exatamente o que esta tabela existe para evitar. Em
     `conn` com transacao externa aberta (a fixture da suite) isto e savepoint e nada commita, o que
     preserva o isolamento dos testes.
+
+    `tentada_em` NAO entra na lista de colunas, e isso e o conserto do achado 10: a 026 declara
+    `default clock_timestamp()` e explica por que nao e `now()`, e esta funcao passava o valor
+    explicitamente, entao o default era inalcancavel e a declaracao da migracao nao valia nada.
+    Agora o banco carimba. `excluded.tentada_em` no update e o valor que o default acabou de produzir
+    para a linha proposta, entao a recarimbada continua acontecendo.
     """
     with conn.transaction():
         conn.execute(
-            "insert into backfill_estado (era, etapa, concluida_em, unidades, falhas, tentada_em) "
-            "values (%s, %s, case when %s = 0 then clock_timestamp() end, %s, %s, clock_timestamp()) "
+            "insert into backfill_estado (era, etapa, concluida_em, unidades, falhas) "
+            "values (%s, %s, case when %s = 0 then clock_timestamp() end, %s, %s) "
             "on conflict (era, etapa) do update set "
             "concluida_em = excluded.concluida_em, unidades = excluded.unidades, "
             "falhas = excluded.falhas, tentada_em = excluded.tentada_em",
             (era, etapa, falhas, unidades, falhas))
+
+
+# Achado 10: as colunas `unidades` e `falhas` da 026 existem, pelo comentario da propria migracao,
+# "para o relatorio do `freshness` dizer 'a etapa parou com 1 de 9 fontes fora' sem reler `coleta`".
+# O relatorio nunca as leu: a unica leitura da tabela em `src/` era o `concluida_em` de `_concluida`.
+# Este e o leitor, e e o complemento natural da lacuna acionavel: ela diz o que falta no NUCLEO, e
+# isto diz em que ponto da COLETA a rodada parou.
+ETAPAS_PARADAS = (
+    "select era, etapa, unidades, falhas, tentada_em from backfill_estado "
+    "where concluida_em is null order by era, etapa"
+)
+
+
+def etapas_paradas(conn: psycopg.Connection) -> list[tuple]:
+    """(era, etapa, unidades, falhas, tentada_em) de cada etapa que NAO concluiu.
+
+    Etapa sem `concluida_em` e etapa que teve unidade falhando, ou que foi interrompida no meio. As
+    duas significam a mesma coisa para quem opera: a proxima rodada vai tentar esta etapa de novo, e
+    ate la o que ela traria nao esta no banco.
+    """
+    return conn.execute(ETAPAS_PARADAS).fetchall()
 
 
 @dataclass(frozen=True)
@@ -430,10 +457,12 @@ def _rodar_unidade(conn, clientes, unidade: Unidade) -> Falha | None:
     a mensagem (`ShapeError` nao se confunde com `FonteIndisponivel`), e so `FonteIndisponivel` deixa
     a rodada sair com codigo 0 (ver `Resumo.erros_que_nao_sao_da_fonte`).
 
-    ONDE A CLASSE E A MENSAGEM FICAM: em `freshness.ultimo_erro_msg` da fonte (ultima falha dela, que
-    e o que o relatorio imprime) e em `Resumo.falhas`, uma linha por unidade, que o `cli` imprime
-    inteira. A tabela `coleta` da migracao 001 nao tem coluna de mensagem, e esta rodada nao a
-    acrescentou: coluna sem leitor foi o achado 10 desta mesma revisao.
+    ONDE A CLASSE E A MENSAGEM FICAM (Ruling 115): em `coleta.erro_classe` e `coleta.erro_msg`, por
+    (fonte, recurso, dia), que e a granularidade em que o backfill falha; em
+    `freshness.ultimo_erro_msg` da fonte, que responde a outra pergunta ("esta caindo agora?"); e em
+    `Resumo.falhas`, uma linha por unidade, que o `cli` imprime e que morre com o processo. As duas
+    colunas novas tem leitor na mesma rodada em que nasceram (`db.falhas_por_recurso`, impressa por
+    `cli freshness`), porque coluna sem leitor e o achado 10 desta mesma revisao.
 
     O status da `freshness` e LIDO da linha `coleta` em vez de assumido, e o que isso compra e MENOS
     do que ja se afirmou aqui: `db.atualizar_freshness` trata `'ok'` e `'parcial'` de forma IDENTICA
@@ -460,7 +489,8 @@ def _rodar_unidade(conn, clientes, unidade: Unidade) -> Falha | None:
         # porque erro significa que nenhum corpo chegou e um Parquet contradiria isso. E a guarda do
         # Ruling 59 ainda vale: este erro nao rebaixa linha `ok` ou `parcial` do mesmo dia.
         db.registrar_coleta(conn, unidade.fonte, unidade.recurso, unidade.url,
-                            None, "erro", None, None)
+                            None, "erro", None, None,
+                            erro_classe=falha.classe, erro_msg=falha.motivo)
         db.atualizar_freshness(conn, unidade.fonte, status="erro", erro=falha.motivo)
     return falha
 
@@ -1006,6 +1036,13 @@ PESSOAS_SEM_NASCIMENTO_POR_SISTEMA = (
     "where p.nascimento is null and i.sistema in ('camara', 'senado') group by i.sistema"
 )
 
+# Achado 5: o numero que o Ruling 111 criou e que ninguem lia. `grep -rn datas_anuladas src/` achava
+# so a escrita. O comentario da migracao 027 diz, por extenso, que este numero "e a perda de aceite
+# que a data anulada custa", e perda de aceite sem leitor e exatamente o que `lacunas` existe para
+# acabar: a irma dele (pessoa da Camara sem data) e publicada desde a rodada 1.
+CANDIDATURAS_SEM_NASCIMENTO = "select count(*) from candidatura where nascimento is null"
+DATAS_ANULADAS_NA_CARGA = "select coalesce(sum(datas_anuladas), 0) from coleta"
+
 
 def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
     """O que o portal NAO sabe, com numero, lido do nucleo e nao de `coleta`.
@@ -1019,10 +1056,12 @@ def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
       zero fusoes e nao teria como saber que a causa foi uma etapa que ele nao rodou.
     - ano de voto ou presenca sem o mandato que o cobre: Ruling 110.
 
-    E uma que NAO e acionavel, e esta aqui para nao ser confundida com as outras: candidato e
-    parlamentar sem data de nascimento na propria fonte. Medido, 11,2% das linhas da Camara nao tem
-    data, e nenhum comando conserta isso; quem nao tem data nunca e indexado pela identidade, entao o
-    numero e o tamanho da perda silenciosa de aceite.
+    E DUAS que NAO sao acionaveis, e estao aqui para nao serem confundidas com as outras: pessoa da
+    Camara sem data de nascimento na propria fonte (medido, 11,2% das linhas) e candidatura sem data,
+    com a parte que a carga ANULOU separada dentro dela (Ruling 111, achado 5: medido na base real,
+    488 candidaturas sem data, 47 delas por anulacao). Nenhum comando conserta nenhuma das duas; quem
+    nao tem data nunca e indexado pela identidade, entao os dois numeros sao o tamanho da perda
+    silenciosa de aceite, de cada lado do portao.
     """
     achadas: list[Lacuna] = []
     senadores = conn.execute(SENADORES_SEM_NASCIMENTO).fetchone()[0]
@@ -1054,6 +1093,18 @@ def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
             da_camara,
             "nenhum comando resolve: a fonte nao publica a data destas linhas. Quem nao tem data "
             "nunca e indexado pela identidade, entao este numero e a perda silenciosa de aceite",
+            acionavel=False))
+    candidaturas_sem_data = conn.execute(CANDIDATURAS_SEM_NASCIMENTO).fetchone()[0]
+    anuladas = conn.execute(DATAS_ANULADAS_NA_CARGA).fetchone()[0]
+    if candidaturas_sem_data or anuladas:
+        achadas.append(Lacuna(
+            f"{candidaturas_sem_data} candidatura(s) sem data de nascimento, {anuladas} delas por "
+            f"data anulada na carga",
+            candidaturas_sem_data,
+            "nenhum comando resolve: as duas partes vem da fonte. A maior parte e data que o TSE "
+            "nao publica; as anuladas sao data que ele publicou podre e que o Ruling 111 troca por "
+            "nulo para a candidatura sobreviver. Candidatura sem data nao e indexada pela "
+            "identidade, entao este numero e a perda de aceite que ela custa",
             acionavel=False))
     return achadas
 

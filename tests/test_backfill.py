@@ -18,6 +18,7 @@ import socket
 import zipfile
 
 import polars as pl
+import psycopg
 import pytest
 
 from portal import db, raw
@@ -369,6 +370,83 @@ def test_zip_truncado_nao_custa_as_outras_eras(banco, tmp_raw):
     assert banco.execute(
         "select ultimo_erro_msg like '%%BadZipFile%%' from freshness where fonte = 'tse_cdn'"
     ).fetchone() == (True,)
+
+
+def test_a_classe_e_a_mensagem_da_falha_ficam_na_linha_coleta_do_recurso(banco, tmp_raw):
+    """Ruling 115: a falha ganha casa duravel POR RECURSO, e nao so por fonte.
+
+    `freshness.ultimo_erro_msg` e por FONTE e guarda a ULTIMA: numa rodada de 19 eras do TSE
+    sobreviveria UMA mensagem e as outras dezoito existiriam so na saida do terminal, que rola. E a
+    classe da excecao e o que separa corpo ruim de defeito nosso sem abrir traceback, entao ela tem
+    de sobreviver ao processo.
+    """
+    r = backfill.executar(banco, ClienteDoCorpo(b"isto nao e um zip"), eras=[2026, 2022],
+                          unidades=_so_o_tse)
+    assert r.unidades_com_erro == 2
+    linhas = banco.execute(
+        "select recurso, erro_classe, erro_msg from coleta where fonte = 'tse_cdn' "
+        "order by recurso").fetchall()
+    assert [(rec, classe) for rec, classe, _ in linhas] == [
+        ("consulta_cand_2022", "BadZipFile"), ("consulta_cand_2026", "BadZipFile")]
+    # as DUAS guardam o motivo, e nao so a ultima da fonte
+    assert all("corpo ilegivel ou defeito de codigo" in msg for _, _, msg in linhas)
+    # e a fonte fora do ar fica com a classe que o codigo de saida usa para sair 0
+    cliente = ClienteFalso()
+    cliente.derrubar(senado.FONTE)
+    backfill.executar(banco, cliente, eras=[2018], unidades=_unidades_falsas)
+    assert banco.execute(
+        "select erro_classe from coleta where fonte = %s and status = 'erro'",
+        (senado.FONTE,)).fetchone() == ("FonteIndisponivel",)
+
+
+def test_copia_valida_posterior_limpa_o_motivo_da_falha(banco, tmp_raw):
+    """Motivo de falha pendurado em linha `ok` mentiria sobre o estado do recurso.
+
+    E o outro lado da guarda do Ruling 59: o `erro` nao rebaixa a linha boa do dia (entao nao escreve
+    motivo nela), e o `ok` que promove a linha limpa o motivo que estava la.
+    """
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", None, "erro", None, None,
+                        erro_classe="BadZipFile", erro_msg="File is not a zip file")
+    assert db.falhas_por_recurso(banco) != []
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 21017, None)
+    assert banco.execute(
+        "select status, erro_classe, erro_msg from coleta where fonte = 'tse_cdn'"
+    ).fetchone() == ("ok", None, None)
+    assert db.falhas_por_recurso(banco) == []        # nao esta quebrado agora
+
+
+def test_coleta_que_nao_e_erro_recusa_motivo_de_falha(banco, tmp_raw):
+    """O check da 028 no lado do Python, com a frase que diz a regra."""
+    with pytest.raises(ValueError, match="nao carrega motivo de falha"):
+        db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 1, None,
+                            erro_classe="BadZipFile")
+    # e no lado do banco, para quem escrever por fora do modulo
+    with pytest.raises(psycopg.errors.CheckViolation):
+        with banco.transaction():
+            banco.execute(
+                "insert into coleta (fonte, recurso, url, caminho_raw, status, erro_classe) "
+                "values ('x', 'y', 'u', 'raw/x', 'ok', 'BadZipFile')")
+
+
+def test_freshness_imprime_o_recurso_quebrado_com_a_classe(banco, tmp_raw, capsys):
+    """O leitor que a coluna precisava para nao ser a coluna do achado 10.
+
+    Duas falhas da MESMA fonte, de classes diferentes: a tabela por fonte guardaria uma, e esta
+    lista guarda as duas, com a classe de cada uma.
+    """
+    from portal import cli
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", None, "erro", None, None,
+                        erro_classe="FonteIndisponivel", erro_msg="fonte fora do ar: HTTP 503")
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2022", "u", None, "erro", None, None,
+                        erro_classe="ShapeError", erro_msg="corpo ilegivel: width 3 contra 2")
+    db.atualizar_freshness(banco, tse.FONTE, status="erro", erro="a ultima, so ela sobrevive aqui")
+    assert cli.main(["freshness"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "RECURSO QUEBRADO AGORA (2)" in saida
+    assert "consulta_cand_2026" in saida and "FonteIndisponivel" in saida
+    assert "consulta_cand_2022" in saida and "ShapeError" in saida
+    # e o relatorio separa as duas naturezas, que e a razao de a classe estar gravada
+    assert "1 de 2 e fonte fora do ar" in saida
 
 
 def test_dois_csv_com_layouts_diferentes_nao_derrubam_a_rodada(banco, tmp_raw):
@@ -1168,6 +1246,65 @@ def test_lacuna_da_fonte_nao_e_confundida_com_etapa_esquecida(banco, tmp_raw):
         "coleta_id) values (%s, 'camara', '1', 1.0, 'fonte_direta', %s)", (pessoa, coleta))
     da_camara = [l for l in backfill.lacunas(banco) if "Camara" in l.o_que]
     assert len(da_camara) == 1 and da_camara[0].acionavel is False
+
+
+def test_lacuna_publica_a_candidatura_sem_data_e_as_anuladas_separadas(banco, tmp_raw):
+    """Achado 5: o numero que o Ruling 111 criou e que `grep` nao achava sendo lido em `src/`.
+
+    O comentario da migracao 027 diz, por extenso, que `datas_anuladas` "e a perda de aceite que a
+    data anulada custa". A irma dele (pessoa da Camara sem data) e publicada desde a rodada 1, e esta
+    nao era: na base real sao 488 candidaturas sem data, 47 delas por anulacao, e nenhum comando as
+    mostrava. As duas partes vem na MESMA lacuna porque a anulada e um subconjunto da outra.
+    """
+    coleta = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 3, None)
+    banco.execute("update coleta set datas_anuladas = 2 where id = %s", (coleta,))
+    for i, nascimento in enumerate([None, None, "1990-02-01"]):
+        banco.execute(
+            "insert into candidatura (ano, turno, cargo, sq_candidato, nome_civil, nascimento, "
+            "coleta_id) values (2026, 1, 'DEPUTADO FEDERAL', %s, 'ANA DE TESTE', %s, %s)",
+            (f"900{i}", nascimento, coleta))
+    achadas = [l for l in backfill.lacunas(banco) if "candidatura" in l.o_que]
+    assert len(achadas) == 1
+    assert achadas[0].quantas == 2 and achadas[0].acionavel is False
+    assert "2 candidatura(s) sem data de nascimento, 2 delas por data anulada" in achadas[0].o_que
+    assert "nenhum comando resolve" in achadas[0].como_resolver
+
+
+def test_freshness_imprime_a_etapa_parada_com_unidades_e_falhas(banco, tmp_raw, capsys):
+    """Achado 10: `unidades` e `falhas` da 026 existiam para esta linha e ninguem as lia.
+
+    O comentario da migracao promete "a etapa parou com 1 de 9 fontes fora" sem reler `coleta`, e a
+    unica leitura da tabela em `src/` era o `concluida_em` da retomada.
+    """
+    from portal import cli
+    cliente = ClienteFalso()
+    cliente.derrubar(senado.FONTE)
+    backfill.executar(banco, cliente, eras=[2018], unidades=_unidades_falsas)
+    paradas = backfill.etapas_paradas(banco)
+    assert [(era, etapa, unidades, falhas) for era, etapa, unidades, falhas, _ in paradas] == [
+        (2018, "senado", 1, 1)]
+    assert cli.main(["freshness"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "ETAPA DO BACKFILL PARADA (1)" in saida
+    assert "senado" in saida
+    # a etapa que concluiu NAO aparece: a lista e do que falta, nao do que foi feito
+    assert "tse" not in saida.split("ETAPA DO BACKFILL PARADA")[1]
+
+
+def test_o_banco_carimba_tentada_em_e_o_relogio_anda_na_mesma_transacao(banco, tmp_raw):
+    """Achado 10: o `default clock_timestamp()` da 026 era inalcancavel.
+
+    `_gravar_estado` passava `tentada_em` explicitamente, entao a declaracao da migracao (e a
+    justificativa escrita nela de por que nao e `now()`) nao valia nada. Agora o banco carimba, e o
+    relogio tem de ANDAR dentro da transacao: com `now()` as duas escritas sairiam identicas, que e
+    a forma 8 do padrao.
+    """
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    carimbos = banco.execute(
+        "select etapa, tentada_em from backfill_estado order by etapa").fetchall()
+    assert len(carimbos) == 2 and all(c is not None for _, c in carimbos)
+    assert carimbos[0][1] != carimbos[1][1]
 
 
 def test_sem_lacuna_a_lista_vem_vazia(banco, tmp_raw):
