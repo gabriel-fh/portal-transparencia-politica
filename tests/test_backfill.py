@@ -609,6 +609,174 @@ def test_carga_recusa_recurso_que_nenhum_passo_conhece(banco, tmp_raw):
 
 
 # ------------------------------------------------------------------------------------------------
+# Ruling 110: o corte de legislatura e declaracao no codigo, nao nota de relatorio
+# ------------------------------------------------------------------------------------------------
+def _legislaturas_no_disco(conn, janelas: list[tuple[int, str, str]]) -> int:
+    """Grava um `legislaturas.csv` bruto com as janelas pedidas, como a fonte o publica."""
+    df = pl.DataFrame({
+        "idLegislatura": [str(n) for n, _, _ in janelas],
+        "dataInicio": [i for _, i, _ in janelas],
+        "dataFim": [f for _, _, f in janelas],
+    })
+    return raw.gravar(conn, camara.FONTE, camara.RECURSO_LEGISLATURAS, "u", df)
+
+
+JANELAS_REAIS = [(55, "2015-02-01", "2019-01-31"), (56, "2019-02-01", "2023-01-31"),
+                 (57, "2023-02-01", "2027-01-31")]
+
+
+def test_legislaturas_que_cobrem_sai_do_arquivo_e_nao_de_aritmetica(banco, tmp_raw):
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    assert backfill.legislaturas_que_cobrem(banco, 2018) == [55]
+    assert backfill.legislaturas_que_cobrem(banco, 2026) == [57]
+    # ano de virada e coberto por DUAS: a legislatura muda em fevereiro, nao em janeiro
+    assert backfill.legislaturas_que_cobrem(banco, 2019) == [55, 56]
+    assert backfill.legislaturas_que_cobrem(banco, 2030) == []
+
+
+def test_sem_o_arquivo_de_legislaturas_nao_inventa_numero(banco, tmp_raw):
+    assert backfill.legislaturas_que_cobrem(banco, 2018) == []
+
+
+def test_carga_recusa_ano_sem_mandato_e_nomeia_a_legislatura_e_o_comando(banco, tmp_raw):
+    """O preco medido de nao fazer isso: 45568 votos de 2018 reprovados linha por linha.
+
+    O operador nao precisa saber que 45568 votos falharam; precisa saber que falta a legislatura 55.
+    """
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    db.registrar_coleta(banco, camara.FONTE, "votos_2018", "u", "raw/x", "ok", 45568, None)
+    with pytest.raises(LookupError) as erro:
+        backfill.carregar_tudo(banco)
+    mensagem = str(erro.value)
+    assert "2018" in mensagem and "55" in mensagem
+    assert "collect --legislatura 55" in mensagem        # a mensagem diz COMO obter
+
+
+def test_com_continuar_o_ano_sem_mandato_sai_da_carga_em_vez_de_reprovar_linha_a_linha(banco, tmp_raw):
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    db.registrar_coleta(banco, camara.FONTE, "presenca_2018", "u", "raw/x", "ok", 1, None)
+    resumo = backfill.carregar_tudo(banco, parar_no_erro=False)
+    assert resumo.coletas_carregadas == 0
+    assert any("legislatura" in f for f in resumo.falhas)
+    assert "carregar_presenca" not in resumo.linhas      # nao tentou, e nao reprovou 1515 eventos
+
+
+def test_ano_com_mandato_carregado_passa_sem_reclamar(banco, tmp_raw):
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    coleta = db.registrar_coleta(banco, camara.FONTE, "votos_2026", "u", "raw/x", "ok", 1, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
+        "values (%s, 'deputado_federal', 57, '2023-02-01', '2027-01-31', %s)", (pessoa, coleta))
+    assert backfill.lacunas_de_mandato(banco, [2026]) == {}
+
+
+def test_mandato_que_cobre_o_ano_tira_o_ano_da_lacuna(banco, tmp_raw):
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    coleta = db.registrar_coleta(banco, camara.FONTE, "votos_2019", "u", "raw/x", "ok", 1, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
+        "values (%s, 'deputado_federal', 56, '2019-02-01', '2023-01-31', %s)", (pessoa, coleta))
+    assert backfill.lacunas_de_mandato(banco, [2019]) == {}   # fevereiro em diante ja cobre o ano
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {2018: [55]}
+
+
+def test_a_lacuna_nomeia_a_legislatura_mesmo_com_um_mandato_curto_dela_carregado(banco, tmp_raw):
+    """Filtrar por "legislatura ja carregada" ESCONDERIA o que falta. A mutacao mostrou, e e real.
+
+    `mandato.legislatura` e a legislatura de INICIO, e o mandato de um suplente pode durar poucos
+    meses. UM mandato de 2016 na legislatura 55 ja faz a 55 contar como carregada, enquanto 2018
+    continua sem cobertura nenhuma. Com o filtro, a lista vinha vazia e o operador recebia "o
+    legislaturas.csv nao foi coletado", que era falso e nao resolvia nada: um beco sem saida
+    silencioso. Sem o filtro ele recebe a verdade, que e "2018 precisa da legislatura [55]".
+    """
+    _legislaturas_no_disco(banco, [(55, "2015-02-01", "2019-01-31")])
+    coleta = db.registrar_coleta(banco, camara.FONTE, "votos_2018", "u", "raw/x", "ok", 1, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('SUPLENTE DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
+        "values (%s, 'deputado_federal', 55, '2016-01-01', '2016-03-31', %s)", (pessoa, coleta))
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {2018: [55]}
+    with pytest.raises(LookupError, match="legislatura 55"):
+        backfill.carregar_tudo(banco)
+
+
+def test_unidades_de_legislatura_pedem_o_recurso_que_a_carga_consome(banco):
+    etapas = backfill.unidades_de_legislatura([55, 54])
+    assert [e.nome for e in etapas] == ["camara_legislatura_54", "camara_legislatura_55"]
+    for etapa in etapas:
+        unidade = etapa.unidades[0]
+        assert unidade.fonte == camara.FONTE_API
+        assert any(p.casa(unidade.fonte, unidade.recurso) for p in backfill.ORDEM_DE_CARGA)
+
+
+# ------------------------------------------------------------------------------------------------
+# O que o portal NAO sabe: lacunas de etapa, com numero
+# ------------------------------------------------------------------------------------------------
+def test_lacuna_acusa_senador_sem_data_de_nascimento_com_numero(banco, tmp_raw):
+    """Sem `collect --dependentes` os 81 senadores ficam sem data e a fusao propoe zero, em silencio."""
+    coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u", "raw/x",
+                                 "ok", 81, None)
+    for i in range(3):
+        pessoa = banco.execute(
+            "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+            (f"SENADOR {i} DE TESTE", coleta)).fetchone()[0]
+        banco.execute(
+            "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+            "coleta_id) values (%s, 'senado', %s, 1.0, 'fonte_direta', %s)",
+            (pessoa, str(5000 + i), coleta))
+    achadas = backfill.lacunas(banco)
+    senadores = [l for l in achadas if "senador" in l.o_que]
+    assert len(senadores) == 1
+    assert senadores[0].quantas == 3 and senadores[0].acionavel is True
+    assert "collect --dependentes" in senadores[0].como_resolver
+
+
+def test_lacuna_da_fonte_nao_e_confundida_com_etapa_esquecida(banco, tmp_raw):
+    """Pessoa da Camara sem data e propriedade da fonte: nenhum comando conserta, e ela diz isso."""
+    coleta = db.registrar_coleta(banco, camara.FONTE, camara.RECURSO, "u", "raw/x", "ok", 1, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'camara', '1', 1.0, 'fonte_direta', %s)", (pessoa, coleta))
+    da_camara = [l for l in backfill.lacunas(banco) if "Camara" in l.o_que]
+    assert len(da_camara) == 1 and da_camara[0].acionavel is False
+
+
+def test_sem_lacuna_a_lista_vem_vazia(banco, tmp_raw):
+    assert backfill.lacunas(banco) == []
+
+
+def test_cli_freshness_acusa_a_lacuna_e_o_exigir_tudo_ok_reprova(banco, tmp_raw, capsys):
+    from portal import cli
+    coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u", "raw/x",
+                                 "ok", 81, None)
+    db.atualizar_freshness(banco, senado.FONTE, status="ok")
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'senado', '5672', 1.0, 'fonte_direta', %s)", (pessoa, coleta))
+    assert cli.main(["freshness"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "O QUE O PORTAL NAO SABE" in saida
+    assert "1 senador(es) sem data de nascimento" in saida
+    assert "collect --dependentes" in saida
+    # nenhuma fonte caindo, e ainda assim reprova: a lacuna acionavel conta
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 1
+
+
+# ------------------------------------------------------------------------------------------------
 # Identidade: a pos-condicao fail-closed, e o reparo que a destrava
 # ------------------------------------------------------------------------------------------------
 def _pessoa_com_candidatura_ligada_sem_decisao(conn):

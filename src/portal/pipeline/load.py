@@ -110,6 +110,21 @@ def _sentinela_para_nulo(coluna: str) -> pl.Expr:
 ANO_NASCIMENTO_MINIMO = 1900
 IDADE_MINIMA_CANDIDATO = 16
 
+# Ruling 109: data ruim e DESCARTADA E CONTADA, nao reprova o corpo. O que reprova o corpo e o caso
+# que o Ruling 73 realmente queria pegar: MUDANCA DE FORMATO DA FONTE, que nao produz uma linha ruim,
+# produz o arquivo inteiro ruim (ano de dois digitos virando 0090 bate em 100% das linhas).
+#
+# O criterio que separa os dois e a PROPORCAO das datas nao nulas, medida em 2026-11-06 nos seis anos
+# reais coletados (ilegivel mais fora da faixa, sobre as datas nao nulas):
+#   1994  4 de 12014  0,033%      2018   1 de 29179  0,0034%
+#   1998 29 de 15092  0,192%      2022   0 de 29293  0%
+#   2002 13 de 17829  0,073%      2026   0 de 21014  0%
+# O pior ano real e 1998 com 0,192%. O limite fica em 1%, com cinco vezes de folga sobre o pior caso
+# medido e cem vezes de margem abaixo de uma troca de formato. A proporcao e o que decide; o minimo de
+# linhas existe porque proporcao sobre corpo minusculo e ruido, nao sinal.
+LIMITE_DE_DATA_RUIM = 0.01
+MINIMO_PARA_PROPORCAO = 100
+
 
 def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     """Upsert das candidaturas de uma coleta do TSE em `candidatura`, chave (ano, turno, sg_ue, sq_candidato).
@@ -117,6 +132,19 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
     Idempotente; uma recarga com resultado novo atualiza a situacao e a proveniencia. `pessoa_id`
     fica nulo (a resolucao de identidade e outra etapa) e nunca e tocado aqui. Devolve as linhas
     gravadas.
+
+    Candidatura com `DT_NASCIMENTO` ilegivel ou fora da faixa de plausibilidade e DESCARTADA e
+    CONTADA em `coleta.descartados` (Ruling 109), com o motivo e os exemplos no log. O corpo inteiro
+    so reprova quando a proporcao de datas ruins passa de `LIMITE_DE_DATA_RUIM`, que e o caso que o
+    Ruling 73 queria pegar: mudanca de formato da fonte.
+
+    CUSTO ACEITO, e e perda de dado real: a candidatura descartada desaparece do portal inteira, nao
+    so a data dela. Medido nos seis anos coletados: 4 em 1994, 29 em 1998, 13 em 2002, 1 em 2018,
+    zero em 2022 e 2026. A alternativa seria anular so o campo e manter a candidatura, que preserva
+    o fato "esta pessoa concorreu" e perde so a data; ela nao foi escolhida porque `coleta.descartados`
+    conta linha que NAO virou linha do nucleo, e porque e assim que o voto com campo vazio ja e
+    tratado. Se as 29 candidaturas de 1998 importarem, a decisao se inverte sem dificuldade: a carga
+    e idempotente e uma recarga com a regra nova as insere.
     """
     caminho = _caminho_da_coleta(conn, coleta_id, tse.FONTE, lambda r: r.startswith("consulta_cand_"),
                                  "um arquivo de candidatos do TSE")
@@ -138,24 +166,52 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         cpf_hash=_vazio_para_nulo("CPF_HASH"),
         cpf_4=_vazio_para_nulo("CPF_4"),
         nome_civil=_sentinela_para_nulo("NM_CANDIDATO"),
-        # medido: DD/MM/AAAA em 21014 das 21017 linhas de 2026, as 3 restantes vazias. Estrito: formato
-        # novo falha alto em vez de virar NULL, e NULL aqui fecha o portao da identidade em silencio
-        nascimento=_sentinela_para_nulo("DT_NASCIMENTO").str.to_date("%d/%m/%Y"),
+        # medido: DD/MM/AAAA em 21014 das 21017 linhas de 2026, as 3 restantes vazias. O texto cru fica
+        # porque e a UNICA forma de distinguir "a fonte nao publicou data" (nulo legitimo) de "a fonte
+        # publicou algo que nao e data" (ilegivel, descartavel): depois do to_date os dois sao nulo.
+        nascimento_texto=_sentinela_para_nulo("DT_NASCIMENTO"),
+    ).with_columns(
+        # `strict=False` de proposito: medido, 1998 traz 12 linhas '00/00/1900' e 2002 traz 6 como
+        # '2508196' e '110858'. Em modo estrito o polars levanta `InvalidOperationError`, que NAO e
+        # `ValueError` e portanto nem o `--continuar` da carga capturava: o ano inteiro morria com
+        # traceback por causa de 12 linhas. Quem julga a data e o bloco abaixo, nao o parser.
+        nascimento=pl.col("nascimento_texto").str.to_date("%d/%m/%Y", strict=False)
     )
-    # Ruling 73: to_date aceita '01/02/90' como ano 0090 sem reclamar. Um formato novo de ano com dois
-    # digitos colapsaria a taxa de aceite em silencio, entao o ano de nascimento tem faixa. Piso 1900
-    # (126 anos em 2026: nenhum candidato) e teto ano da eleicao menos 16 (margem de dois anos sobre
-    # os 18 do minimo legal para vereador). Nao foi calibrada na fixture: pega ano truncado e invertido.
-    inplausivel = df.filter(
-        pl.col("nascimento").is_not_null()
-        & ((pl.col("nascimento").dt.year() < ANO_NASCIMENTO_MINIMO)
-           | (pl.col("nascimento").dt.year() > pl.col("ano") - IDADE_MINIMA_CANDIDATO))
-    )
-    if inplausivel.height:
+    # Ruling 73, corrigido pelo Ruling 109. A faixa continua: piso 1900 (126 anos em 2026: nenhum
+    # candidato) e teto ano da eleicao menos 16 (margem de dois anos sobre os 18 do minimo legal para
+    # vereador). O que mudou e a CONSEQUENCIA. Duas naturezas de data ruim, uma so consequencia:
+    #   - ilegivel: tinha texto e nao virou data ('00/00/1900', '2508196');
+    #   - fora da faixa: virou data impossivel ('1193-12-26' em 2018, '0944-07-21' em 2002).
+    # As duas sao DESCARTADAS E CONTADAS em `coleta.descartados`, como o voto com campo vazio. Uma
+    # linha podre num corpo bom nao pode reprovar o corpo: medido, uma linha de 29179 impedia 2018 de
+    # carregar, e sem 2018 a fusao de pessoas nao tem entrada nenhuma.
+    tinha_texto = pl.col("nascimento_texto").is_not_null()
+    ilegivel = tinha_texto & pl.col("nascimento").is_null()
+    fora_da_faixa = pl.col("nascimento").is_not_null() & (
+        (pl.col("nascimento").dt.year() < ANO_NASCIMENTO_MINIMO)
+        | (pl.col("nascimento").dt.year() > pl.col("ano") - IDADE_MINIMA_CANDIDATO))
+    data_ruim = ilegivel | fora_da_faixa
+    com_texto = df.filter(tinha_texto).height
+    ruins = df.filter(data_ruim)
+    # O corpo inteiro reprova so na MUDANCA DE FORMATO, que e proporcao grande e nao linha solta.
+    if com_texto >= MINIMO_PARA_PROPORCAO and ruins.height >= com_texto * LIMITE_DE_DATA_RUIM:
         raise ValueError(
-            f"DT_NASCIMENTO com ano implausivel em {inplausivel.height} candidaturas; exemplo: "
-            f"{inplausivel['nascimento'][0]} (ano da eleicao {inplausivel['ano'][0]}). Formato novo de data?"
+            f"DT_NASCIMENTO ruim em {ruins.height} de {com_texto} datas nao nulas "
+            f"({100 * ruins.height / com_texto:.2f}%, limite {100 * LIMITE_DE_DATA_RUIM:.0f}%): isto "
+            f"nao e linha podre, e mudanca de formato da fonte. Exemplos: "
+            f"{ruins['nascimento_texto'].to_list()[:5]}. Conferir o layout do ano antes de carregar"
         )
+    if ruins.height:
+        logger.warning(
+            "%d candidatura(s) com DT_NASCIMENTO ruim descartada(s) de %d com data (%.4f%%), "
+            "%d ilegivel(eis) e %d fora da faixa [%d, %d]; exemplos: %s",
+            ruins.height, com_texto, 100 * ruins.height / max(com_texto, 1),
+            df.filter(ilegivel).height, df.filter(fora_da_faixa).height,
+            ANO_NASCIMENTO_MINIMO, df["ano"][0] - IDADE_MINIMA_CANDIDATO if df.height else 0,
+            ruins["nascimento_texto"].to_list()[:5])
+        df = df.filter(~data_ruim)
+    descartadas = ruins.height
+    df = df.drop("nascimento_texto")
     obrigatorias = ["ano", "cargo", "sq_candidato"]
     vazias = {c: df[c].null_count() for c in obrigatorias if df[c].null_count()}
     if vazias:
@@ -199,7 +255,7 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_tse_cand")
-    _registrar_descartados(conn, coleta_id, 0)
+    _registrar_descartados(conn, coleta_id, descartadas)
     return gravadas
 
 

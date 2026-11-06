@@ -469,12 +469,63 @@ def test_nascimento_sentinela_ou_vazio_vira_nulo(banco, tmp_raw, zip_amostra):
     assert [gravado[sq] for sq in df["SQ_CANDIDATO"]] == [None, None, date(1990, 2, 1)]
 
 
-def test_formato_novo_de_data_falha_alto_e_nao_grava_nada(banco, tmp_raw, zip_amostra):
-    df = tse.parse_candidatos(zip_amostra).head(3).with_columns(
-        DT_NASCIMENTO=pl.Series(["1957-09-29", "01/02/1990", "01/02/1990"]))
-    with pytest.raises(pl.exceptions.PolarsError):
+def test_formato_novo_de_data_reprova_o_corpo(banco, tmp_raw, zip_amostra):
+    """Ruling 109: o que reprova o corpo e MUDANCA DE FORMATO, e ela nao e uma linha, e o arquivo.
+
+    400 linhas em ISO: 100% ilegiveis, cem vezes acima do limite de 1%. Nada e gravado. Antes do
+    Ruling 109 isto levantava `InvalidOperationError` de dentro do polars, que nao e `ValueError` e
+    por isso nem o `--continuar` da carga capturava.
+    """
+    df = tse.parse_candidatos(zip_amostra).with_columns(DT_NASCIMENTO=pl.lit("1957-09-29"))
+    with pytest.raises(ValueError, match="mudanca de formato"):
         load.carregar_tse_candidatos(banco, _gravar(banco, df))
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+
+
+def test_uma_linha_ruim_num_corpo_bom_e_descartada_e_contada(banco, tmp_raw, zip_amostra):
+    """A regressao exata que o Ruling 109 conserta: UMA linha de 29179 impedia 2018 de carregar.
+
+    `26/12/1193` e a linha real do arquivo do TSE 2018.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[7] = "26/12/1193"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height - 1
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == df.height - 1
+    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (1,)
+    # a candidatura descartada nao fica no nucleo, e e isso que `descartados` conta
+    assert banco.execute("select count(*) from candidatura where sq_candidato = %s",
+                         (df["SQ_CANDIDATO"][7],)).fetchone() == (0,)
+
+
+def test_data_ilegivel_tambem_e_descartada_e_contada(banco, tmp_raw, zip_amostra):
+    """Medido nos arquivos reais: 1998 traz 12 linhas `00/00/1900` e 2002 traz `2508196`.
+
+    Estas nao sao "fora da faixa": nao viram data nenhuma. Em modo estrito o polars levantava
+    `InvalidOperationError`, que nao e `ValueError`, entao nem `load --continuar` salvava o ano.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[1], datas[2] = "00/00/1900", "2508196"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height - 2
+    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (2,)
+
+
+def test_corpo_minusculo_nao_e_julgado_pela_proporcao(banco, tmp_raw, zip_amostra):
+    """Abaixo de `MINIMO_PARA_PROPORCAO` a proporcao e ruido: 1 de 3 e 33% e nao e formato novo.
+
+    PONTO CEGO DECLARADO: corpo minusculo com formato novo e descartado em vez de reprovado. Nao e
+    cenario real (de 2010 em diante o piso de linhas da coleta recusa corpo desse tamanho antes de
+    chegar aqui), e o preco de nao ter o ponto cego seria voltar a reprovar corpo bom por uma linha,
+    que e o defeito que o Ruling 109 existe para consertar.
+    """
+    base = tse.parse_candidatos(zip_amostra).head(3)
+    cid = _gravar(banco, base.with_columns(
+        DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", "01/02/90"])))
+    assert load.carregar_tse_candidatos(banco, cid) == 2
+    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (1,)
 
 
 def test_nome_civil_da_candidatura_vem_de_nm_candidato(banco, tmp_raw, zip_amostra):
@@ -499,15 +550,24 @@ def test_recarga_sem_nascimento_preserva_o_ja_conhecido(banco, tmp_raw, zip_amos
     assert dict(banco.execute("select sq_candidato, nascimento from candidatura").fetchall()) == antes
 
 
-def test_data_com_ano_de_dois_digitos_ou_fora_da_faixa_falha_alto(banco, tmp_raw, zip_amostra):
-    # Ruling 73: to_date("%d/%m/%Y") aceita '01/02/90' como 0090-02-01 sem erro. Sem a faixa, um formato
-    # novo colapsaria a taxa de aceite com CI verde.
+def test_a_faixa_de_plausibilidade_continua_e_so_a_consequencia_mudou(banco, tmp_raw, zip_amostra):
+    """Ruling 73 classifica, Ruling 109 decide o que fazer. A faixa nao foi afrouxada.
+
+    `to_date("%d/%m/%Y")` aceita '01/02/90' como 0090-02-01 sem erro, entao a faixa continua sendo o
+    que pega ano de dois digitos. Os limites exatos (1900 e ano da eleicao menos 16) continuam
+    validos; um dia alem deles continua sendo recusado, agora por descarte contado em vez de por
+    reprovacao do corpo.
+    """
     base = tse.parse_candidatos(zip_amostra).head(3)
+    nos_limites = base.with_columns(
+        DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
+    cid = _gravar(banco, nos_limites)
+    assert load.carregar_tse_candidatos(banco, cid) == 3
+    assert banco.execute("select descartados from coleta where id = %s", (cid,)).fetchone() == (0,)
     for ruim in ("01/02/90", "29/09/0057", "01/01/1850", "01/01/2020"):   # o ultimo: 6 anos em 2026
-        df = base.with_columns(DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim]))
-        with pytest.raises(ValueError, match="implausivel"):
-            load.carregar_tse_candidatos(banco, _gravar(banco, df))
-    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
-    limite = base.with_columns(DT_NASCIMENTO=pl.Series(["01/01/1900", "31/12/2010", "01/02/1990"]))
-    load.carregar_tse_candidatos(banco, _gravar(banco, limite))
+        cid = _gravar(banco, base.with_columns(
+            DT_NASCIMENTO=pl.Series(["01/02/1990", "01/02/1990", ruim])))
+        load.carregar_tse_candidatos(banco, cid)
+        assert banco.execute(
+            "select descartados from coleta where id = %s", (cid,)).fetchone() == (1,), ruim
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 3

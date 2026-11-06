@@ -37,8 +37,10 @@ O QUE ESTE MODULO NAO FAZ, e nao suponha que faz:
 """
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from datetime import date
 from functools import partial
 
+import polars as pl
 import psycopg
 
 from portal import db, raw
@@ -225,6 +227,22 @@ def _coletar_mandatos(conn, cliente, *, codigo: str) -> int:
 
 def _coletar_detalhe(conn, cliente, *, codigo: str) -> int:
     return senado.coletar_detalhe(conn, cliente, codigo)
+
+
+def unidades_de_legislatura(legislaturas: Collection[int]) -> list[Etapa]:
+    """A listagem de deputados de legislaturas pedidas a mao, para fechar a lacuna do Ruling 110.
+
+    A etapa base traz so `LEGISLATURAS_MEDIDAS`, que sao as duas que alguem mediu. Era anterior a
+    2019 precisa das anteriores, e o piso delas NAO foi medido: `coletar_deputados_legislatura` usa
+    `MINIMO_DEPUTADOS_LEGISLATURA_PRODUCAO` (480 linhas, abaixo das 513 cadeiras), e legislatura
+    antiga com menos cadeiras pode cair abaixo dele e ser recusada como corpo implausivel. Se isso
+    acontecer, a recusa aparece no `freshness` com o motivo, e o piso e que precisa de medicao: nao
+    baixe o piso sem medir, porque ele e o que distingue corpo truncado de legislatura pequena.
+    """
+    return [Etapa(f"camara_legislatura_{n}", [
+        Unidade(camara.FONTE_API, camara.recurso_deputados_legislatura(n),
+                camara.URL_DEPUTADOS_API, partial(_coletar_legislatura, legislatura=n)),
+    ]) for n in sorted(set(legislaturas))]
 
 
 def _coletar_legislatura(conn, cliente, *, legislatura: int) -> int:
@@ -513,6 +531,90 @@ ORDEM_DE_CARGA: tuple[Passo, ...] = (
 RECURSOS_SO_DE_COMPANHEIRO = frozenset({(camara.FONTE, camara.RECURSO_LEGISLATURAS)})
 
 
+# Ruling 110: o corte de legislatura e DECLARACAO NO CODIGO, nao nota de relatorio.
+#
+# `votos_{ano}` e `presenca_{ano}` tem pos-condicao que exige mandato de deputado ativo na data, e ela
+# esta certa em falhar alto: e ela que distingue "nao e deputado" de "ainda nao temos o dado". O que
+# estava errado era o CAMINHO ate a mensagem. Medido com a base so das legislaturas 56 e 57:
+# `votos_2018` reprovava 45568 votos e `presenca_2018` achava 1515 eventos em datas que nenhuma
+# legislatura carregada cobre, e o operador descobria o que faltava lendo 45568 linhas de erro.
+# Agora a carga confere ANTES e diz qual legislatura falta e como obte-la.
+RECURSOS_QUE_EXIGEM_MANDATO = ("votos_", "presenca_")
+
+MANDATO_DE_DEPUTADO_NO_ANO = (
+    "select count(*) from mandato where cargo = 'deputado_federal' "
+    "and inicio <= make_date(%s, 12, 31) and coalesce(fim, date '9999-12-31') >= make_date(%s, 1, 1)"
+)
+
+
+def legislaturas_que_cobrem(conn: psycopg.Connection, ano: int) -> list[int]:
+    """As legislaturas que cobrem algum dia do ano, LIDAS do `legislaturas.csv` coletado.
+
+    Lido da fonte e nao calculado de proposito. A aritmetica (legislatura 57 comeca em 2023, uma a
+    cada quatro anos) daria o numero certo para o periodo recente e seria uma regra inventada aqui,
+    divergente da fonte no passado: as 58 legislaturas reais comecam em 1826 e varias duram menos de
+    quatro anos (a 7a vai de 1848-04-25 a 1849-02-19, medido). Ano de virada e coberto por DUAS, que e
+    por que isto devolve lista: a legislatura muda em fevereiro, nao em janeiro.
+
+    Lista vazia quando o `legislaturas.csv` nao foi coletado: nesse caso nao da para nomear nada, e
+    quem chama tem de dizer isso em vez de inventar um numero.
+    """
+    linha = conn.execute(
+        "select caminho_raw from coleta where fonte = %s and recurso = %s "
+        "and status in ('ok', 'parcial') and caminho_raw is not null "
+        "order by dt_coleta desc limit 1",
+        (camara.FONTE, camara.RECURSO_LEGISLATURAS)).fetchone()
+    if linha is None:
+        return []
+    df = pl.read_parquet(linha[0]).select(
+        legislatura=pl.col("idLegislatura").str.strip_chars().cast(pl.Int32),
+        inicio=pl.col("dataInicio").str.strip_chars().str.to_date("%Y-%m-%d", strict=False),
+        fim=pl.col("dataFim").str.strip_chars().str.to_date("%Y-%m-%d", strict=False),
+    ).filter(
+        pl.col("inicio").is_not_null()
+        & (pl.col("inicio") <= date(ano, 12, 31))
+        & (pl.col("fim").fill_null(date(9999, 12, 31)) >= date(ano, 1, 1))
+    )
+    return sorted(df["legislatura"].to_list())
+
+
+def lacunas_de_mandato(conn: psycopg.Connection, anos: Collection[int]) -> dict[int, list[int]]:
+    """Os anos em que NENHUM mandato de deputado cobre nenhum dia, e as legislaturas que faltam.
+
+    Devolve `{ano: [legislaturas que cobrem o ano]}`, vazio quando esta tudo coberto.
+
+    NAO filtra por "legislatura que ja tem algum mandato carregado", e nao filtrar e deliberado: a
+    primeira versao filtrava e a mutacao mostrou que o filtro ou e inerte ou MENTE. `mandato.legislatura`
+    e a legislatura de INICIO e o mandato de um suplente pode durar poucos meses, entao basta UM
+    mandato curto de 2016 na legislatura 55 para ela contar como "carregada" enquanto 2018 continua
+    sem cobertura nenhuma. Medido: com esse unico mandato, a lista filtrada vinha vazia e o operador
+    recebia "o legislaturas.csv nao foi coletado", que era falso, com um conselho que nao resolvia
+    nada. Sem o filtro ele recebe "2018 precisa da legislatura [55]", que e a verdade: o que falta e
+    a legislatura INTEIRA, e recoletar uma que ja tem parte carregada e idempotente e barato.
+    """
+    faltando: dict[int, list[int]] = {}
+    for ano in sorted(set(anos)):
+        if conn.execute(MANDATO_DE_DEPUTADO_NO_ANO, (ano, ano)).fetchone()[0]:
+            continue
+        faltando[ano] = legislaturas_que_cobrem(conn, ano)
+    return faltando
+
+
+def _mensagem_de_lacuna(faltando: dict[int, list[int]]) -> str:
+    partes = []
+    for ano, legislaturas in sorted(faltando.items()):
+        if legislaturas:
+            comandos = " ".join(f"--legislatura {n}" for n in legislaturas)
+            partes.append(f"{ano} precisa da legislatura {legislaturas} e nenhuma esta carregada; "
+                          f"obtenha com `portal collect {comandos}` e rode `portal load` de novo")
+        else:
+            partes.append(
+                f"{ano} nao tem nenhum mandato de deputado carregado e o `legislaturas.csv` nao foi "
+                f"coletado, entao nao da para dizer qual legislatura o cobre; rode `portal collect` "
+                f"(a etapa base traz o `legislaturas.csv`) antes")
+    return "; ".join(partes)
+
+
 @dataclass(frozen=True)
 class ResumoDeCarga:
     coletas_carregadas: int = 0
@@ -547,12 +649,33 @@ def carregar_tudo(conn: psycopg.Connection, *, parar_no_erro: bool = True) -> Re
     linhas: dict[str, int] = {}
     falhas: list[str] = []
     carregadas = 0
+    # Ruling 110: a conferencia e POR RECURSO, dentro do laco, e nao antes dele. Medido: conferindo
+    # antes, a carga recusava por falta da legislatura 55 e nunca chegava a carregar os mandatos da
+    # propria legislatura 55 que o operador acabara de coletar, entao seguir a instrucao da mensagem
+    # nao destravava nada. Aqui a checagem roda quando o laco alcanca `votos_`/`presenca_`, e nessa
+    # altura os passos de mandato (que vem antes na ordem) ja rodaram.
+    ja_conferidos: dict[int, dict[int, list[int]]] = {}
     for passo in ORDEM_DE_CARGA:
         # dentro do passo, por recurso: `votos_2003` antes de `votos_2026`, que e a ordem natural do
         # dado (o nome do recurso termina no ano em quatro digitos, entao a ordem de texto e a cronologica)
         for cid, fonte, recurso in sorted(carregaveis, key=lambda linha: linha[2]):
             if not passo.casa(fonte, recurso):
                 continue
+            sufixo = recurso.rsplit("_", 1)[-1]
+            if recurso.startswith(RECURSOS_QUE_EXIGEM_MANDATO) and sufixo.isdigit():
+                ano = int(sufixo)
+                if ano not in ja_conferidos:
+                    ja_conferidos[ano] = lacunas_de_mandato(conn, [ano])
+                lacuna = ja_conferidos[ano]
+                if lacuna:
+                    aviso = (f"{passo.loader.__name__} de {fonte}/{recurso}: sem o mandato que cobre "
+                             f"o ano. {_mensagem_de_lacuna(lacuna)}")
+                    if parar_no_erro:
+                        raise LookupError(aviso)
+                    # com --continuar o ano SAI da carga em vez de reprovar linha por linha
+                    if aviso not in falhas:
+                        falhas.append(aviso)
+                    continue
             argumentos = [cid]
             if passo.companheiro is not None:
                 companheiro = por_recurso.get(passo.companheiro)
@@ -694,6 +817,83 @@ def _exigir_banco_consistente(conn) -> None:
 # ------------------------------------------------------------------------------------------------
 # Fusao: a rodada, e o numero que ninguem mediu em dez tarefas
 # ------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Lacuna:
+    """Uma coisa que o portal NAO sabe, com numero e com o que fazer a respeito.
+
+    `acionavel` separa as duas naturezas, e a distincao e o que torna a lista util: lacuna acionavel
+    e etapa que o operador esqueceu de rodar, e `como_resolver` e o comando; lacuna nao acionavel e
+    propriedade da fonte, e nenhum comando a conserta.
+    """
+    o_que: str
+    quantas: int
+    como_resolver: str
+    acionavel: bool = True
+
+
+SENADORES_SEM_NASCIMENTO = (
+    "select count(*) from pessoa p join pessoa_identificador i on i.pessoa_id = p.id "
+    "where i.sistema = 'senado' and p.nascimento is null"
+)
+
+PESSOAS_SEM_NASCIMENTO_POR_SISTEMA = (
+    "select i.sistema, count(*) from pessoa p "
+    "join pessoa_identificador i on i.pessoa_id = p.id "
+    "where p.nascimento is null and i.sistema in ('camara', 'senado') group by i.sistema"
+)
+
+
+def lacunas(conn: psycopg.Connection) -> list[Lacuna]:
+    """O que o portal NAO sabe, com numero, lido do nucleo e nao de `coleta`.
+
+    Existe porque `freshness` sozinha responde "a fonte esta velha?" e nao responde "faltou uma
+    etapa?". As duas lacunas abaixo sao SILENCIOSAS e caras, e foram medidas nesta tarefa:
+
+    - senador sem data de nascimento: sem `collect --dependentes` os 81 ficam sem data, nenhum e
+      aceito pela identidade (o aceite automatico exige data confirmada nas duas bases), e a fusao de
+      pessoas propoe ZERO candidatas sem que nada reclame. O operador que rodasse so `backfill` veria
+      zero fusoes e nao teria como saber que a causa foi uma etapa que ele nao rodou.
+    - ano de voto ou presenca sem o mandato que o cobre: Ruling 110.
+
+    E uma que NAO e acionavel, e esta aqui para nao ser confundida com as outras: candidato e
+    parlamentar sem data de nascimento na propria fonte. Medido, 11,2% das linhas da Camara nao tem
+    data, e nenhum comando conserta isso; quem nao tem data nunca e indexado pela identidade, entao o
+    numero e o tamanho da perda silenciosa de aceite.
+    """
+    achadas: list[Lacuna] = []
+    senadores = conn.execute(SENADORES_SEM_NASCIMENTO).fetchone()[0]
+    if senadores:
+        achadas.append(Lacuna(
+            f"{senadores} senador(es) sem data de nascimento",
+            senadores,
+            "portal collect --dependentes && portal load: sem a data nenhum senador e aceito pela "
+            "identidade e a fusao de pessoas propoe zero candidatas, em silencio"))
+    anos = {
+        int(recurso.rsplit("_", 1)[1])
+        for (recurso,) in conn.execute(
+            "select distinct recurso from coleta where fonte = %s and status in ('ok', 'parcial')",
+            (camara.FONTE,))
+        if recurso.startswith(RECURSOS_QUE_EXIGEM_MANDATO) and recurso.rsplit("_", 1)[1].isdigit()
+    }
+    faltando = lacunas_de_mandato(conn, anos)
+    if faltando:
+        achadas.append(Lacuna(
+            f"{len(faltando)} ano(s) de voto ou presenca sem o mandato que os cobre: "
+            f"{sorted(faltando)}",
+            len(faltando),
+            _mensagem_de_lacuna(faltando)))
+    sem_data = dict(conn.execute(PESSOAS_SEM_NASCIMENTO_POR_SISTEMA).fetchall())
+    da_camara = sem_data.get("camara", 0)
+    if da_camara:
+        achadas.append(Lacuna(
+            f"{da_camara} pessoa(s) da Camara sem data de nascimento na fonte",
+            da_camara,
+            "nenhum comando resolve: a fonte nao publica a data destas linhas. Quem nao tem data "
+            "nunca e indexado pela identidade, entao este numero e a perda silenciosa de aceite",
+            acionavel=False))
+    return achadas
+
+
 def rodar_fusao(conn: psycopg.Connection) -> fusao.Resumo:
     """Funde as pessoas que o `cpf_hash` do TSE prova serem a mesma, e CONTA as recusas.
 

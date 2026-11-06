@@ -83,9 +83,22 @@ def comando_freshness(conn, args) -> int:
         print("nenhuma fonte caindo agora.")
     sem_copia = [linha[0] for linha in linhas if linha[1] is None]
     if sem_copia:
-        print(f"O QUE O PORTAL NAO SABE ({len(sem_copia)}): {', '.join(sem_copia)} nunca produziram "
+        print(f"FONTE SEM COPIA VALIDA ({len(sem_copia)}): {', '.join(sem_copia)} nunca produziram "
               f"copia valida.")
-    return 1 if (args.exigir_tudo_ok and (caindo or sem_copia)) else 0
+    # O que `freshness` sozinha nao responde: faltou uma ETAPA? As duas lacunas acionaveis sao
+    # silenciosas e caras (senador sem data de nascimento zera a fusao sem nada reclamar).
+    faltando = backfill.lacunas(conn)
+    print()
+    if not faltando:
+        print("O QUE O PORTAL NAO SABE: nenhuma lacuna conhecida.")
+    else:
+        print(f"O QUE O PORTAL NAO SABE ({len(faltando)}):")
+        for lacuna in faltando:
+            marca = "ACIONAVEL" if lacuna.acionavel else "DA FONTE "
+            print(f"  {marca}  {lacuna.o_que}")
+            print(f"             {lacuna.como_resolver}")
+    acionaveis = [l for l in faltando if l.acionavel]
+    return 1 if (args.exigir_tudo_ok and (caindo or sem_copia or acionaveis)) else 0
 
 
 def _imprimir_resumo_de_coleta(resumo: backfill.Resumo) -> int:
@@ -110,6 +123,11 @@ def comando_collect(conn, args) -> int:
                 print("nenhum parlamentar do Senado carregado ainda: rode `collect`, `load` e so "
                       "entao `collect --dependentes`")
                 return 1
+            resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
+                                       unidades=lambda _: etapas, refazer=args.refazer)
+        elif args.legislatura:
+            # fecha a lacuna do Ruling 110: a etapa base traz so as duas legislaturas medidas
+            etapas = backfill.unidades_de_legislatura(args.legislatura)
             resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
                                        unidades=lambda _: etapas, refazer=args.refazer)
         elif args.ano:
@@ -229,6 +247,9 @@ def construir_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("collect", help="coleta a base, ou os arquivos anuais da Camara de um ano")
     p.add_argument("--ano", type=int, action="append", default=[],
                    help="ano dos arquivos anuais da Camara (repetivel); sem ele, coleta a base")
+    p.add_argument("--legislatura", type=int, action="append", default=[],
+                   help="listagem de deputados de uma legislatura (repetivel); e o que a mensagem de "
+                        "lacuna do `load` pede quando falta o mandato que cobre um ano")
     p.add_argument("--dependentes", action="store_true",
                    help="os recursos por parlamentar do Senado, cujos nomes so existem depois do "
                         "`load` (sem eles nenhum senador tem data de nascimento, e sem data nenhum "
