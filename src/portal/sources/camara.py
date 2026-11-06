@@ -413,7 +413,9 @@ URL_AUTORES = "https://dadosabertos.camara.leg.br/arquivos/proposicoesAutores/cs
 URL_PROPOSICOES = "https://dadosabertos.camara.leg.br/arquivos/proposicoes/csv/proposicoes-{ano}.csv"
 URL_TEMAS = "https://dadosabertos.camara.leg.br/arquivos/proposicoesTemas/csv/proposicoesTemas-{ano}.csv"
 
-COLUNAS_EVENTOS_ESPERADAS = frozenset({"id", "dataHoraInicio", "situacao", "descricao", "descricaoTipo"})
+COLUNAS_EVENTOS_ESPERADAS = frozenset({"id", "dataHoraInicio", "situacao", "descricao", "descricaoTipo", "localExterno",
+                                         "localCamara.nome", "localCamara.predio", "localCamara.sala",
+                                         "localCamara.andar"})
 COLUNAS_PRESENCA_ESPERADAS = frozenset({"idEvento", "idDeputado", "dataHoraInicio"})
 COLUNAS_PROPOSICOES_ESPERADAS = frozenset({"id", "siglaTipo", "numero", "ano", "ementa", "dataApresentacao"})
 COLUNAS_AUTORES_ESPERADAS = frozenset({"idProposicao", "idDeputadoAutor", "codTipoAutor", "tipoAutor", "nomeAutor",

@@ -111,18 +111,119 @@ def test_descartados_contam_a_proposicao_ausente_e_a_repeticao(banco, base_propo
     assert _descartados(banco, base_proposicoes.temas) == 0
 
 
-def test_a_mesma_pessoa_na_mesma_proposicao_fica_uma_vez_com_a_menor_ordem(banco, base_proposicoes):
+SOUZA = ("178933", ("2528103", "2568964"))      # a fonte: Senador(a) ordem 1 (sem partido e UF), Deputado(a) ordem 2 (MDB, PR)
+MEDEIROS = ("204472", ("2575275", "2575277"))   # a fonte: Deputado(a) ordem 1 (PL, MT), Senador(a) ordem 2 (sem partido e UF)
+
+
+def _linha_de(conn, proposicao, deputado):
+    return conn.execute(
+        "select a.ordem, a.codigo_tipo_autor, a.partido, a.uf, a.rotulo_verificado from proposicao_autoria a "
+        "join proposicao p on p.id = a.proposicao_id join pessoa_identificador i on i.pessoa_id = a.pessoa_id "
+        "and i.sistema = 'camara' where p.id_externo = %s and i.id_externo = %s", (proposicao, deputado)).fetchall()
+
+
+def test_a_mesma_pessoa_na_mesma_proposicao_fica_uma_vez(banco, base_proposicoes):
     bruto = _csv("camara_autores_amostra.csv").filter(pl.col("idDeputadoAutor") == "178933")
     assert bruto.height > bruto["idProposicao"].n_unique()       # o arquivo tem a repeticao
     assert banco.execute(
         "select count(*) from (select proposicao_id, pessoa_id from proposicao_autoria where pessoa_id is not null "
         "group by 1, 2 having count(*) > 1) x").fetchone()[0] == 0
-    gravada = banco.execute(
-        "select a.ordem from proposicao_autoria a join proposicao p on p.id = a.proposicao_id "
-        "where p.id_externo = %s and a.pessoa_id is not null and a.nome_autor ilike 'S_rgio Souza'",
-        (bruto["idProposicao"][0],)).fetchone()
-    esperado = bruto.filter(pl.col("idProposicao") == bruto["idProposicao"][0])["ordemAssinatura"].cast(pl.Int32).min()
-    assert gravada == (esperado,)
+
+
+def test_sem_mandato_que_verifique_fica_a_de_menor_ordem_e_marcada_nao_verificada(banco, base_proposicoes):
+    """Ruling 104, passo 2: ninguem verifica (a fixture nao carrega o mandato de 178933 nem de 204472)."""
+    for deputado, proposicoes in (SOUZA, MEDEIROS):
+        for proposicao in proposicoes:
+            (ordem, tipo, _, _, verificado), = _linha_de(banco, proposicao, deputado)
+            assert ordem == 1 and verificado is False
+
+
+def test_o_rotulo_que_casa_com_mandato_vence_a_posicao(banco, base_proposicoes):
+    """Ruling 104, passo 1: com o mandato de deputado carregado, fica a linha Deputado(a) mesmo sendo a de ordem 2."""
+    pessoa = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'camara' and id_externo = '178933'").fetchone()[0]
+    banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) values (%s, 'deputado_federal', 'PR', "
+                  "'2023-02-01', '2027-01-31', %s)", (pessoa, base_proposicoes.deputados))
+    load.carregar_autores(banco, base_proposicoes.autores)       # recarga: a escolha muda, e a linha antiga sai
+    for proposicao in SOUZA[1]:
+        (ordem, tipo, partido, uf, verificado), = _linha_de(banco, proposicao, "178933")
+        assert (ordem, tipo, partido, uf, verificado) == (2, "10000", "MDB", "PR", True)
+    # o grupo que a posicao ja acertava continua: Medeiros ainda sem mandato carregado, ordem 1, nao verificado
+    (ordem, _, _, _, verificado), = _linha_de(banco, MEDEIROS[1][0], "204472")
+    assert (ordem, verificado) == (1, False)
+
+
+def test_mandato_fora_da_data_de_apresentacao_nao_verifica_o_rotulo(banco, base_proposicoes):
+    """O mandato tem de valer NA DATA da proposicao: mandato que acabou antes, ou comecou depois, nao verifica."""
+    pessoa = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'camara' and id_externo = '178933'").fetchone()[0]
+    for inicio, fim in (("2015-02-01", "2019-01-31"), ("2026-12-01", "2027-01-31")):
+        banco.execute("delete from mandato where pessoa_id = %s", (pessoa,))
+        banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) values (%s, 'deputado_federal', 'PR', %s, %s, %s)",
+                      (pessoa, inicio, fim, base_proposicoes.deputados))
+        load.carregar_autores(banco, base_proposicoes.autores)
+        (ordem, _, _, _, verificado), = _linha_de(banco, SOUZA[1][0], "178933")
+        assert (ordem, verificado) == (1, False), (inicio, fim)
+
+
+def test_mandato_de_senador_da_pessoa_verifica_o_rotulo_senador(banco, base_proposicoes):
+    """Inverso: se o mandato carregado e de senador, vence a linha Senador(a), mesmo sendo a de ordem 2."""
+    pessoa = banco.execute("select pessoa_id from pessoa_identificador where sistema = 'camara' and id_externo = '204472'").fetchone()[0]
+    banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) values (%s, 'senador', 'MT', "
+                  "'2019-02-01', '2027-01-31', %s)", (pessoa, base_proposicoes.deputados))
+    load.carregar_autores(banco, base_proposicoes.autores)
+    (ordem, tipo, _, _, verificado), = _linha_de(banco, MEDEIROS[1][0], "204472")
+    assert (ordem, tipo, verificado) == (2, "20000", True)
+
+
+def test_rotulo_verificado_confere_com_outra_consulta_e_e_nulo_para_quem_nao_e_pessoa(banco, base_proposicoes):
+    banco.execute("insert into mandato (pessoa_id, cargo, uf, inicio, fim, coleta_id) select pessoa_id, 'deputado_federal', 'PR', "
+                  "'2023-02-01', '2027-01-31', %s from pessoa_identificador where sistema = 'camara' and id_externo = '178933'",
+                  (base_proposicoes.deputados,))
+    load.carregar_autores(banco, base_proposicoes.autores)
+    divergentes = banco.execute(
+        "select count(*) from proposicao_autoria a join proposicao p on p.id = a.proposicao_id where a.pessoa_id is not null "
+        "and a.rotulo_verificado is distinct from exists (select 1 from mandato m where m.pessoa_id = a.pessoa_id "
+        "and m.cargo = (case a.codigo_tipo_autor when '10000' then 'deputado_federal' else 'senador' end) "
+        "and daterange(m.inicio, m.fim, '[]') @> p.data_apresentacao)").fetchone()[0]
+    assert divergentes == 0
+    por_estado = dict(banco.execute("select rotulo_verificado, count(*) from proposicao_autoria group by 1").fetchall())
+    assert por_estado[True] > 0 and por_estado[False] > 0       # os tres estados existem de verdade
+    assert por_estado[None] == banco.execute("select count(*) from proposicao_autoria where pessoa_id is null").fetchone()[0]
+
+
+def test_autoria_sem_mandato_na_data_e_aceita_e_marcada_nao_verificada(banco, base_proposicoes):
+    """Item 9: a AUSENCIA de pos-condicao de mandato na autoria e deliberada, e o teste a defende.
+
+    A fixture tem Deputado(a) sem mandato carregado na data (Medeiros e Souza): a carga os aceitou e os marcou. Quem
+    acrescentar a guarda por analogia com a presenca quebra este teste, e quebraria a carga real (396 de 139397 em 2025).
+    """
+    sem_mandato = banco.execute(
+        "select count(*) from proposicao_autoria a join proposicao p on p.id = a.proposicao_id where a.codigo_tipo_autor = '10000' "
+        "and not exists (select 1 from mandato m where m.pessoa_id = a.pessoa_id and m.cargo = 'deputado_federal' "
+        "and p.data_apresentacao between m.inicio and coalesce(m.fim, '9999-12-31'))").fetchone()[0]
+    assert sem_mandato > 0
+    assert banco.execute("select count(*) from proposicao_autoria where codigo_tipo_autor = '10000' and not rotulo_verificado"
+                         ).fetchone()[0] == sem_mandato
+
+
+def test_autores_sem_proposicoes_carregadas_levanta_dizendo_qual_carga_vem_antes(banco, base_deputados):
+    """Ruling 105."""
+    cid = _gravar(banco, camara.recurso_autores(2025), _csv("camara_autores_amostra.csv"))
+    with pytest.raises(ValueError, match=r"nada foi gravado e 64 autoria.s. .*carregar_proposicoes"):
+        load.carregar_autores(banco, cid)
+    assert banco.execute("select count(*) from proposicao_autoria").fetchone()[0] == 0
+    assert _descartados(banco, cid) is None
+
+
+def test_temas_sem_proposicoes_carregadas_levanta(banco, base_deputados):
+    cid = _gravar(banco, camara.recurso_temas(2025), _csv("camara_temas_amostra.csv"))
+    with pytest.raises(ValueError, match=r"nada foi gravado e 14 tema.s. .*carregar_proposicoes"):
+        load.carregar_temas(banco, cid)
+
+
+def test_arquivo_vazio_de_autores_nao_levanta(banco, base_deputados):
+    """So vira erro o que tem a assinatura (zero gravadas COM descarte por pai ausente); arquivo vazio nao tem."""
+    vazio = _csv("camara_autores_amostra.csv").head(0)
+    assert load.carregar_autores(banco, _gravar(banco, camara.recurso_autores(2025), vazio)) == 0
 
 
 def test_ano_zero_da_fonte_vira_nulo(banco, base_proposicoes):

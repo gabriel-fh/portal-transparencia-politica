@@ -956,7 +956,9 @@ def carregar_eventos(conn, coleta_id: int) -> int:
 
     `deliberativo` sai do tipo do evento por `camara.TIPOS_DE_EVENTO`, que e fechada: tipo novo da fonte
     falha alto, nomeado, em vez de virar "nao deliberativo" em silencio. Evento cancelado e gravado (e a
-    coluna `cancelado` o marca); a view de presenca o ignora.
+    coluna `cancelado` o marca); a view de presenca o ignora. O LOCAL (`localCamara.*`, `localExterno`) tambem e
+    gravado: a view do Plenario filtra por ele, e a premissa "Sessao Deliberativa e no Plenario" (4105 de 4105 em
+    2001 a 2026) tem de ser conferivel no banco.
     """
     caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r.startswith("eventos_"),
                                  "um arquivo de eventos da Camara")
@@ -967,6 +969,11 @@ def carregar_eventos(conn, coleta_id: int) -> int:
         tipo=_vazio_para_nulo("descricaoTipo"),
         situacao=_vazio_para_nulo("situacao"),
         descricao=_vazio_para_nulo("descricao"),
+        local_nome=_vazio_para_nulo("localCamara.nome"),
+        local_predio=_vazio_para_nulo("localCamara.predio"),
+        local_sala=_vazio_para_nulo("localCamara.sala"),
+        local_andar=_vazio_para_nulo("localCamara.andar"),
+        local_externo=_vazio_para_nulo("localExterno"),
     )
     if (df["id_externo"].null_count() or df["data_hora"].null_count() or df["tipo"].null_count()
             or df["situacao"].null_count()):
@@ -976,17 +983,23 @@ def carregar_eventos(conn, coleta_id: int) -> int:
         data=pl.col("data_hora").dt.date(),
         deliberativo=pl.col("tipo").replace_strict(camara.TIPOS_DE_EVENTO, return_dtype=pl.Boolean),
     )
+    colunas = ("id_externo", "data", "data_hora", "tipo", "situacao", "descricao", "deliberativo", "local_nome",
+               "local_predio", "local_sala", "local_andar", "local_externo")
     with conn.transaction():
         _stage_e_copia(conn, "stage_evento", "id_externo text, data date, data_hora timestamp, tipo text, "
-                       "situacao text, descricao text, deliberativo boolean",
-                       df.select("id_externo", "data", "data_hora", "tipo", "situacao", "descricao",
-                                 "deliberativo").iter_rows())
+                       "situacao text, descricao text, deliberativo boolean, local_nome text, local_predio text, "
+                       "local_sala text, local_andar text, local_externo text", df.select(*colunas).iter_rows())
         gravadas = conn.execute(
-            "insert into evento (casa, id_externo, data, data_hora, tipo, situacao, descricao, deliberativo, coleta_id) "
-            "select 'camara', id_externo, data, data_hora, tipo, situacao, descricao, deliberativo, %s from stage_evento "
+            "insert into evento (casa, id_externo, data, data_hora, tipo, situacao, descricao, deliberativo, "
+            "local_nome, local_predio, local_sala, local_andar, local_externo, coleta_id) "
+            "select 'camara', id_externo, data, data_hora, tipo, situacao, descricao, deliberativo, local_nome, "
+            "local_predio, local_sala, local_andar, local_externo, %s from stage_evento "
             "on conflict (casa, id_externo) do update set data = excluded.data, data_hora = excluded.data_hora, "
             "tipo = excluded.tipo, situacao = excluded.situacao, descricao = excluded.descricao, "
-            "deliberativo = excluded.deliberativo, coleta_id = excluded.coleta_id",
+            "deliberativo = excluded.deliberativo, local_nome = excluded.local_nome, "
+            "local_predio = excluded.local_predio, local_sala = excluded.local_sala, "
+            "local_andar = excluded.local_andar, local_externo = excluded.local_externo, "
+            "coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_evento")
@@ -994,29 +1007,38 @@ def carregar_eventos(conn, coleta_id: int) -> int:
     return gravadas
 
 
-# A pessoa tem mandato de deputado federal na data do evento. Constante pelo mesmo motivo de
-# `LIBERAR_LIGACAO_REBAIXADA`: o teste da pos-condicao a desarma para provar que a pos-condicao pega o
-# que o filtro deixou passar.
-PRESENCA_COM_MANDATO = (
-    "exists (select 1 from mandato m where m.pessoa_id = s.pessoa_id and m.cargo = 'deputado_federal' "
-    "and e.data between m.inicio and coalesce(m.fim, '9999-12-31'))")
+def _mandato_de_deputado_na_data(pessoa: str | None, data: str) -> str:
+    """Predicado SQL: existe mandato de deputado federal (da `pessoa`, se dada) cobrindo `data`.
+
+    UMA definicao para o filtro do insert e para a checagem de legislatura carregada (eram duas copias, e enfraquecer
+    uma deixava a outra estrita). A pos-condicao NAO usa esta funcao: ela tem o proprio predicado.
+    """
+    condicao = f"m.cargo = 'deputado_federal' and {data} between m.inicio and coalesce(m.fim, '9999-12-31')"
+    if pessoa is not None:
+        condicao = f"m.pessoa_id = {pessoa} and " + condicao
+    return f"exists (select 1 from mandato m where {condicao})"
+
+
+# Constante pelo mesmo motivo de `LIBERAR_LIGACAO_REBAIXADA`: o teste da pos-condicao a desarma para provar que a
+# pos-condicao pega o que o filtro deixou passar.
+PRESENCA_COM_MANDATO = _mandato_de_deputado_na_data("s.pessoa_id", "e.data")
 
 # Eventos da carga em data que NENHUMA legislatura carregada cobre: sem mandato carregado para aquela data,
 # "pessoa sem mandato" nao diz se e convidado ou se falta a legislatura, e descartar apagaria deputado de verdade.
-EVENTOS_SEM_LEGISLATURA_CARREGADA = """
-select distinct e.id_externo, e.data from evento e
-where e.id in (select evento_id from stage_presenca)
-  and not exists (select 1 from mandato m where m.cargo = 'deputado_federal'
-                  and e.data between m.inicio and coalesce(m.fim, '9999-12-31'))
-order by 2, 1
-"""
+EVENTOS_SEM_LEGISLATURA_CARREGADA = (
+    "select distinct e.id_externo, e.data from evento e "
+    "where e.id in (select evento_id from stage_presenca) and not " + _mandato_de_deputado_na_data(None, "e.data")
+    + " order by 2, 1")
 
+# O predicado da pos-condicao e PROPRIO, escrito de outro jeito (intervalo de datas) e sem compartilhar texto com o
+# filtro: se o filtro for enfraquecido (tirar o cargo ou a data), a pos-condicao continua exigindo os dois.
 PRESENCA_GRAVADA_SEM_MANDATO = """
 select e.id_externo, p.id, e.data
 from stage_presenca s
 join presenca pr on pr.evento_id = s.evento_id and pr.pessoa_id = s.pessoa_id
 join evento e on e.id = s.evento_id join pessoa p on p.id = s.pessoa_id
-where not (""" + PRESENCA_COM_MANDATO + """)
+where not exists (select 1 from mandato m where m.pessoa_id = pr.pessoa_id and m.cargo = 'deputado_federal'
+                  and daterange(m.inicio, m.fim, '[]') @> e.data)
 order by 3, 1, 2
 """
 
@@ -1025,9 +1047,19 @@ def _exigir_presenca_com_mandato(conn) -> None:
     """Pos-condicao, DENTRO da transacao, sobre as linhas que ESTA transacao tocou (as de `stage_presenca`).
 
     Toda presenca gravada tem de ter, na data do evento, mandato de deputado federal. O filtro do insert ja
-    deveria garanti-lo; esta confere o ESTADO GRAVADO, por outra consulta, e levanta nomeando as linhas se o
-    filtro mudar, divergir ou for removido. Nao levanta por presenca sem mandato na origem: isso e esperado
-    (ex-deputado convidado, 16 linhas de 110046 em 2025) e e descartado e contado, nao gravado.
+    deveria garanti-lo; esta confere o ESTADO GRAVADO, por outra consulta com predicado proprio, e levanta nomeando
+    as linhas. Nao levanta por presenca sem mandato na origem: isso e esperado (ex-deputado convidado, 16 linhas
+    de 110046 em 2025) e e descartado e contado, nao gravado.
+
+    O QUE ELA NAO PEGA, dito aqui para ninguem supor mais:
+    - presenca gravada na PESSOA ERRADA que tem mandato de deputado na mesma data (a identidade grudou o
+      `idDeputado` em outro parlamentar da mesma legislatura). Nao ha UF no arquivo de presenca, entao nem a
+      troca entre estados, que a pos-condicao do voto pega, e pega aqui. O buraco e MAIOR que o do voto;
+    - a data do evento: ela vem de `evento.data`, e a unica conferencia contra evento errado e a de
+      `dataHoraInicio` do arquivo de presenca contra `evento.data_hora`, feita antes do insert (1132 de 1132 e 110044
+      de 110044 em 2025 concordam; 0 divergentes em 2003 a 2026 nos anos medidos);
+    - presenca sem mandato por mandato NAO CARREGADO: isso falha antes, em `EVENTOS_SEM_LEGISLATURA_CARREGADA`, mas
+      so quando NENHUMA legislatura cobre a data. Com a legislatura carregada e a pessoa fora dela, e descartada.
     """
     orfas = conn.execute(PRESENCA_GRAVADA_SEM_MANDATO).fetchall()
     if orfas:
@@ -1042,15 +1074,19 @@ def carregar_presenca(conn, coleta_id: int) -> int:
     O arquivo lista SO os presentes. Duas coisas ficam de fora e entram em `coleta.descartados`, com o motivo no
     log: presenca em evento que `eventos` do ano nao traz (2 linhas em 2025, 37 em 2023: o evento nao existe em
     nenhum ano, e sem o tipo nao se sabe se e deliberativo), e presenca de pessoa sem mandato de deputado na
-    data (ex-deputado convidado). Falha alto, antes de gravar: deputado sem pessoa carregada, e evento em data
-    que nenhuma legislatura carregada cobre (a legislatura faltando faria o descarte apagar deputado de verdade).
-    O evento tem de estar carregado (`carregar_eventos`).
+    data (ex-deputado convidado). Falha alto, antes de gravar: deputado sem pessoa carregada; `dataHoraInicio` da
+    presenca diferente da do evento (o unico cruzamento que a fonte oferece contra evento ou data errados); evento
+    em data que nenhuma legislatura carregada cobre; e NENHUM evento encontrado com presenca descartada por evento ausente, que
+    e a assinatura de carga na ordem errada (orfa real nunca produz zero gravadas). O evento tem de estar carregado
+    (`carregar_eventos`).
     """
     caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r.startswith("presenca_"),
                                  "um arquivo de presenca da Camara")
-    df = pl.read_parquet(caminho).select(id_evento=_vazio_para_nulo("idEvento"), deputado=_vazio_para_nulo("idDeputado"))
-    if df["id_evento"].null_count() or df["deputado"].null_count():
-        raise ValueError("presenca sem idEvento ou sem idDeputado")
+    df = pl.read_parquet(caminho).select(
+        id_evento=_vazio_para_nulo("idEvento"), deputado=_vazio_para_nulo("idDeputado"),
+        data_hora=_vazio_para_nulo("dataHoraInicio").str.to_datetime(FORMATO_DATA_HORA))
+    if df["id_evento"].null_count() or df["deputado"].null_count() or df["data_hora"].null_count():
+        raise ValueError("presenca sem idEvento, idDeputado ou dataHoraInicio")
     achados = dict(conn.execute("select id_externo, id from evento where casa = 'camara' and id_externo = any(%s)",
                                 (df["id_evento"].unique().to_list(),)).fetchall())
     sem_evento = df.filter(~pl.col("id_evento").is_in(list(achados)))
@@ -1059,11 +1095,21 @@ def carregar_presenca(conn, coleta_id: int) -> int:
                        sem_evento.height, sem_evento["id_evento"].n_unique(),
                        ", ".join(sorted(sem_evento["id_evento"].unique())[:10]))
     df = df.filter(pl.col("id_evento").is_in(list(achados)))
+    if not df.height and sem_evento.height:
+        raise ValueError(f"nada foi gravado e {sem_evento.height} presenca(s) foram descartadas por evento nao carregado: "
+                         f"carregue os eventos do ano (carregar_eventos) antes da presenca")
     pessoas = _pessoas_por_sistema(conn, "camara", df["deputado"].unique().to_list(), "presenca de deputado")
 
     with conn.transaction():
-        _stage_e_copia(conn, "stage_presenca", "evento_id bigint, pessoa_id bigint",
-                       ((achados[e], pessoas[d]) for e, d in df.iter_rows()))
+        _stage_e_copia(conn, "stage_presenca", "evento_id bigint, pessoa_id bigint, data_hora timestamp",
+                       ((achados[e], pessoas[d], h) for e, d, h in df.select("id_evento", "deputado", "data_hora").iter_rows()))
+        divergentes = conn.execute(
+            "select e.id_externo, e.data_hora, s.data_hora from stage_presenca s join evento e on e.id = s.evento_id "
+            "where e.data_hora <> s.data_hora order by 1").fetchall()
+        if divergentes:
+            raise ValueError(
+                f"{len(divergentes)} presenca(s) com dataHoraInicio diferente da do evento (evento, do evento, da presenca): "
+                + "; ".join(f"{e} {a} {b}" for e, a, b in divergentes[:10]))
         sem_legislatura = conn.execute(EVENTOS_SEM_LEGISLATURA_CARREGADA).fetchall()
         if sem_legislatura:
             raise ValueError(
@@ -1125,6 +1171,17 @@ def _proposicoes_por_casa(conn, ids: list[str]) -> dict[str, int]:
                              (ids,)).fetchall())
 
 
+def _exigir_pai_carregado(gravaveis: int, orfas: int, o_que: str, carga_antes: str) -> None:
+    """Ruling 105: nada gravado e descarte por pai ausente e a assinatura exata de carga na ordem errada.
+
+    Orfa real nunca produz zero linhas gravadas (56 autorias orfas em 154579, 0,036%, em 2025), entao nao ha limiar:
+    abaixo de "zero gravadas" conta e segue; em zero, levanta dizendo qual carga vem antes.
+    """
+    if not gravaveis and orfas:
+        raise ValueError(f"nada foi gravado e {orfas} {o_que} foram descartadas por proposicao nao carregada: "
+                         f"carregue as proposicoes do ano ({carga_antes}) antes")
+
+
 def carregar_autores(conn, coleta_id: int) -> int:
     """Upsert da autoria de proposicoes de um ano da Camara, chave (proposicao_id, ordem). Devolve as gravadas.
 
@@ -1135,8 +1192,18 @@ def carregar_autores(conn, coleta_id: int) -> int:
 
     Entram em `coleta.descartados`, com o motivo no log: autoria de proposicao que o arquivo de proposicoes
     nao traz (56 de 154579 linhas em 2025, quase todas PROC) e a segunda linha da MESMA pessoa na mesma
-    proposicao (a fonte a lista como Senador(a) e como Deputado(a): 54 grupos em 2025), que fica com a de
-    menor ordem de assinatura. A proposicao tem de estar carregada (`carregar_proposicoes`).
+    proposicao (a fonte a lista como Senador(a) e como Deputado(a): 54 grupos em 2025). Quando todas as linhas
+    sao de proposicao ausente, levanta (ordem de carga errada).
+
+    QUAL DAS DUAS LINHAS FICA (Ruling 104): a que tem `rotulo_verificado`, isto e, cujo tipo (Deputado(a) ou
+    Senador(a)) casa com mandato da pessoa na data de apresentacao; se nenhuma verifica, a de menor `ordem`, com
+    `rotulo_verificado` falso. A posicao sozinha escolhia o rotulo certo so por sorte da ordem.
+
+    NAO HA pos-condicao de mandato na autoria, DE PROPOSITO: 396 de 139397 autorias de 2025 sao de pessoa sem
+    mandato de deputado na data de apresentacao (senador ex-deputado que a fonte rotula "Deputado(a)" com o id antigo).
+    A pessoa esta certa, o cargo no momento nao; a guarda levantaria em dado real. Nao acrescente por analogia com a
+    presenca: o teste `test_autoria_sem_mandato_na_data_e_aceita_e_marcada_nao_verificada` falha se alguem o fizer.
+    A proposicao tem de estar carregada (`carregar_proposicoes`).
     """
     caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r.startswith("autores_"),
                                  "um arquivo de autores de proposicoes da Camara")
@@ -1169,31 +1236,44 @@ def carregar_autores(conn, coleta_id: int) -> int:
         logger.warning("%d autoria(s) de %d proposicao(oes) que o arquivo de proposicoes nao traz, descartada(s): %s",
                        orfas.height, orfas["id_proposicao"].n_unique(), ", ".join(sorted(orfas["id_proposicao"].unique())[:10]))
     df = df.filter(pl.col("id_proposicao").is_in(list(proposicoes)))
+    _exigir_pai_carregado(df.height, orfas.height, "autoria(s)", "carregar_proposicoes")
     pessoas = _pessoas_por_sistema(conn, "camara", df.filter(pl.col("deputado").is_not_null())["deputado"].unique().to_list(),
                                    "autoria de deputado")
-    # a mesma pessoa na mesma proposicao: fica a linha de menor ordem
-    df = df.sort("ordem")
-    primeira = pl.struct("id_proposicao", "deputado").is_first_distinct()
-    repetidas = df.filter(pl.col("deputado").is_not_null() & ~primeira).height
-    if repetidas:
-        logger.warning("%d autoria(s) repetida(s) da mesma pessoa na mesma proposicao, consolidada(s)", repetidas)
-    df = df.filter(pl.col("deputado").is_null() | primeira)
 
     with conn.transaction():
         _stage_e_copia(
             conn, "stage_autoria",
             "proposicao_id bigint, ordem int, pessoa_id bigint, codigo_tipo text, tipo text, nome text, partido text, "
-            "uf text, proponente boolean",
+            "uf text, proponente boolean, verificado boolean",
             ((proposicoes[r["id_proposicao"]], r["ordem"], pessoas.get(r["deputado"]), r["codigo_tipo"], r["tipo"],
-              r["nome"], r["partido"], r["uf"], r["proponente"]) for r in df.iter_rows(named=True)))
+              r["nome"], r["partido"], r["uf"], r["proponente"], None) for r in df.iter_rows(named=True)))
+        # o rotulo (Deputado(a) / Senador(a)) casa com mandato da pessoa na data de apresentacao?
+        conn.execute(
+            "update stage_autoria s set verificado = exists ("
+            "select 1 from proposicao p join mandato m on m.pessoa_id = s.pessoa_id where p.id = s.proposicao_id "
+            "and m.cargo = case s.codigo_tipo when '10000' then 'deputado_federal' when '20000' then 'senador' end "
+            "and p.data_apresentacao between m.inicio and coalesce(m.fim, '9999-12-31')) where s.pessoa_id is not null")
+        # a mesma pessoa na mesma proposicao: fica a de rotulo verificado, depois a de menor ordem
+        repetidas = conn.execute(
+            "delete from stage_autoria where ctid in (select ctid from (select ctid, row_number() over ("
+            "partition by proposicao_id, pessoa_id order by coalesce(verificado, false) desc, ordem) as r "
+            "from stage_autoria where pessoa_id is not null) x where r > 1)").rowcount
+        if repetidas:
+            logger.warning("%d autoria(s) repetida(s) da mesma pessoa na mesma proposicao, consolidada(s)", repetidas)
+        # Recarga em que a escolha mudou (o mandato que verifica o rotulo foi carregado depois): a linha gravada antes,
+        # da MESMA pessoa na MESMA proposicao com outra ordem, e substituida, senao o indice unico por pessoa a recusaria.
+        conn.execute(
+            "delete from proposicao_autoria a using stage_autoria s where a.proposicao_id = s.proposicao_id "
+            "and a.pessoa_id = s.pessoa_id and a.ordem <> s.ordem")
         gravadas = conn.execute(
             "insert into proposicao_autoria (proposicao_id, ordem, pessoa_id, codigo_tipo_autor, tipo_autor, nome_autor, "
-            "partido, uf, proponente, coleta_id) select proposicao_id, ordem, pessoa_id, codigo_tipo, tipo, nome, "
-            "partido, uf, proponente, %s from stage_autoria "
+            "partido, uf, proponente, rotulo_verificado, coleta_id) select proposicao_id, ordem, pessoa_id, codigo_tipo, "
+            "tipo, nome, partido, uf, proponente, verificado, %s from stage_autoria "
             "on conflict (proposicao_id, ordem) do update set pessoa_id = excluded.pessoa_id, "
             "codigo_tipo_autor = excluded.codigo_tipo_autor, tipo_autor = excluded.tipo_autor, "
             "nome_autor = excluded.nome_autor, partido = excluded.partido, uf = excluded.uf, "
-            "proponente = excluded.proponente, coleta_id = excluded.coleta_id",
+            "proponente = excluded.proponente, rotulo_verificado = excluded.rotulo_verificado, "
+            "coleta_id = excluded.coleta_id",
             (coleta_id,),
         ).rowcount
         conn.execute("drop table stage_autoria")
@@ -1202,10 +1282,11 @@ def carregar_autores(conn, coleta_id: int) -> int:
 
 
 def carregar_temas(conn, coleta_id: int) -> int:
-    """Upsert dos temas de proposicoes de um ano da Camara, chave (proposicao_id, codigo_tema, relevancia). Devolve as gravadas.
+    """Upsert dos temas de proposicoes de um ano da Camara, chave (proposicao_id, codigo_tema, relevancia).
 
     A proposicao vem do fim de `uriProposicao`. Tema de proposicao que o arquivo de proposicoes nao traz e
-    descartado e contado em `coleta.descartados`. A proposicao tem de estar carregada (`carregar_proposicoes`).
+    descartado e contado em `coleta.descartados`; se todos forem assim, levanta (ordem de carga errada). A proposicao
+    tem de estar carregada (`carregar_proposicoes`).
     """
     caminho = _caminho_da_coleta(conn, coleta_id, FONTE, lambda r: r.startswith("temas_"),
                                  "um arquivo de temas de proposicoes da Camara")
@@ -1223,6 +1304,7 @@ def carregar_temas(conn, coleta_id: int) -> int:
     if orfas.height:
         logger.warning("%d tema(s) de proposicao que o arquivo de proposicoes nao traz, descartado(s)", orfas.height)
     df = df.filter(pl.col("id_proposicao").is_in(list(proposicoes)))
+    _exigir_pai_carregado(df.height, orfas.height, "tema(s)", "carregar_proposicoes")
     with conn.transaction():
         _stage_e_copia(conn, "stage_tema", "proposicao_id bigint, codigo int, tema text, relevancia int",
                        ((proposicoes[i], c, t, r) for i, c, t, r in df.iter_rows()))
