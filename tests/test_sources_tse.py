@@ -56,6 +56,57 @@ def test_parse_ignora_o_csv_agregado_brasil(zip_amostra):
     assert df.height == 400
 
 
+# --- os dois bloqueadores do backfill pre-2010, registrados desde a Tarefa 6 (Tarefa 11) ---
+
+def test_zip_com_so_o_agregado_brasil_e_corpo_completo_e_nao_levanta(zip_amostra):
+    """Bloqueador 2: ano cujo zip traz SO o agregado levantava "sem csv" num corpo completo.
+
+    O agregado e a uniao exata dos CSV por UF, entao ele serve de ALTERNATIVA, nunca de adicional:
+    somar os dois contaria cada candidatura duas vezes (foi assim que 21017 viraram 42034). Com os
+    dois presentes vale o por UF, que e o outro teste; aqui so o agregado existe.
+    """
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        pdf = {n: z.read(n) for n in z.namelist() if not n.lower().endswith(".csv")}
+        so_agregado = dict(pdf)
+        so_agregado["consulta_cand_2026_BRASIL.csv"] = z.read("consulta_cand_2026_SP.csv")
+    df = tse.parse_candidatos(_zip_com(so_agregado))
+    assert df.height == 200                      # as 200 linhas de SP, lidas pelo agregado
+    assert "CPF_HASH" in df.columns              # e passou por proteger_cpf
+
+
+def test_zip_sem_nenhum_csv_continua_levantando(zip_amostra):
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        pdf = {n: z.read(n) for n in z.namelist() if not n.lower().endswith(".csv")}
+    assert pdf, "a amostra precisa ter o leiame.pdf para este teste medir algo"
+    with pytest.raises(ValueError, match="sem nenhum csv"):
+        tse.parse_candidatos(_zip_com(pdf))
+
+
+def test_corpo_sem_a_coluna_de_cpf_diz_qual_coluna_falta(zip_amostra):
+    """Bloqueador 1: sem esta conferencia o corpo morria no `ColumnNotFoundError` do polars.
+
+    O erro do polars nao diz qual arquivo era nem qual coluna o arquivo devia ter, e morria ANTES de
+    `validar_candidatos` poder dar a mensagem do corpo errado. A coluna NAO e sintetizada como nula
+    de proposito: `CPF_HASH` esta em `COLUNAS_ESPERADAS`, entao uma coluna fabricada aqui faria
+    `validar_candidatos` aprovar como 'ok' um corpo em que a coluna que liga o parlamentar ao TSE
+    nem existe.
+    """
+    with zipfile.ZipFile(io.BytesIO(zip_amostra)) as z:
+        membros = {n: z.read(n) for n in z.namelist()}
+    sem_cpf = {}
+    for nome, conteudo in membros.items():
+        if not nome.lower().endswith(".csv"):
+            sem_cpf[nome] = conteudo
+            continue
+        quadro = pl.read_csv(conteudo, separator=";", encoding="latin-1", infer_schema_length=0,
+                             truncate_ragged_lines=True).drop("NR_CPF_CANDIDATO")
+        buf = io.BytesIO()
+        quadro.write_csv(buf, separator=";")
+        sem_cpf[nome] = buf.getvalue().decode("utf-8").encode("latin-1")
+    with pytest.raises(ValueError, match="NR_CPF_CANDIDATO"):
+        tse.parse_candidatos(_zip_com(sem_cpf))
+
+
 def test_latin1_decodifica_cedilha(zip_amostra):
     df = tse.parse_candidatos(zip_amostra)
     assert df.filter(pl.col("NM_CANDIDATO").str.contains("Ç")).height > 0

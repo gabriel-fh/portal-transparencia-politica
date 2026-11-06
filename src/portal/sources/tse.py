@@ -94,22 +94,50 @@ def proteger_cpf(df: pl.DataFrame, pepper: str | None = None) -> pl.DataFrame:
     ).drop("NR_CPF_CANDIDATO")
 
 
+COLUNA_CPF = "NR_CPF_CANDIDATO"
+
+
+def _ler_csv(z: zipfile.ZipFile, nome: str) -> pl.DataFrame:
+    return pl.read_csv(
+        z.read(nome), separator=";", encoding="latin-1", infer_schema_length=0,
+        # medido: o TSE publica linhas com mais campos que o cabecalho
+        truncate_ragged_lines=True,
+    )
+
+
 def parse_candidatos(zip_bytes: bytes) -> pl.DataFrame:
-    """Concatena os CSV por UF do zip (ignora PDF e o agregado BRASIL), tudo como texto."""
-    quadros = []
+    """Concatena os CSV por UF do zip (ignora o PDF), tudo como texto.
+
+    O agregado `consulta_cand_{ano}_BRASIL.csv` e a uniao EXATA dos CSV por UF, entao ele e usado
+    SO como alternativa, nunca junto: ler os dois contaria cada candidatura duas vezes (foi assim
+    que 21017 candidaturas de 2026 foram afirmadas como 42034). Zip que traga so o agregado e corpo
+    completo e passa pelo agregado; zip sem nenhum csv levanta.
+
+    A conferencia da coluna de CPF mora AQUI, e nao em `proteger_cpf`, porque e aqui que ela tem
+    como falar do corpo: sem ela, um corpo sem `NR_CPF_CANDIDATO` morria com o `ColumnNotFoundError`
+    do polars, que nao diz qual arquivo era nem qual coluna o arquivo devia ter, e morria ANTES de
+    `validar_candidatos` poder dar a mensagem do corpo errado. Nao sintetizar a coluna como nula e
+    deliberado: `CPF_HASH` esta em `COLUNAS_ESPERADAS`, entao uma coluna nula fabricada aqui faria
+    `validar_candidatos` aprovar como 'ok' um corpo em que a coluna que liga o parlamentar ao TSE nem
+    existe. CPF ausente por SUPRESSAO da fonte e outra coisa, e continua sendo nulo linha por linha
+    (medido: 2024 suprime 100% das 463914 linhas e 1994 nao tem nenhum CPF de 11 digitos nas 12035).
+    """
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
-        for nome in sorted(z.namelist()):
-            minusculo = nome.lower()
-            if not minusculo.endswith(".csv") or minusculo.endswith("_brasil.csv"):
-                continue
-            quadros.append(pl.read_csv(
-                z.read(nome), separator=";", encoding="latin-1", infer_schema_length=0,
-                # medido: o TSE publica linhas com mais campos que o cabecalho
-                truncate_ragged_lines=True,
-            ))
-    if not quadros:
-        raise ValueError("zip do TSE sem nenhum csv por UF")
-    return proteger_cpf(pl.concat(quadros))
+        csvs = [n for n in sorted(z.namelist()) if n.lower().endswith(".csv")]
+        por_uf = [n for n in csvs if not n.lower().endswith("_brasil.csv")]
+        usados = por_uf or csvs
+        if not usados:
+            raise ValueError("zip do TSE sem nenhum csv")
+        quadros = [_ler_csv(z, nome) for nome in usados]
+    # concatenacao VERTICAL estrita, de proposito: dois csv do mesmo ano com layout diferente tem de
+    # levantar, e nao virar coluna nula por alinhamento diagonal. O layout muda entre ANOS (50 colunas
+    # em 1994, 63 em 1998, 64 em 2006, medido), nunca entre UF do mesmo ano.
+    df = pl.concat(quadros)
+    if COLUNA_CPF not in df.columns:
+        raise ValueError(
+            f"corpo nao e o arquivo de candidatos do TSE: falta a coluna {COLUNA_CPF} nos "
+            f"{len(usados)} csv lidos ({usados[0]}...)")
+    return proteger_cpf(df)
 
 
 def validar_candidatos(df: pl.DataFrame, ano: int, *, minimo_linhas: int | None = None) -> str:

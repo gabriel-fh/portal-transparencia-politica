@@ -1,0 +1,316 @@
+"""Linha de comando do portal: as portas que faltavam.
+
+Dez tarefas construiram coletor, carregador, resolucao de identidade e fusao, e NADA em `src/` os
+chamava (Ruling 108). Consequencia medida: tudo que ficou "nao medido" nas dez tarefas ficou porque
+nao havia como rodar. Este arquivo e o entrypoint, e os cinco comandos sao as cinco portas:
+
+    migrate     aplica as migracoes pendentes (sem ele nenhum outro comando roda em banco novo)
+    collect     coleta a base (cadastro das casas, legislaturas, blocos) ou um ano da Camara
+    load        transforma o bruto em nucleo, na ordem das dependencias. NAO toca a rede
+    backfill    coleta as eras do TSE, retomavel, e carrega
+    identity    resolve identidade, diagnostica e repara a invariante, e funde pessoas
+    freshness   o que o portal sabe e o que ele NAO sabe, com numero, por fonte
+
+`freshness` e o comando que responde a pergunta que o projeto nao sabia responder, e os outros
+quatro existem para que haja o que ele leia.
+
+Codigo de saida: 0 sucesso, 1 a rodada terminou com fonte caindo ou banco inconsistente, 2 uso
+errado. Fonte fora do ar NAO e codigo 2 nem excecao: e 1 com o numero na tela, que e a restricao
+central do backfill.
+"""
+import argparse
+import sys
+from collections.abc import Callable
+
+import psycopg
+
+from portal import db
+from portal.pipeline import backfill
+
+COMANDOS = ("migrate", "collect", "load", "backfill", "identity", "freshness")
+
+
+def _tabela(cabecalho: list[str], linhas: list[list[str]]) -> str:
+    """Tabela de largura fixa, sem dependencia: a saida e para terminal, nao para parser."""
+    larguras = [max(len(cabecalho[i]), *(len(linha[i]) for linha in linhas)) if linhas
+                else len(cabecalho[i]) for i in range(len(cabecalho))]
+    def formatar(celulas):
+        return "  ".join(c.ljust(larguras[i]) for i, c in enumerate(celulas)).rstrip()
+    return "\n".join([formatar(cabecalho), formatar(["-" * w for w in larguras])]
+                     + [formatar(linha) for linha in linhas])
+
+
+def _instante(valor) -> str:
+    return "nunca" if valor is None else valor.strftime("%Y-%m-%d %H:%M")
+
+
+def _caindo(ultima_ok, ultimo_erro) -> bool:
+    """A fonte esta caindo AGORA: tem erro, e nenhum sucesso posterior a ele.
+
+    Nao e "tem erro": `ultimo_erro` nao e limpo por sucesso, de proposito (a instabilidade medida das
+    fontes tem de ficar visivel). O que distingue "caiu um dia" de "esta caindo" e a comparacao.
+    """
+    if ultimo_erro is None:
+        return False
+    return ultima_ok is None or ultimo_erro > ultima_ok
+
+
+def comando_freshness(conn, args) -> int:
+    """O que o portal sabe e o que ele nao sabe, com numero, por fonte."""
+    linhas = db.freshness(conn)
+    if not linhas:
+        print("nenhuma fonte coletada: o portal nao sabe nada ainda")
+        print("rode `collect` e `backfill` antes; `freshness` le o que eles gravaram")
+        return 1 if args.exigir_tudo_ok else 0
+    corpo = []
+    caindo = []
+    for fonte, ultima_ok, ultimo_erro, msg, recursos, ok, parcial, erro, registros in linhas:
+        if _caindo(ultima_ok, ultimo_erro):
+            caindo.append(fonte)
+        corpo.append([fonte, _instante(ultima_ok), _instante(ultimo_erro), str(recursos),
+                      str(ok), str(parcial), str(erro), f"{registros:,}".replace(",", "."),
+                      (msg or "")[:60]])
+    print(_tabela(["fonte", "ultima copia valida", "ultimo erro", "recursos", "ok", "parcial",
+                   "erro", "registros", "motivo do ultimo erro"], corpo))
+    print()
+    print(f"{len(linhas)} fonte(s). `recursos` conta recursos distintos, nao linhas de coleta; "
+          f"`registros` soma as linhas que chegaram.")
+    if caindo:
+        # "velho" se le em `ultima copia valida`; "caindo agora" e `ultimo erro` depois dela
+        print(f"CAINDO AGORA ({len(caindo)}): {', '.join(caindo)}. O erro NAO e limpo por sucesso "
+              f"posterior: estas sao as fontes cujo ultimo erro e mais novo que a ultima copia valida.")
+    else:
+        print("nenhuma fonte caindo agora.")
+    sem_copia = [linha[0] for linha in linhas if linha[1] is None]
+    if sem_copia:
+        print(f"O QUE O PORTAL NAO SABE ({len(sem_copia)}): {', '.join(sem_copia)} nunca produziram "
+              f"copia valida.")
+    return 1 if (args.exigir_tudo_ok and (caindo or sem_copia)) else 0
+
+
+def _imprimir_resumo_de_coleta(resumo: backfill.Resumo) -> int:
+    print(f"eras percorridas: {len(resumo.eras_concluidas)} {resumo.eras_concluidas}")
+    print(f"eras completas (nenhuma unidade caiu): {len(resumo.eras_completas)} {resumo.eras_completas}")
+    if resumo.eras_sem_unidade:
+        print(f"eras sem unidade nenhuma (a fonte nao publica o ano): {resumo.eras_sem_unidade}")
+    print(f"unidades: {resumo.unidades_ok} com copia valida, {resumo.unidades_com_erro} com erro, "
+          f"{resumo.etapas_saltadas} etapa(s) saltada(s) por ja estarem concluidas")
+    for falha in resumo.falhas:
+        print(f"  ERRO  {falha}")
+    return 1 if resumo.unidades_com_erro else 0
+
+
+def comando_collect(conn, args) -> int:
+    """Coleta a base (padrao), os anuais da Camara de anos dados, ou os dependentes da carga."""
+    with backfill.Clientes() as clientes:
+        if args.dependentes:
+            # ciclo coletar -> carregar -> COLETAR: os nomes destes recursos saem do banco
+            etapas = backfill.unidades_dependentes(conn)
+            if not etapas:
+                print("nenhum parlamentar do Senado carregado ainda: rode `collect`, `load` e so "
+                      "entao `collect --dependentes`")
+                return 1
+            resumo = backfill.executar(conn, clientes, eras=[backfill.ERA_DA_BASE],
+                                       unidades=lambda _: etapas, refazer=args.refazer)
+        elif args.ano:
+            resumo = backfill.executar(
+                conn, clientes, eras=args.ano,
+                unidades=lambda ano: backfill.unidades_anuais_da_camara(ano), refazer=args.refazer)
+            vazias = set(resumo.eras_sem_unidade)
+            if vazias:
+                print(f"anos sem arquivo anual publicado pela Camara: {sorted(vazias)} "
+                      f"(a fonte publica de {backfill.camara.ANO_MINIMO_VOTOS} ao ano corrente)")
+        else:
+            resumo = backfill.coletar_base(conn, clientes, refazer=args.refazer)
+    return _imprimir_resumo_de_coleta(resumo)
+
+
+def comando_load(conn, args) -> int:
+    """Transforma o bruto em nucleo. Nenhuma chamada de rede acontece aqui."""
+    resumo = backfill.carregar_tudo(conn, parar_no_erro=not args.continuar)
+    print(f"{resumo.coletas_carregadas} coleta(s) carregada(s)")
+    for nome, linhas in sorted(resumo.linhas.items()):
+        print(f"  {linhas:>9,} linhas  {nome}".replace(",", "."))
+    for falha in resumo.falhas:
+        print(f"  ERRO  {falha}")
+    return 1 if resumo.falhas else 0
+
+
+def comando_backfill(conn, args) -> int:
+    """Coleta as eras (retomavel) e, por padrao, carrega o que coletou."""
+    eras = args.era or None
+    with backfill.Clientes() as clientes:
+        if not args.sem_base:
+            print("== base (cadastro das casas, legislaturas, blocos) ==")
+            _imprimir_resumo_de_coleta(backfill.coletar_base(conn, clientes, refazer=args.refazer))
+        print("== eras ==")
+        resumo = backfill.executar(conn, clientes, eras=eras,
+                                   unidades=lambda era: backfill.unidades_da_era(era),
+                                   refazer=args.refazer)
+    codigo = _imprimir_resumo_de_coleta(resumo)
+    if args.sem_carga:
+        print("carga nao feita (--sem-carga): rode `load` quando quiser transformar o bruto")
+        return codigo
+    print("== carga ==")
+    return max(codigo, comando_load(conn, args))
+
+
+def comando_identity(conn, args) -> int:
+    """Diagnostica, repara, resolve identidade e funde pessoas."""
+    sem_prova = backfill.identidade.ligacoes_sem_decisao_ativa(conn)
+    merito = backfill.identidade.decisoes_sem_ligacao(conn)
+    print(f"diagnostico da invariante: {len(sem_prova)} ligacao(oes) publicada(s) sem decisao ativa, "
+          f"{len(merito)} decisao(oes) ativa(s) sem a ligacao")
+    if args.diagnostico:
+        for cid, pessoa in sem_prova[:50]:
+            print(f"  sem prova   candidatura {cid}, ligada a pessoa {pessoa}")
+        for cid, da_decisao, da_ligacao in merito[:50]:
+            print(f"  merito      candidatura {cid}, decisao da pessoa {da_decisao}, "
+                  f"ligacao em {da_ligacao}")
+        return 1 if (sem_prova or merito) else 0
+    if args.reparar:
+        liberadas = backfill.reparar_identidade(conn)
+        print(f"reparo: {liberadas} ligacao(oes) sem prova liberada(s). A proxima rodada religa as "
+              f"que tiverem evidencia, COM evidencia.")
+    if args.fusao:
+        resumo = backfill.rodar_fusao(conn)
+        print(f"fusao: {resumo.fundidas} pessoa(s) fundida(s), {resumo.recusadas} recusa(s)")
+        for tabela, movidos in sorted(resumo.movidos.items()):
+            if movidos:
+                print(f"  {movidos:>7} linhas movidas  {tabela}")
+        # a recusa NAO e persistida: o numero morre com o processo, entao ele e impresso inteiro
+        for recusa in resumo.recusas:
+            print(f"  RECUSA  {recusa}")
+        print("as recusas acima nao estao no banco: elas so existem nesta saida")
+        return 1 if resumo.recusadas else 0
+    if args.ano is None:
+        print("nada a fazer: passe --ano para resolver identidade, --fusao para fundir, "
+              "ou --diagnostico")
+        return 2
+    codigo = 0
+    for sistema in args.sistema:
+        resumo = backfill.rodar_identidade(conn, sistema, args.ano, reparar=False)
+        total = resumo.aceites + resumo.fila + resumo.rejeicoes + resumo.sem_candidato \
+            + resumo.ja_decididos + resumo.reprovados
+        taxa = f"{100 * resumo.aceites / total:.1f}%" if total else "sem registro"
+        print(f"{sistema} x TSE {args.ano}: {resumo.aceites} aceite(s) de {total} registro(s) "
+              f"({taxa}), {resumo.fila} para a fila, {resumo.rejeicoes} rejeicao(oes), "
+              f"{resumo.sem_candidato} sem candidato, {resumo.ja_decididos} ja decidido(s) por "
+              f"humano, {resumo.reprovados} reprovado(s)")
+        print(f"  {resumo.itens_de_fila} par(es) pendente(s) na fila agora; "
+              f"{resumo.escopo_nao_casado} id(s) do escopo sem registro no sistema")
+        if resumo.escopo_nao_casado:
+            # Ruling 76: este numero e o sinal de que as duas fontes sairam de sincronia
+            print("  ATENCAO: escopo nao casado diferente de zero significa que quem chamou e o "
+                  "banco discordam (deputado que saiu, id errado)")
+            codigo = 1
+    return codigo
+
+
+def comando_migrate(conn, args) -> int:
+    from pathlib import Path
+    sql_dir = Path(args.sql) if args.sql else Path(__file__).resolve().parent.parent.parent / "sql"
+    aplicadas = db.migrate(conn, sql_dir)
+    print(f"{len(aplicadas)} migracao(oes) aplicada(s) de {sql_dir}")
+    for nome in aplicadas:
+        print(f"  {nome}")
+    return 0
+
+
+def construir_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="portal", description="Portal de transparencia politica: coleta, carga e identidade")
+    sub = parser.add_subparsers(dest="comando", metavar="{" + ",".join(COMANDOS) + "}")
+
+    p = sub.add_parser("migrate", help="aplica as migracoes pendentes")
+    p.add_argument("--sql", help="diretorio das migracoes (padrao: sql/ do repositorio)")
+    p.set_defaults(funcao=comando_migrate)
+
+    p = sub.add_parser("collect", help="coleta a base, ou os arquivos anuais da Camara de um ano")
+    p.add_argument("--ano", type=int, action="append", default=[],
+                   help="ano dos arquivos anuais da Camara (repetivel); sem ele, coleta a base")
+    p.add_argument("--dependentes", action="store_true",
+                   help="os recursos por parlamentar do Senado, cujos nomes so existem depois do "
+                        "`load` (sem eles nenhum senador tem data de nascimento, e sem data nenhum "
+                        "senador e aceito nem entra na fusao)")
+    p.add_argument("--refazer", action="store_true", help="ignora o estado e recoleta")
+    p.set_defaults(funcao=comando_collect)
+
+    p = sub.add_parser("load", help="transforma o bruto em nucleo (nenhuma rede)")
+    p.add_argument("--continuar", action="store_true",
+                   help="segue apos corpo recusado em vez de parar; ordem errada fica escondida")
+    p.set_defaults(funcao=comando_load)
+
+    p = sub.add_parser("backfill", help="coleta as eras do TSE, retomavel, e carrega")
+    p.add_argument("--era", type=int, action="append", default=[],
+                   help=f"era a coletar (repetivel); padrao: as {len(backfill.ERAS)} de ERAS")
+    p.add_argument("--sem-base", action="store_true", help="nao coleta a etapa base antes das eras")
+    p.add_argument("--sem-carga", action="store_true", help="coleta e nao carrega")
+    p.add_argument("--continuar", action="store_true", help="na carga, segue apos corpo recusado")
+    p.add_argument("--refazer", action="store_true", help="ignora o estado e recoleta")
+    p.set_defaults(funcao=comando_backfill)
+
+    p = sub.add_parser("identity", help="resolve identidade, diagnostica/repara a invariante, funde")
+    p.add_argument("--ano", type=int, help="ano do TSE contra o qual resolver")
+    p.add_argument("--sistema", action="append", default=None, choices=["camara", "senado"],
+                   help="sistema a resolver (repetivel); padrao: os dois")
+    p.add_argument("--diagnostico", action="store_true", help="so lista as linhas inconsistentes")
+    p.add_argument("--reparar", action="store_true",
+                   help="libera a ligacao publicada sem decisao ativa (o ramo que tem reparo seguro)")
+    p.add_argument("--fusao", action="store_true", help="funde as pessoas que o cpf_hash prova iguais")
+    p.set_defaults(funcao=comando_identity)
+
+    p = sub.add_parser("freshness", help="o que o portal sabe e o que ele NAO sabe, por fonte")
+    p.add_argument("--exigir-tudo-ok", action="store_true",
+                   help="sai com 1 se alguma fonte esta caindo ou nunca produziu copia valida")
+    p.set_defaults(funcao=comando_freshness)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, conexao: Callable[[], psycopg.Connection] | None = None) -> int:
+    """Roda um comando e devolve o codigo de saida. Nunca levanta SystemExit.
+
+    `conexao` existe para teste e para quem embute o cli: quando ele e dado, a conexao e DE QUEM
+    CHAMOU, e este modulo nao a toca (a fixture da suite desfaz tudo por rollback, e um commit daqui
+    quebraria o isolamento de nove arquivos de teste).
+
+    AUTOCOMMIT na conexao que o cli abre, e e load-bearing, nao preferencia. Toda escrita do projeto
+    ja esta enquadrada no proprio `with conn.transaction()` (os 17 carregadores, `registrar_coleta`,
+    `resolver`, `aprovar`, `fusao.executar`, `_gravar_estado`), e com autocommit cada um desses
+    blocos e um BEGIN/COMMIT de verdade. Sem autocommit, o PRIMEIRO `execute` solto abre uma
+    transacao implicita que fica aberta, todo bloco seguinte vira savepoint dentro dela, e nada
+    commita ate o fim: medido, um backfill interrompido perdia o `backfill_estado` das 15 eras e
+    recomecava do zero, ou seja a retomada nao existia. A fixture `conn` da suite NAO expoe isso,
+    porque ela desfaz tudo por rollback de proposito; quem mediu foi um teste com banco proprio
+    (`test_o_estado_da_retomada_sobrevive_a_queda_do_processo`).
+    """
+    parser = construir_parser()
+    args = parser.parse_args(argv)
+    if args.comando is None:
+        parser.print_help()
+        return 2
+    if getattr(args, "sistema", None) is None and args.comando == "identity":
+        args.sistema = ["camara", "senado"]
+    nossa = conexao is None
+    conn = db.connect() if nossa else conexao()
+    if nossa:
+        conn.autocommit = True
+    try:
+        return args.funcao(conn, args)
+    except (backfill.BancoInconsistente, LookupError, ValueError) as erro:
+        # nao ha rollback a fazer: o que ja concluiu esta commitado, de proposito. A rodada que para
+        # no meio deixa o que coletou e o estado de retomada no banco, que e o ponto do backfill.
+        #
+        # `ValueError` entra porque `resolver` levanta ValueError para ano sem o cargo do sistema, e
+        # isso e USO ERRADO, nao defeito: `identity --ano 2024` nao tem como resolver a Camara, pois
+        # ano municipal elege prefeito e vereador e nao tem nenhuma candidatura de DEPUTADO FEDERAL.
+        # Sem este ramo o comando sai com traceback no lugar da frase que explica o que fazer.
+        print(f"ERRO: {erro}", file=sys.stderr)
+        return 1
+    finally:
+        if nossa:
+            conn.close()
+
+
+if __name__ == "__main__":   # pragma: no cover
+    raise SystemExit(main())

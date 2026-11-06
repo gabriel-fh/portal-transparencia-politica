@@ -1,0 +1,795 @@
+"""Tarefa 11: backfill retomavel por era, caminho de escrita da `freshness`, ordem de carga e cli.
+
+O que estes testes medem, e o que NAO medem:
+
+- A ORQUESTRACAO (`executar`) e testada com unidades injetadas. Isso e deliberado: as unidades reais
+  baixam corpos de producao (o piso do cadastro da Camara e 7000 linhas, o do TSE municipal e 350000),
+  e um teste que fabricasse esses corpos mediria o gerador de fixture, nao a retomada. A resiliencia,
+  a retomada e o estado por etapa sao propriedades da orquestracao e e la que elas sao medidas.
+- O REGISTRO real (`unidades_da_era`) e testado declarativamente: a fonte de cada unidade e a do
+  modulo que a coleta, a url e a do modulo, e nenhuma era recebe unidade que a fonte nao publica
+  naquele ano. Mais um teste de ponta a ponta que leva o zip real do TSE pela unidade real ate a
+  mensagem do validador real, para provar que o registro chama o coletor de verdade.
+"""
+from datetime import UTC, datetime
+import socket
+
+import polars as pl
+import pytest
+
+from portal import db, raw
+from portal.http import FonteIndisponivel
+from portal.pipeline import backfill, identidade
+from portal.sources import camara, senado, tse
+
+
+@pytest.fixture
+def banco(conn, sql_dir):
+    db.migrate(conn, sql_dir)
+    return conn
+
+
+# ------------------------------------------------------------------------------------------------
+# Cliente falso: um provedor por fonte, como o real. `derrubar` poe a fonte fora do ar; `falhar_em`
+# derruba a unidade de UMA era (a instabilidade que a retomada existe para atravessar).
+# ------------------------------------------------------------------------------------------------
+class ClienteFalso:
+    def __init__(self):
+        self.fontes_fora = set()
+        self.era_que_falha = None
+        self.chamadas = []
+
+    def para(self, fonte: str) -> "ClienteFalsoDaFonte":
+        return ClienteFalsoDaFonte(self, fonte)
+
+    def derrubar(self, fonte: str) -> None:
+        self.fontes_fora.add(fonte)
+
+    def levantar(self, fonte: str) -> None:
+        self.fontes_fora.discard(fonte)
+
+    def falhar_em(self, era: int) -> None:
+        self.era_que_falha = era
+
+    def parar_de_falhar(self) -> None:
+        self.era_que_falha = None
+
+
+class ClienteFalsoDaFonte:
+    def __init__(self, dono: ClienteFalso, fonte: str):
+        self.dono = dono
+        self.fonte = fonte
+
+    def obter(self, url: str, *, tipo_esperado: str = "application/json", params=None) -> bytes:
+        self.dono.chamadas.append((self.fonte, url))
+        if self.fonte in self.dono.fontes_fora:
+            raise FonteIndisponivel(self.fonte, url, "HTTP 503 (application/json)")
+        return b'{"ok":true}'
+
+
+def _unidade_de_teste(fonte: str, recurso: str, era: int):
+    """Unidade que exercita o cliente da fonte e grava uma linha `coleta` por si mesma.
+
+    Grava pelo caminho de verdade (`raw.gravar` -> `registrar_coleta`), para que a guarda do
+    Ruling 59 e o indice unico por dia estejam no caminho medido.
+    """
+    url = f"https://exemplo.invalido/{fonte}/{recurso}"
+
+    def coletar(conn, cliente) -> int:
+        cliente.obter(url)
+        return raw.gravar(conn, fonte, recurso, url, pl.DataFrame({"a": ["1"]}))
+
+    return backfill.Unidade(fonte=fonte, recurso=recurso, url=url, coletar=coletar)
+
+
+def _unidades_falsas(era: int) -> list[backfill.Etapa]:
+    """Duas etapas por era, uma por fonte, para que a falha de uma nao esconda a outra."""
+    return [
+        backfill.Etapa("tse", [_unidade_de_teste(tse.FONTE, f"consulta_cand_{era}", era)]),
+        backfill.Etapa("senado", [_unidade_de_teste(senado.FONTE, f"senadores_{era}", era)]),
+    ]
+
+
+def _unidades_que_falham_na_era(era_ruim: int):
+    """Registro em que a unidade do TSE da era pedida levanta `FonteIndisponivel`."""
+    def registro(era: int) -> list[backfill.Etapa]:
+        etapas = _unidades_falsas(era)
+        if era != era_ruim:
+            return etapas
+        def cai(conn, cliente):
+            raise FonteIndisponivel(tse.FONTE, "u", f"HTTP 504 na era {era}")
+        ruim = backfill.Unidade(tse.FONTE, f"consulta_cand_{era}", "u", cai)
+        return [backfill.Etapa("tse", [ruim]), etapas[1]]
+    return registro
+
+
+def _retrato(conn) -> list[tuple]:
+    """O DADO que o backfill produziu, sem id nem instante: e o que duas rodadas devem igualar.
+
+    `freshness` fica FORA, e nao por conveniencia: `ultimo_erro` nao e limpo por sucesso posterior,
+    de proposito, entao a rodada que caiu em 2018 e retomou deixa a queda registrada e a rodada
+    limpa nao tem o que registrar. As duas NAO podem ter a mesma `freshness`, e e certo que nao
+    tenham: a queda e um fato. O que tem de ser igual e o dado (`coleta`) e o estado da retomada
+    (`backfill_estado`); ver `test_a_retomada_deixa_a_queda_visivel_na_freshness`.
+    """
+    coletas = conn.execute(
+        "select fonte, recurso, url, status, registros from coleta order by fonte, recurso").fetchall()
+    estado = conn.execute(
+        "select era, etapa, concluida_em is not null, unidades, falhas "
+        "from backfill_estado order by era, etapa").fetchall()
+    return [coletas, estado]
+
+
+def _zerar(conn) -> None:
+    conn.execute("truncate coleta, backfill_estado, freshness restart identity cascade")
+
+
+# ------------------------------------------------------------------------------------------------
+# ERAS
+# ------------------------------------------------------------------------------------------------
+def test_ordem_das_eras_comeca_pelo_recente_e_geral_antes_de_municipal():
+    assert backfill.ERAS[:4] == [2026, 2022, 2018, 2014]
+    assert backfill.ERAS.index(2026) < backfill.ERAS.index(2024)
+
+
+def test_eras_do_plano_vem_na_ordem_do_plano_e_antes_das_mais_antigas():
+    do_plano = [2026, 2022, 2018, 2014, 2010, 2006, 2002, 1998,
+                2024, 2020, 2016, 2012, 2008, 2004, 2000]
+    assert backfill.ERAS[:len(do_plano)] == do_plano
+    assert backfill.ERAS[len(do_plano):] == [1996, 1994, 1992, 1990]
+
+
+def test_toda_era_e_ano_que_o_tse_admite_e_nenhuma_repete():
+    assert len(set(backfill.ERAS)) == len(backfill.ERAS)
+    for era in backfill.ERAS:
+        tse.minimo_linhas_producao(era)   # levanta ValueError em ano sem eleicao
+
+
+# ------------------------------------------------------------------------------------------------
+# freshness: o caminho de escrita que nunca existiu
+# ------------------------------------------------------------------------------------------------
+def test_freshness_ok_move_a_coleta_boa_e_nao_inventa_erro(banco):
+    db.atualizar_freshness(banco, "camara_api", status="ok")
+    linha = banco.execute(
+        "select ultima_coleta_ok is not null, ultimo_erro, ultimo_erro_msg from freshness").fetchone()
+    assert linha == (True, None, None)
+
+
+def test_freshness_parcial_tambem_e_copia_valida(banco):
+    # ano do TSE sem piso medido grava `parcial`: fonte que so produz `parcial` nao pode ficar
+    # indistinguivel de fonte nunca coletada
+    db.atualizar_freshness(banco, "tse_cdn", status="parcial")
+    assert banco.execute("select ultima_coleta_ok is not null from freshness").fetchone() == (True,)
+
+
+def test_freshness_erro_nao_move_a_coleta_boa(banco):
+    db.atualizar_freshness(banco, "senado_api", status="ok")
+    antes = banco.execute("select ultima_coleta_ok from freshness").fetchone()[0]
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="HTTP 503")
+    assert banco.execute(
+        "select ultima_coleta_ok, ultimo_erro_msg from freshness").fetchone() == (antes, "HTTP 503")
+
+
+def test_sucesso_posterior_nao_apaga_o_erro(banco):
+    # a rodada que termina verde depois de tres quedas tem de deixar as tres visiveis
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="ReadTimeout")
+    db.atualizar_freshness(banco, "senado_api", status="ok")
+    assert banco.execute(
+        "select ultimo_erro is not null, ultimo_erro_msg from freshness").fetchone() == (True, "ReadTimeout")
+
+
+def test_o_relogio_da_freshness_anda_dentro_da_transacao(banco):
+    """`now()` e o instante em que a TRANSACAO comecou, e e igual para todas as escritas dela.
+
+    Com `now()`, as duas escritas abaixo saem com o MESMO instante, `ultimo_erro > ultima_coleta_ok`
+    da falso e "a fonte esta caindo agora" deixa de ser detectavel exatamente na rodada em que a
+    fonte caiu. Uma rodada de backfill escreve estas colunas muitas vezes na mesma transacao, entao
+    o relogio tem de ser `clock_timestamp()`. Este teste foi escrito depois de a falha aparecer.
+    """
+    db.atualizar_freshness(banco, "senado_api", status="ok")
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="HTTP 503")
+    assert banco.execute(
+        "select ultimo_erro > ultima_coleta_ok from freshness").fetchone() == (True,)
+    db.atualizar_freshness(banco, "senado_api", status="ok")
+    assert banco.execute(
+        "select ultima_coleta_ok > ultimo_erro from freshness").fetchone() == (True,)
+
+
+def test_freshness_erro_sem_motivo_levanta(banco):
+    with pytest.raises(ValueError, match="exige a mensagem"):
+        db.atualizar_freshness(banco, "senado_api", status="erro", erro="   ")
+
+
+def test_freshness_status_fora_do_vocabulario_levanta(banco):
+    with pytest.raises(ValueError, match="fora do vocabulario"):
+        db.atualizar_freshness(banco, "senado_api", status="falhou")
+
+
+def test_freshness_instante_sem_fuso_levanta(banco):
+    with pytest.raises(ValueError, match="precisa ter fuso"):
+        db.atualizar_freshness(banco, "senado_api", status="ok", instante=datetime(2026, 11, 5, 12))
+
+
+def test_relatorio_mostra_fonte_que_so_tem_erro_e_nenhuma_coleta(banco):
+    """O que o portal NAO sabe: a guarda do Ruling 59 pode nao deixar linha `coleta` do erro."""
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="HTTP 504 por seis minutos")
+    db.registrar_coleta(banco, "camara_api", "legislaturas", "u", "raw/x", "ok", 58, None)
+    db.atualizar_freshness(banco, "camara_api", status="ok")
+    por_fonte = {linha[0]: linha for linha in db.freshness(banco)}
+    assert por_fonte["senado_api"][1] is None                   # nunca soube
+    assert por_fonte["senado_api"][4:] == (0, 0, 0, 0, 0)       # e nenhuma linha de coleta
+    assert por_fonte["camara_api"][4:] == (1, 1, 0, 0, 58)
+
+
+def test_relatorio_mostra_fonte_coletada_antes_desta_tarefa_existir(banco):
+    """Fonte com `coleta` e sem linha de resumo: o `full outer join` nao a esconde."""
+    db.registrar_coleta(banco, "tse_cdn", "consulta_cand_2026", "u", "raw/x", "parcial", 21017, None)
+    por_fonte = {linha[0]: linha for linha in db.freshness(banco)}
+    assert por_fonte["tse_cdn"][1] is None
+    assert por_fonte["tse_cdn"][4:] == (1, 0, 1, 0, 21017)
+
+
+# ------------------------------------------------------------------------------------------------
+# Resiliencia: fonte fora do ar nao derruba a rodada
+# ------------------------------------------------------------------------------------------------
+def test_fonte_fora_do_ar_nao_derruba_a_rodada(banco, tmp_raw):
+    cliente = ClienteFalso()
+    cliente.derrubar("senado_api")
+    r = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    assert r.eras_concluidas == [2026]
+    assert banco.execute(
+        "select ultimo_erro is not null from freshness where fonte = 'senado_api'").fetchone() == (True,)
+    # e a coleta do erro ficou gravada, com caminho nulo (nenhum corpo chegou)
+    assert banco.execute(
+        "select status, caminho_raw, registros from coleta where fonte = 'senado_api'").fetchone() == (
+        "erro", None, None)
+    # a outra fonte da mesma era seguiu
+    assert banco.execute(
+        "select status from coleta where fonte = 'tse_cdn'").fetchone() == ("ok",)
+
+
+def test_a_era_inteira_segue_quando_a_fonte_cai_em_todas_as_eras(banco, tmp_raw):
+    cliente = ClienteFalso()
+    cliente.derrubar("senado_api")
+    r = backfill.executar(banco, cliente, eras=[2026, 2022, 2018], unidades=_unidades_falsas)
+    assert r.eras_concluidas == [2026, 2022, 2018]
+    assert r.unidades_com_erro == 3 and r.unidades_ok == 3
+    assert banco.execute("select count(*) from coleta where status = 'erro'").fetchone() == (3,)
+
+
+def test_erro_da_rodada_nao_rebaixa_a_copia_boa_do_mesmo_dia(banco, tmp_raw):
+    """Ruling 59, pelo caminho do backfill: a coleta boa de hoje sobrevive a queda de hoje."""
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    bom = banco.execute("select id, status from coleta where fonte = 'senado_api'").fetchone()
+    assert bom[1] == "ok"
+    cliente.derrubar("senado_api")
+    # a etapa ja esta concluida: forca a retentativa zerando o estado, nao o dado
+    banco.execute("update backfill_estado set concluida_em = null")
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    assert banco.execute(
+        "select id, status from coleta where fonte = 'senado_api'").fetchone() == (bom[0], "ok")
+    # mas a `freshness` registra a queda, que e onde o operador a le
+    assert banco.execute(
+        "select ultimo_erro is not null from freshness where fonte = 'senado_api'").fetchone() == (True,)
+
+
+def test_corpo_recusado_pelo_validador_tambem_nao_derruba_a_rodada(banco, tmp_raw):
+    """Corpo truncado e a fonte falhando de outro jeito: nao e defeito de codigo, e nao para o run."""
+    def registro(era):
+        def cai(conn, cliente):
+            raise ValueError(f"candidatos do TSE {era} implausivel: 400 linhas (minimo 15000)")
+        return [backfill.Etapa("tse", [backfill.Unidade(tse.FONTE, f"consulta_cand_{era}", "u", cai)])]
+
+    r = backfill.executar(banco, ClienteFalso(), eras=[2026], unidades=registro)
+    assert r.eras_concluidas == [2026] and r.unidades_com_erro == 1
+    assert any("implausivel" in f for f in r.falhas)
+    assert banco.execute(
+        "select ultimo_erro_msg like '%%implausivel%%' from freshness where fonte = 'tse_cdn'"
+    ).fetchone() == (True,)
+
+
+def test_defeito_de_codigo_para_a_rodada(banco, tmp_raw):
+    def registro(era):
+        def cai(conn, cliente):
+            raise identidade.InvarianteViolada("atribuicao e evidencia em desacordo")
+        return [backfill.Etapa("tse", [backfill.Unidade(tse.FONTE, "x", "u", cai)])]
+
+    with pytest.raises(identidade.InvarianteViolada):
+        backfill.executar(banco, ClienteFalso(), eras=[2026], unidades=registro)
+
+
+# ------------------------------------------------------------------------------------------------
+# Retomada
+# ------------------------------------------------------------------------------------------------
+def test_retomada_produz_o_mesmo_banco(banco, tmp_raw):
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2026, 2022, 2018],
+                      unidades=_unidades_que_falham_na_era(2018))
+    backfill.executar(banco, cliente, eras=[2026, 2022, 2018], unidades=_unidades_falsas)
+    retomada = _retrato(banco)
+    _zerar(banco)
+    backfill.executar(banco, cliente, eras=[2026, 2022, 2018], unidades=_unidades_falsas)
+    assert _retrato(banco) == retomada
+
+
+def test_a_retomada_deixa_a_queda_visivel_na_freshness(banco, tmp_raw):
+    """O outro lado de `test_retomada_produz_o_mesmo_banco`, e a parte que NAO pode ser igual.
+
+    O plano pede que a retomada produza o mesmo banco. Isso vale para o dado; nao vale, e nao deve
+    valer, para `freshness`: a rodada que atravessou uma queda tem de deixar a queda legivel depois
+    de convergir, senao um backfill que caiu tres vezes e terminou verde fica indistinguivel de um
+    que nunca caiu, e era justamente isso que `freshness` existe para mostrar.
+    """
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2018], unidades=_unidades_que_falham_na_era(2018))
+    backfill.executar(banco, cliente, eras=[2018], unidades=_unidades_falsas)
+    assert banco.execute(
+        "select status from coleta where fonte = 'tse_cdn'").fetchone() == ("ok",)
+    assert banco.execute(
+        "select concluida_em is not null, falhas from backfill_estado where etapa = 'tse'"
+    ).fetchone() == (True, 0)
+    # convergiu, e a queda continua la
+    assert banco.execute(
+        "select ultima_coleta_ok > ultimo_erro, ultimo_erro_msg like '%%504%%' "
+        "from freshness where fonte = 'tse_cdn'").fetchone() == (True, True)
+
+
+def test_etapa_concluida_e_saltada_e_a_que_falhou_e_tentada_de_novo(banco, tmp_raw):
+    """A razao de a chave ser (era, etapa) e nao (era): a era andou, UMA etapa dela caiu."""
+    cliente = ClienteFalso()
+    primeira = backfill.executar(banco, cliente, eras=[2026],
+                                 unidades=_unidades_que_falham_na_era(2026))
+    assert banco.execute(
+        "select etapa, concluida_em is not null, falhas from backfill_estado "
+        "where era = 2026 order by etapa").fetchall() == [("senado", True, 0), ("tse", False, 1)]
+    assert primeira.etapas_saltadas == 0
+
+    segunda = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    assert segunda.etapas_saltadas == 1                      # a do Senado, que ja concluiu
+    assert segunda.unidades_ok == 1                          # so a do TSE rodou de novo
+    assert banco.execute(
+        "select count(*) from backfill_estado where era = 2026 and concluida_em is not null"
+    ).fetchone() == (2,)
+
+
+def test_o_estado_da_retomada_sobrevive_a_queda_do_processo(dsn_concorrencia, sql_dir, tmp_raw):
+    """A retomada so e retomada se o estado estiver COMMITADO quando a maquina cair.
+
+    A fixture `conn` nao serve para medir isto: ela desfaz tudo por rollback, entao qualquer desenho
+    passaria. Aqui o banco e proprio e commitado, a primeira conexao e DESFEITA SEM COMMIT (que e o
+    que uma queda de processo faz), e a segunda tem de encontrar o estado. Com uma transacao unica
+    para a rodada inteira, um backfill de 15 eras interrompido perderia o estado de todas elas.
+
+    A conexao e aberta como o `cli` a abre (`autocommit = True`), e por isso: toda escrita do projeto
+    ja esta enquadrada no proprio `with conn.transaction()`, e e o autocommit que faz cada um desses
+    blocos virar um BEGIN/COMMIT de verdade em vez de savepoint dentro de uma transacao implicita
+    que nunca fecha. Foi este teste que mediu a diferenca.
+    """
+    import psycopg
+    cliente = ClienteFalso()
+    with psycopg.connect(dsn_concorrencia, autocommit=True) as primeira:
+        db.migrate(primeira, sql_dir)
+        backfill.executar(primeira, cliente, eras=[2026],
+                          unidades=_unidades_que_falham_na_era(2026))
+        primeira.rollback()      # a queda: nada do que ficou pendente e commitado
+    with psycopg.connect(dsn_concorrencia) as segunda:
+        assert segunda.execute(
+            "select etapa, concluida_em is not null, falhas from backfill_estado "
+            "where era = 2026 order by etapa").fetchall() == [("senado", True, 0), ("tse", False, 1)]
+        assert segunda.execute(
+            "select count(*) from coleta where status = 'erro'").fetchone() == (1,)
+        assert segunda.execute(
+            "select ultimo_erro is not null from freshness where fonte = 'tse_cdn'").fetchone() == (True,)
+
+
+def test_segunda_rodada_sem_nada_a_fazer_nao_chama_a_fonte(banco, tmp_raw):
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    chamadas = len(cliente.chamadas)
+    r = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    assert len(cliente.chamadas) == chamadas                 # nenhuma rede
+    assert r.etapas_saltadas == 2 and r.unidades_ok == 0
+
+
+def test_refazer_ignora_o_estado_e_recoleta(banco, tmp_raw):
+    cliente = ClienteFalso()
+    backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas)
+    chamadas = len(cliente.chamadas)
+    r = backfill.executar(banco, cliente, eras=[2026], unidades=_unidades_falsas, refazer=True)
+    assert len(cliente.chamadas) > chamadas
+    assert r.etapas_saltadas == 0
+
+
+def test_era_sem_nenhuma_unidade_nao_conta_como_concluida(banco, tmp_raw):
+    """Era que a fonte nao publica nao pode ficar marcada como coletada."""
+    r = backfill.executar(banco, ClienteFalso(), eras=[1990], unidades=lambda era: [])
+    assert r.eras_concluidas == [] and r.eras_sem_unidade == [1990]
+    assert banco.execute("select count(*) from backfill_estado").fetchone() == (0,)
+
+
+def test_eras_padrao_e_a_lista_inteira(banco, tmp_raw):
+    vistas = []
+
+    def registro(era):
+        vistas.append(era)
+        return []
+
+    backfill.executar(banco, ClienteFalso(), unidades=registro)
+    assert vistas == backfill.ERAS
+
+
+# ------------------------------------------------------------------------------------------------
+# Registro real de unidades
+# ------------------------------------------------------------------------------------------------
+def test_toda_unidade_real_declara_a_fonte_do_modulo_que_a_coleta():
+    fontes = {camara.FONTE, camara.FONTE_API, senado.FONTE, tse.FONTE}
+    for era in backfill.ERAS:
+        for etapa in backfill.unidades_da_era(era):
+            assert etapa.unidades, f"etapa {etapa.nome} da era {era} sem unidade"
+            for unidade in etapa.unidades:
+                assert unidade.fonte in fontes, f"{unidade.fonte} nao e fonte de nenhum modulo"
+                assert unidade.url.startswith("https://")
+
+
+def test_a_era_recente_tem_a_unidade_do_tse_com_a_url_do_modulo():
+    unidades = [u for etapa in backfill.unidades_da_era(2026) for u in etapa.unidades]
+    do_tse = [u for u in unidades if u.fonte == tse.FONTE]
+    assert len(do_tse) == 1
+    assert do_tse[0].recurso == "consulta_cand_2026"
+    assert do_tse[0].url == tse.URL_CAND.format(ano=2026)
+
+
+def test_unidades_dependentes_saem_do_banco_e_nao_do_registro_fixo(banco):
+    """O ciclo coletar -> carregar -> COLETAR: `mandatos_{codigo}` precisa do codigo do parlamentar.
+
+    Medido na base real de 2026: sem estas unidades nenhum dos 81 senadores tem data de nascimento,
+    e sem data `identity.casar` nunca devolve ACEITE. Sem aceite do lado do Senado nenhum `cpf_hash`
+    e provado por duas pessoas distintas, e a fusao da Tarefa 8b propoe ZERO candidatas, nao porque
+    o algoritmo erre, mas porque a entrada nao foi coletada.
+    """
+    assert backfill.unidades_dependentes(banco) == []       # banco vazio, nada a coletar
+    coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u", "raw/x",
+                                 "ok", 81, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'senado', '5672', 1.0, 'fonte_direta', %s)", (pessoa, coleta))
+    etapas = backfill.unidades_dependentes(banco)
+    assert [e.nome for e in etapas] == ["senado_por_parlamentar"]
+    assert [(u.fonte, u.recurso) for u in etapas[0].unidades] == [
+        (senado.FONTE, "mandatos_5672"), (senado.FONTE, "detalhe_5672")]
+    # e os recursos casam com os passos de carga que os consomem, senao a coleta nao viraria nucleo
+    for unidade in etapas[0].unidades:
+        assert any(p.casa(unidade.fonte, unidade.recurso) for p in backfill.ORDEM_DE_CARGA)
+
+
+def test_era_anterior_a_2003_nao_recebe_unidade_anual_da_camara():
+    """`camara._exigir_ano` recusa ano fora do que a fonte publica, e recusa com ValueError: a
+    unidade nao pode existir, senao toda era antiga grava erro que nao e erro de fonte."""
+    for era in (2002, 1998, 2000, 1996, 1994, 1992, 1990):
+        for etapa in backfill.unidades_da_era(era):
+            assert etapa.nome != "camara_anual", f"era {era} nao devia ter etapa anual da Camara"
+
+
+def test_ano_sem_eleicao_nao_recebe_unidade_do_tse():
+    """`--era 2025` nao pode gravar `erro` do TSE: nao houve eleicao, e a fonte nunca foi chamada.
+
+    Mesma regra da etapa anual da Camara. `coletar_candidatos` recusaria 2025 com ValueError antes da
+    rede, e `_rodar_unidade` gravaria isso como erro da fonte; erro que nao e erro de fonte estraga o
+    relatorio. O ano anual da Camara CONTINUA existindo em 2025, que e o ano impar legitimo.
+    """
+    nomes = [etapa.nome for etapa in backfill.unidades_da_era(2025)]
+    assert "tse" not in nomes
+    assert nomes == ["camara_anual"]            # o eixo anual da Camara nao depende de eleicao
+    assert [e.nome for e in backfill.unidades_da_era(1991)] == []
+
+
+def test_era_de_2003_em_diante_recebe_a_etapa_anual_da_camara():
+    nomes = {etapa.nome for etapa in backfill.unidades_da_era(2026)}
+    assert "camara_anual" in nomes
+
+
+def test_a_etapa_base_vem_antes_de_toda_era_e_nao_pertence_a_eleicao_nenhuma():
+    assert backfill.ERA_DA_BASE == 0
+    # tres etapas, nao uma: o 504 de seis minutos do /blocos nao pode forcar a recoleta do cadastro
+    nomes = [etapa.nome for etapa in backfill.unidades_da_base()]
+    assert nomes == ["base", "camara_legislaturas", "blocos"]
+    fontes = {u.fonte for etapa in backfill.unidades_da_base() for u in etapa.unidades}
+    assert fontes == {camara.FONTE, camara.FONTE_API, senado.FONTE}
+
+
+def test_a_base_tem_as_duas_legislaturas_medidas_e_um_bloco_por_recurso_curado():
+    por_etapa = {etapa.nome: etapa.unidades for etapa in backfill.unidades_da_base()}
+    assert [u.recurso for u in por_etapa["camara_legislaturas"]] == [
+        camara.recurso_deputados_legislatura(n) for n in (56, 57)]
+    # uma unidade por bloco: o 504 de um nao leva os outros, e cada um tem a sua linha de erro
+    assert len(por_etapa["blocos"]) == len(camara.BLOCOS_COM_RECURSO)
+
+
+def test_a_unidade_real_do_tse_chama_o_coletor_real(banco, tmp_raw, zip_amostra):
+    """Ponta a ponta pela unidade real: o zip de 400 linhas tem de morrer no piso do validador real,
+    e nao em cliente nenhum. E o que prova que o registro chama `tse.coletar_candidatos`."""
+    class ClienteDoZip:
+        fonte = tse.FONTE
+
+        def para(self, fonte):
+            return self
+
+        def obter(self, url, *, tipo_esperado="application/json", params=None):
+            assert tipo_esperado == tse.TIPO_ZIP
+            return zip_amostra
+
+    def so_o_tse(era):
+        return [e for e in backfill.unidades_da_era(era) if e.nome == "tse"]
+
+    r = backfill.executar(banco, ClienteDoZip(), eras=[2026], unidades=so_o_tse)
+    assert r.unidades_com_erro == 1
+    assert any("21017" not in f and "implausivel" in f for f in r.falhas), r.falhas
+    assert banco.execute(
+        "select status from coleta where fonte = 'tse_cdn'").fetchone() == ("erro",)
+
+
+# ------------------------------------------------------------------------------------------------
+# Carga: ordem, e nenhuma rede
+# ------------------------------------------------------------------------------------------------
+def test_load_nao_toca_a_rede(banco, tmp_raw, zip_amostra, bloquear_rede):
+    with pytest.raises(RuntimeError, match="rede bloqueada"):
+        socket.socket()                                   # a fixture esta de fato armada
+    df = tse.parse_candidatos(zip_amostra)
+    raw.gravar(banco, tse.FONTE, "consulta_cand_2026", "u", df, status="parcial")
+    r = backfill.carregar_tudo(banco)
+    assert r.linhas["carregar_tse_candidatos"] == 400
+    assert banco.execute("select count(*) from candidatura").fetchone() == (400,)
+
+
+def test_a_ordem_de_carga_respeita_as_dependencias_medidas():
+    ordem = [passo.loader.__name__ for passo in backfill.ORDEM_DE_CARGA]
+    def antes(a, b):
+        return ordem.index(a) < ordem.index(b)
+    assert antes("carregar_camara_mandatos", "carregar_votos")
+    assert antes("carregar_camara_mandatos", "carregar_presenca")
+    assert antes("carregar_eventos", "carregar_presenca")
+    assert antes("carregar_proposicoes", "carregar_autores")
+    assert antes("carregar_proposicoes", "carregar_temas")
+    assert antes("carregar_camara_votacoes", "carregar_votos")
+    assert antes("carregar_camara_votacoes", "carregar_orientacoes")
+    assert antes("carregar_bloco", "carregar_orientacoes")
+    assert antes("carregar_senado_mandatos", "carregar_senado_exercicios")
+    assert antes("carregar_senado_senadores", "carregar_senado_mandatos")
+    assert antes("carregar_senado_mandatos", "carregar_senado_votos")
+    assert antes("carregar_camara_deputados", "carregar_camara_mandatos")
+
+
+def test_todo_passo_de_carga_casa_com_exatamente_um_recurso_coletado():
+    """Nenhum (fonte, recurso) pode casar com dois passos: a carga iria duas vezes no mesmo corpo."""
+    amostras = [
+        (camara.FONTE, camara.RECURSO), (camara.FONTE, camara.RECURSO_LEGISLATURAS),
+        (camara.FONTE, "votos_2026"), (camara.FONTE, "votacoes_2026"),
+        (camara.FONTE, "orientacoes_2026"), (camara.FONTE, "eventos_2026"),
+        (camara.FONTE, "presenca_2026"), (camara.FONTE, "proposicoes_2026"),
+        (camara.FONTE, "autores_2026"), (camara.FONTE, "temas_2026"),
+        (camara.FONTE_API, "deputados_legislatura_57"), (camara.FONTE_API, "bloco_1"),
+        (senado.FONTE, senado.RECURSO_SENADORES), (senado.FONTE, "senadores_legislatura_57"),
+        (senado.FONTE, "mandatos_5672"), (senado.FONTE, "detalhe_5672"),
+        (senado.FONTE, "votacoes_2026-01-01_2026-12-31"), (tse.FONTE, "consulta_cand_2026"),
+    ]
+    for fonte, recurso in amostras:
+        casam = [p.loader.__name__ for p in backfill.ORDEM_DE_CARGA if p.casa(fonte, recurso)]
+        if (fonte, recurso) in backfill.RECURSOS_SO_DE_COMPANHEIRO:
+            # `legislaturas.csv` nao tem passo proprio: `carregar_camara_mandatos` o le JUNTO com a
+            # listagem da legislatura, porque a listagem nao traz datas
+            esperado = 0
+        elif recurso.startswith("mandatos_"):
+            # casa com dois passos de proposito: mandato e exercicio saem do mesmo corpo
+            esperado = 2
+        else:
+            esperado = 1
+        assert len(casam) == esperado, f"{fonte}/{recurso} casou com {casam}"
+
+
+def test_o_recurso_de_companheiro_nao_e_recusado_pela_carga(banco, tmp_raw):
+    """Recurso sem passo proprio nao pode cair na recusa de "nenhum passo de carga"."""
+    db.registrar_coleta(banco, camara.FONTE, camara.RECURSO_LEGISLATURAS, "u", "raw/x", "ok", 58, None)
+    assert backfill.carregar_tudo(banco).coletas_carregadas == 0
+
+
+def test_carga_ignora_coleta_com_status_erro(banco, tmp_raw):
+    db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", None, "erro", None, None)
+    r = backfill.carregar_tudo(banco)
+    assert r.coletas_carregadas == 0 and r.linhas == {}
+
+
+def test_carga_recusa_recurso_que_nenhum_passo_conhece(banco, tmp_raw):
+    db.registrar_coleta(banco, "fonte_nova", "coisa", "u", "raw/x", "ok", 1, None)
+    with pytest.raises(LookupError, match="nenhum passo de carga"):
+        backfill.carregar_tudo(banco)
+
+
+# ------------------------------------------------------------------------------------------------
+# Identidade: a pos-condicao fail-closed, e o reparo que a destrava
+# ------------------------------------------------------------------------------------------------
+def _pessoa_com_candidatura_ligada_sem_decisao(conn):
+    """Planta, DE FORA do modulo, a linha ruim que fez tres rodadas abortarem sem convergir."""
+    coleta = db.registrar_coleta(conn, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 1, None)
+    pessoa = conn.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    cand = conn.execute(
+        "insert into candidatura (ano, turno, cargo, sq_candidato, nome_civil, pessoa_id, coleta_id) "
+        "values (2026, 1, 'DEPUTADO FEDERAL', '9001', 'ANA DE TESTE', %s, %s) returning id",
+        (pessoa, coleta)).fetchone()[0]
+    return pessoa, cand
+
+
+def test_diagnostico_acha_a_ligacao_sem_decisao_plantada_de_fora(banco):
+    pessoa, cand = _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == [(cand, pessoa)]
+
+
+def test_rodada_de_identidade_recusa_e_nomeia_a_linha_e_o_reparo(banco):
+    _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    with pytest.raises(backfill.BancoInconsistente) as erro:
+        backfill.rodar_identidade(banco, "camara", 2026)
+    assert "--reparar" in str(erro.value)
+    assert "1 ligacao" in str(erro.value)
+
+
+def test_reparo_libera_a_ligacao_sem_prova_e_a_rodada_destrava(banco):
+    """A linha ruim bloqueava a rodada dos 648. O reparo e liberar a publicacao sem prova."""
+    _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    assert backfill.reparar_identidade(banco) == 1
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+    assert identidade.decisoes_sem_ligacao(banco) == []
+    # e agora a rodada roda em vez de abortar: zero aceites porque nao ha registro da Camara no
+    # banco, e e esse o ponto. Antes do reparo a mesma chamada abortava, em toda rodada
+    resumo = backfill.rodar_identidade(banco, "camara", 2026)
+    assert resumo.aceites == 0 and resumo.sem_candidato == 0
+    assert identidade.ligacoes_sem_decisao_ativa(banco) == []
+
+
+def test_reparo_e_idempotente(banco):
+    _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    assert backfill.reparar_identidade(banco) == 1
+    assert backfill.reparar_identidade(banco) == 0
+
+
+def test_reparo_recusa_o_ramo_que_e_julgamento_de_merito(banco):
+    """Decisao ativa de uma pessoa com a ligacao em outra: escolher quem fica nao e calculo."""
+    coleta = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 1, None)
+    pessoas = [banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+        (nome, coleta)).fetchone()[0] for nome in ("ANA DE TESTE", "BIA DE TESTE")]
+    cand = banco.execute(
+        "insert into candidatura (ano, turno, cargo, sq_candidato, nome_civil, pessoa_id, coleta_id) "
+        "values (2026, 1, 'DEPUTADO FEDERAL', '9002', 'ANA DE TESTE', %s, %s) returning id",
+        (pessoas[1], coleta)).fetchone()[0]
+    banco.execute(
+        "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, estado, "
+        "metodo, confianca, score, coleta_registro_id, coleta_id) "
+        "values ('camara', '1', %s, %s, 'ativa', 'nome_nascimento', 0.99, 0.99, %s, %s)",
+        (cand, pessoas[0], coleta, coleta))
+    assert identidade.decisoes_sem_ligacao(banco)
+    with pytest.raises(backfill.BancoInconsistente, match="julgamento|merito"):
+        backfill.reparar_identidade(banco)
+
+
+# ------------------------------------------------------------------------------------------------
+# Fusao: o tamanho do grupo (Ruling 91)
+# ------------------------------------------------------------------------------------------------
+def test_grupo_grande_nao_virou_par_e_o_tamanho_fica_exposto(banco):
+    """Mede a afirmacao do brief de que `candidatas` achataria um grupo de 30 em 29 pares."""
+    from portal.pipeline import fusao
+    coleta = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 3, None)
+    cpf_hash = "aa" * 32
+    for i in range(3):
+        pessoa = banco.execute(
+            "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+            (f"PESSOA {i} DE TESTE", coleta)).fetchone()[0]
+        cand = banco.execute(
+            "insert into candidatura (ano, turno, cargo, sq_candidato, nome_civil, cpf_hash, "
+            "pessoa_id, coleta_id) values (2026, 1, 'DEPUTADO FEDERAL', %s, %s, decode(%s, 'hex'), "
+            "%s, %s) returning id",
+            (f"900{i}", f"PESSOA {i} DE TESTE", cpf_hash, pessoa, coleta)).fetchone()[0]
+        banco.execute(
+            "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, estado, "
+            "metodo, confianca, score, coleta_registro_id, coleta_id) "
+            "values ('camara', %s, %s, %s, 'ativa', 'nome_nascimento', 0.99, 0.99, %s, %s)",
+            (str(i), cand, pessoa, coleta, coleta))
+    assert fusao.candidatas(banco) == []                      # nao virou par nenhum
+    grandes = fusao.grupos_grandes(banco)
+    assert len(grandes) == 1 and len(grandes[0][1]) == 3       # e o tamanho esta ali
+
+
+# ------------------------------------------------------------------------------------------------
+# CLI
+# ------------------------------------------------------------------------------------------------
+def test_cli_freshness_imprime_numero_por_fonte(banco, capsys):
+    from portal import cli
+    db.registrar_coleta(banco, "camara_api", "legislaturas", "u", "raw/x", "ok", 58, None)
+    db.atualizar_freshness(banco, "camara_api", status="ok")
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="HTTP 504")
+    assert cli.main(["freshness"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "camara_api" in saida and "58" in saida
+    assert "senado_api" in saida and "HTTP 504" in saida
+
+
+def test_cli_freshness_devolve_codigo_de_erro_quando_ha_fonte_caindo(banco):
+    from portal import cli
+    db.atualizar_freshness(banco, "senado_api", status="erro", erro="HTTP 504")
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 1
+    db.atualizar_freshness(banco, "senado_api", status="ok",
+                           instante=datetime(2030, 1, 1, tzinfo=UTC))
+    assert cli.main(["freshness", "--exigir-tudo-ok"], conexao=lambda: banco) == 0
+
+
+def test_cli_sem_comando_explica_os_comandos(capsys):
+    from portal import cli
+    assert cli.main([]) == 2
+    capturado = capsys.readouterr()
+    saida = capturado.out + capturado.err
+    for comando in ("collect", "load", "backfill", "identity", "freshness"):
+        assert comando in saida
+
+
+def test_cli_backfill_aceita_era_explicita(banco, tmp_raw, monkeypatch):
+    from portal import cli
+    vistas = []
+    monkeypatch.setattr(backfill, "unidades_da_era", lambda era: (vistas.append(era), [])[1])
+    # --sem-base e obrigatorio aqui: sem ele a base real sairia para a rede de verdade
+    assert cli.main(["backfill", "--era", "2018", "--era", "2014", "--sem-base", "--sem-carga"],
+                    conexao=lambda: banco) == 0
+    assert vistas == [2018, 2014]
+
+
+def test_cli_abre_a_conexao_em_autocommit(dsn_concorrencia, sql_dir, monkeypatch):
+    """Sem autocommit nada commita ate o fim, e a retomada deixa de existir (medido).
+
+    Toda escrita do projeto ja esta enquadrada no proprio `with conn.transaction()`; e o autocommit
+    que faz cada um desses blocos virar um BEGIN/COMMIT de verdade em vez de savepoint dentro de uma
+    transacao implicita que nunca fecha. A conexao vai para um banco proprio, nunca para o `portal`.
+    """
+    import psycopg
+    from portal import cli
+    with psycopg.connect(dsn_concorrencia, autocommit=True) as preparo:
+        db.migrate(preparo, sql_dir)
+    vistas = []
+
+    def abrir():
+        conexao = psycopg.connect(dsn_concorrencia)
+        vistas.append(conexao)
+        return conexao
+
+    monkeypatch.setattr(db, "connect", abrir)
+    cli.main(["freshness"])
+    assert vistas and vistas[0].autocommit is True
+
+
+def test_cli_identity_em_ano_municipal_explica_em_vez_de_estourar(banco, capsys):
+    """`resolver` levanta ValueError em ano sem o cargo do sistema, e isso e USO ERRADO, nao defeito.
+
+    Ano municipal elege prefeito e vereador: nao existe candidatura de DEPUTADO FEDERAL em 2024, e
+    `identity --ano 2024` nao tem o que resolver. Sem o ramo de ValueError no `cli` o comando sai
+    com traceback no lugar da frase que diz o que houve.
+    """
+    from portal import cli
+    assert cli.main(["identity", "--ano", "2024", "--sistema", "camara"],
+                    conexao=lambda: banco) == 1
+    capturado = capsys.readouterr()
+    assert "nenhuma candidatura" in capturado.err
+
+
+def test_cli_collect_dependentes_sem_senador_carregado_diz_a_ordem(banco, capsys):
+    from portal import cli
+    assert cli.main(["collect", "--dependentes"], conexao=lambda: banco) == 1
+    assert "collect --dependentes" in capsys.readouterr().out
+
+
+def test_cli_load_nao_abre_cliente_http(banco, tmp_raw, bloquear_rede):
+    from portal import cli
+    with pytest.raises(RuntimeError, match="rede bloqueada"):
+        socket.socket()
+    assert cli.main(["load"], conexao=lambda: banco) == 0

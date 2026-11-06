@@ -75,3 +75,89 @@ def registrar_coleta(
                 (fonte, recurso, dt_coleta),
             ).fetchone()
     return linha[0]
+
+
+TAMANHO_DO_ERRO = 500   # cabe numa tela; a mensagem inteira fica no log de quem rodou
+
+
+def atualizar_freshness(
+    conn: psycopg.Connection,
+    fonte: str,
+    *,
+    status: str,
+    erro: str | None = None,
+    instante: datetime | None = None,
+) -> None:
+    """Atualiza o resumo por fonte em `freshness` (a tabela existe desde a Tarefa 1 e ninguem escrevia).
+
+    `status` e o mesmo vocabulario de `coleta.status`:
+    - 'ok' e 'parcial' movem `ultima_coleta_ok`, porque as duas significam que copia valida chegou
+      (ver o `comment on` da coluna, na migracao 026: a distincao exata vive em `coleta.status`, e
+      fonte que so produz `parcial` nao pode ficar indistinguivel de fonte nunca coletada);
+    - 'erro' move `ultimo_erro` e `ultimo_erro_msg`, e NAO toca `ultima_coleta_ok`.
+
+    Nenhum dos dois lados apaga o outro: o sucesso de hoje nao apaga a falha de ontem. "Velho" se le
+    em `ultima_coleta_ok`; "caindo agora" se le em `ultimo_erro > ultima_coleta_ok`. Limpar o erro no
+    sucesso esconderia instabilidade medida das fontes (o Senado da 503 e ReadTimeout intermitentes, e
+    uma rodada que termina verde depois de tres quedas tem de deixar as tres visiveis).
+
+    `instante` sem fuso levanta, pela mesma razao de `registrar_coleta`: um naive seria interpretado no
+    fuso da sessao e deslocaria o dia.
+
+    O relogio e `clock_timestamp()`, NAO `now()`, e isso e load-bearing. `now()` devolve o instante em
+    que a TRANSACAO comecou, igual para todas as escritas dela. Medido: com as duas escritas na mesma
+    transacao, `ultima_coleta_ok` e `ultimo_erro` saem identicos, a comparacao
+    `ultimo_erro > ultima_coleta_ok` da falso, e "a fonte esta caindo agora" para de ser detectavel
+    exatamente na rodada em que a fonte caiu. Uma rodada de backfill escreve as duas colunas muitas
+    vezes, entao o relogio tem de andar dentro dela.
+    """
+    if status not in ("ok", "parcial", "erro"):
+        raise ValueError(f"status {status!r} fora do vocabulario de coleta.status ('ok', 'parcial', 'erro')")
+    if status == "erro" and not (erro or "").strip():
+        raise ValueError("freshness com status='erro' exige a mensagem: erro sem motivo nao e diagnostico")
+    if instante is not None and instante.tzinfo is None:
+        raise ValueError("instante precisa ter fuso (UTC); datetime sem fuso e ambiguo")
+    if status == "erro":
+        conn.execute(
+            "insert into freshness (fonte, ultimo_erro, ultimo_erro_msg) "
+            "values (%s, coalesce(%s, clock_timestamp()), %s) "
+            "on conflict (fonte) do update set ultimo_erro = excluded.ultimo_erro, "
+            "ultimo_erro_msg = excluded.ultimo_erro_msg",
+            (fonte, instante, (erro or "").strip()[:TAMANHO_DO_ERRO]),
+        )
+        return
+    conn.execute(
+        "insert into freshness (fonte, ultima_coleta_ok) values (%s, coalesce(%s, clock_timestamp())) "
+        "on conflict (fonte) do update set ultima_coleta_ok = excluded.ultima_coleta_ok",
+        (fonte, instante),
+    )
+
+
+def freshness(conn: psycopg.Connection) -> list[tuple]:
+    """O que o portal sabe e o que ele nao sabe, por fonte, lido do banco.
+
+    Junta `freshness` (o resumo que as rodadas escrevem) com `coleta` (o registro por recurso e por
+    dia), porque nenhuma das duas sozinha responde a pergunta: a primeira nao conta recursos e a
+    segunda nao sabe quando a fonte falhou sem corpo (a guarda do Ruling 59 preserva a linha boa do
+    dia, entao o `erro` do dia pode nao estar em `coleta`).
+
+    Devolve (fonte, ultima_coleta_ok, ultimo_erro, ultimo_erro_msg, recursos, ok, parcial, erro,
+    registros), em ordem de fonte. `recursos` conta recursos distintos, nao linhas de coleta.
+    """
+    return conn.execute(
+        # `full outer join` com coalesce na fonte: ha fonte em `coleta` sem linha de resumo (coletada
+        # antes desta tarefa existir) e, no outro sentido, fonte com erro registrado e nenhuma linha
+        # `coleta` do dia (a guarda do Ruling 59 preserva a boa e nao grava a de erro). As duas
+        # aparecem, e e justamente a segunda que responde "o que o portal NAO sabe".
+        "select coalesce(f.fonte, c.fonte), f.ultima_coleta_ok, f.ultimo_erro, f.ultimo_erro_msg, "
+        "coalesce(c.recursos, 0), coalesce(c.ok, 0), coalesce(c.parcial, 0), coalesce(c.erro, 0), "
+        "coalesce(c.registros, 0) "
+        "from freshness f full outer join ("
+        "  select fonte, count(distinct recurso) as recursos, "
+        "         count(*) filter (where status = 'ok') as ok, "
+        "         count(*) filter (where status = 'parcial') as parcial, "
+        "         count(*) filter (where status = 'erro') as erro, "
+        "         coalesce(sum(registros), 0) as registros "
+        "  from coleta group by fonte) c on c.fonte = f.fonte "
+        "order by coalesce(f.fonte, c.fonte)"
+    ).fetchall()
