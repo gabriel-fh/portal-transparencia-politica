@@ -639,23 +639,32 @@ RECURSOS_SO_DE_COMPANHEIRO = frozenset({(camara.FONTE, camara.RECURSO_LEGISLATUR
 # Agora a carga confere ANTES e diz qual legislatura falta e como obte-la.
 RECURSOS_QUE_EXIGEM_MANDATO = ("votos_", "presenca_")
 
+# A pergunta por LEGISLATURA: existe mandato de deputado cobrindo a janela inteira que ela ocupa
+# dentro do ano? Uma consulta por legislatura, que e o que a mensagem de erro sempre afirmou.
+MANDATO_DE_DEPUTADO_COBRINDO = (
+    "select count(*) from mandato where cargo = 'deputado_federal' "
+    "and inicio <= %s and coalesce(fim, date '9999-12-31') >= %s"
+)
+
+# Usada SO quando o `legislaturas.csv` nao foi coletado: sem ele nao da para nomear legislatura
+# nenhuma, e a unica pergunta possivel e a fraca ("existe mandato de deputado tocando um dia do ano").
 MANDATO_DE_DEPUTADO_NO_ANO = (
     "select count(*) from mandato where cargo = 'deputado_federal' "
     "and inicio <= make_date(%s, 12, 31) and coalesce(fim, date '9999-12-31') >= make_date(%s, 1, 1)"
 )
 
 
-def legislaturas_que_cobrem(conn: psycopg.Connection, ano: int) -> list[int]:
-    """As legislaturas que cobrem algum dia do ano, LIDAS do `legislaturas.csv` coletado.
+def _janelas_de_legislatura(conn: psycopg.Connection) -> list[tuple[int, date, date]]:
+    """(legislatura, inicio, fim) de cada legislatura do `legislaturas.csv` coletado.
 
     Lido da fonte e nao calculado de proposito. A aritmetica (legislatura 57 comeca em 2023, uma a
     cada quatro anos) daria o numero certo para o periodo recente e seria uma regra inventada aqui,
     divergente da fonte no passado: as 58 legislaturas reais comecam em 1826 e varias duram menos de
-    quatro anos (a 7a vai de 1848-04-25 a 1849-02-19, medido). Ano de virada e coberto por DUAS, que e
-    por que isto devolve lista: a legislatura muda em fevereiro, nao em janeiro.
+    quatro anos (a 7a vai de 1848-04-25 a 1849-02-19, medido).
 
-    Lista vazia quando o `legislaturas.csv` nao foi coletado: nesse caso nao da para nomear nada, e
-    quem chama tem de dizer isso em vez de inventar um numero.
+    Lista vazia quando o arquivo nao foi coletado, e quem chama tem de dizer isso em vez de inventar
+    um numero. Legislatura sem `inicio` fica de fora: sem inicio nao ha janela. `fim` nulo vira
+    9999-12-31, a mesma convencao de mandato em aberto.
     """
     linha = conn.execute(
         "select caminho_raw from coleta where fonte = %s and recurso = %s "
@@ -668,33 +677,73 @@ def legislaturas_que_cobrem(conn: psycopg.Connection, ano: int) -> list[int]:
         legislatura=pl.col("idLegislatura").str.strip_chars().cast(pl.Int32),
         inicio=pl.col("dataInicio").str.strip_chars().str.to_date("%Y-%m-%d", strict=False),
         fim=pl.col("dataFim").str.strip_chars().str.to_date("%Y-%m-%d", strict=False),
-    ).filter(
-        pl.col("inicio").is_not_null()
-        & (pl.col("inicio") <= date(ano, 12, 31))
-        & (pl.col("fim").fill_null(date(9999, 12, 31)) >= date(ano, 1, 1))
-    )
-    return sorted(df["legislatura"].to_list())
+    ).filter(pl.col("inicio").is_not_null())
+    return sorted((r["legislatura"], r["inicio"], r["fim"] or date(9999, 12, 31))
+                  for r in df.iter_rows(named=True))
+
+
+def _janelas_que_cobrem(conn: psycopg.Connection, ano: int) -> list[tuple[int, date, date]]:
+    return [(n, inicio, fim) for n, inicio, fim in _janelas_de_legislatura(conn)
+            if inicio <= date(ano, 12, 31) and fim >= date(ano, 1, 1)]
+
+
+def legislaturas_que_cobrem(conn: psycopg.Connection, ano: int) -> list[int]:
+    """As legislaturas que cobrem algum dia do ano, LIDAS do `legislaturas.csv` coletado.
+
+    Ano de virada e coberto por DUAS, que e por que isto devolve lista: a legislatura muda em
+    fevereiro, nao em janeiro. Lista vazia quando o arquivo nao foi coletado.
+    """
+    return [n for n, _, _ in _janelas_que_cobrem(conn, ano)]
 
 
 def lacunas_de_mandato(conn: psycopg.Connection, anos: Collection[int]) -> dict[int, list[int]]:
-    """Os anos em que NENHUM mandato de deputado cobre nenhum dia, e as legislaturas que faltam.
+    """Os anos sem o mandato que os cobre, e QUAIS legislaturas faltam. Vazio quando esta coberto.
 
-    Devolve `{ano: [legislaturas que cobrem o ano]}`, vazio quando esta tudo coberto.
+    Devolve `{ano: [legislaturas que faltam]}`. Lista VAZIA significa outra coisa, e so acontece sem
+    o `legislaturas.csv`: nao da para nomear nada (ver `_mensagem_de_lacuna`).
 
-    NAO filtra por "legislatura que ja tem algum mandato carregado", e nao filtrar e deliberado: a
-    primeira versao filtrava e a mutacao mostrou que o filtro ou e inerte ou MENTE. `mandato.legislatura`
-    e a legislatura de INICIO e o mandato de um suplente pode durar poucos meses, entao basta UM
-    mandato curto de 2016 na legislatura 55 para ela contar como "carregada" enquanto 2018 continua
-    sem cobertura nenhuma. Medido: com esse unico mandato, a lista filtrada vinha vazia e o operador
-    recebia "o legislaturas.csv nao foi coletado", que era falso, com um conselho que nao resolvia
-    nada. Sem o filtro ele recebe "2018 precisa da legislatura [55]", que e a verdade: o que falta e
-    a legislatura INTEIRA, e recoletar uma que ja tem parte carregada e idempotente e barato.
+    A GUARDA, E O QUE ELA VALE (Ruling 114). Para cada legislatura que cobre o ano, a pergunta e se
+    existe mandato de deputado cobrindo a JANELA dela dentro do ano. Uma consulta por legislatura. E
+    o que a mensagem de erro ja afirmava por extenso ("2018 precisa da legislatura [55]"). Antes a
+    pergunta era `count(*) > 0` de mandato de deputado tocando UM DIA do ano, que e bem mais fraca
+    do que a frase promete: um mandato de tres meses satisfazia o ano inteiro, a carga passava pela
+    guarda e o operador recebia a falha linha a linha da pos-condicao, que e exatamente o beco que o
+    Ruling 110 existe para remover.
+
+    O FILTRO QUE A RODADA 1 REMOVEU, E A RAZAO CERTA. A rodada 1 removeu um filtro de "legislatura ja
+    carregada" e registrou que ele MENTIA, com o exemplo de um mandato curto de suplente de 2016
+    fazendo a legislatura 55 contar como carregada. Essa justificativa NAO se sustenta com os
+    carregadores de hoje. Os unicos dois escritores de `mandato` sao `carregar_senado_mandatos`
+    (cargo `senador`, que o filtro de cargo desta consulta ja exclui) e `carregar_camara_mandatos`,
+    que grava `inicio` e `fim` do TERMO INTEIRO da legislatura, lidos do `legislaturas.csv`, para
+    TODO deputado. Logo o mandato parcial que a justificativa descreve NAO e produzivel hoje: o
+    filtro era INERTE, nao mentiroso. Remove-lo continua certo, porque ele nao ajudava; o que estava
+    errado era a razao. Conferido na base real: as legislaturas 55, 56 e 57 tem 623, 613 e 648
+    mandatos de deputado, todos com a janela exata do termo.
+
+    POR QUE A RAZAO IMPORTA MAIS QUE O FILTRO: a Tarefa 13 traz `condicao` e o exercicio real do
+    `/historico`, e nesse dia o mandato parcial passa a existir. Ai esta guarda vira CONSERVADORA (e
+    nao mentirosa): ela exige UM mandato cobrindo a janela inteira, entao varios mandatos curtos que
+    juntos cobrem a janela sem buraco serao contados como lacuna. O conserto daquele dia e conferir
+    cobertura por DIA, nao por mandato, e isso custa mais do que uma consulta por legislatura. Nao
+    faca antes de `condicao` entrar.
     """
     faltando: dict[int, list[int]] = {}
     for ano in sorted(set(anos)):
-        if conn.execute(MANDATO_DE_DEPUTADO_NO_ANO, (ano, ano)).fetchone()[0]:
+        janelas = _janelas_que_cobrem(conn, ano)
+        if not janelas:
+            # sem o `legislaturas.csv` so resta a pergunta fraca, e a mensagem diz isso
+            if not conn.execute(MANDATO_DE_DEPUTADO_NO_ANO, (ano, ano)).fetchone()[0]:
+                faltando[ano] = []
             continue
-        faltando[ano] = legislaturas_que_cobrem(conn, ano)
+        sem_mandato = [
+            n for n, inicio, fim in janelas
+            if not conn.execute(
+                MANDATO_DE_DEPUTADO_COBRINDO,
+                (max(inicio, date(ano, 1, 1)), min(fim, date(ano, 12, 31)))).fetchone()[0]
+        ]
+        if sem_mandato:
+            faltando[ano] = sem_mandato
     return faltando
 
 
@@ -703,8 +752,11 @@ def _mensagem_de_lacuna(faltando: dict[int, list[int]]) -> str:
     for ano, legislaturas in sorted(faltando.items()):
         if legislaturas:
             comandos = " ".join(f"--legislatura {n}" for n in legislaturas)
-            partes.append(f"{ano} precisa da legislatura {legislaturas} e nenhuma esta carregada; "
-                          f"obtenha com `portal collect {comandos}` e rode `portal load` de novo")
+            # "nenhuma delas", e nao "nenhuma": a lista e a das que FALTAM, e num ano de virada a
+            # outra legislatura do ano pode estar carregada
+            partes.append(f"{ano} precisa do mandato da legislatura {legislaturas} e nenhuma delas "
+                          f"esta carregada cobrindo o ano; obtenha com `portal collect {comandos}` "
+                          f"e rode `portal load` de novo")
         else:
             partes.append(
                 f"{ano} nao tem nenhum mandato de deputado carregado e o `legislaturas.csv` nao foi "

@@ -987,36 +987,75 @@ def test_ano_com_mandato_carregado_passa_sem_reclamar(banco, tmp_raw):
     assert backfill.lacunas_de_mandato(banco, [2026]) == {}
 
 
-def test_mandato_que_cobre_o_ano_tira_o_ano_da_lacuna(banco, tmp_raw):
-    _legislaturas_no_disco(banco, JANELAS_REAIS)
-    coleta = db.registrar_coleta(banco, camara.FONTE, "votos_2019", "u", "raw/x", "ok", 1, None)
-    pessoa = banco.execute(
-        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
-        (coleta,)).fetchone()[0]
-    banco.execute(
+def _mandato_de_deputado(conn, legislatura: int, inicio: str, fim: str, nome="ANA DE TESTE") -> None:
+    coleta = conn.execute("select id from coleta order by id limit 1").fetchone()[0]
+    pessoa = conn.execute(
+        "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+        (nome, coleta)).fetchone()[0]
+    conn.execute(
         "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
-        "values (%s, 'deputado_federal', 56, '2019-02-01', '2023-01-31', %s)", (pessoa, coleta))
-    assert backfill.lacunas_de_mandato(banco, [2019]) == {}   # fevereiro em diante ja cobre o ano
+        "values (%s, 'deputado_federal', %s, %s, %s, %s)", (pessoa, legislatura, inicio, fim, coleta))
+
+
+def test_ano_de_virada_precisa_das_duas_legislaturas_que_o_cobrem(banco, tmp_raw):
+    """Ruling 114: a guarda passou a exigir cobertura da JANELA de CADA legislatura do ano.
+
+    Isto MUDOU, e mudou para mais forte. Antes, um mandato da 56 (de fevereiro de 2019 em diante)
+    fazia 2019 INTEIRO contar como coberto, e janeiro de 2019, que pertence a legislatura 55, ficava
+    sem mandato nenhum: um voto de 2019-01-15 caia na pos-condicao linha a linha, que e o beco que o
+    Ruling 110 existe para remover. A afirmacao antiga ("fevereiro em diante ja cobre o ano") era a
+    crenca fraca, nao uma medicao.
+
+    Custo, medido: as ERAS sao todas PARES e a virada de legislatura e sempre em ano IMPAR (2015,
+    2019, 2023, 2027), entao nenhuma era do backfill alcanca este caso. Quem o alcanca e
+    `collect --ano 2019`, pelo eixo anual da Camara, e ai a exigencia esta certa.
+    """
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    db.registrar_coleta(banco, camara.FONTE, "votos_2019", "u", "raw/x", "ok", 1, None)
+    _mandato_de_deputado(banco, 56, "2019-02-01", "2023-01-31")
+    # a 56 cobre de fevereiro em diante; janeiro de 2019 e da 55, e ela nao esta carregada
+    assert backfill.lacunas_de_mandato(banco, [2019]) == {2019: [55]}
     assert backfill.lacunas_de_mandato(banco, [2018]) == {2018: [55]}
+    # com as duas carregadas, o ano de virada fecha
+    _mandato_de_deputado(banco, 55, "2015-02-01", "2019-01-31", nome="BIA DE TESTE")
+    assert backfill.lacunas_de_mandato(banco, [2019]) == {}
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {}
+
+
+def test_mandato_que_cobre_so_parte_do_ano_nao_satisfaz_a_guarda(banco, tmp_raw):
+    """Ruling 114: a guarda pergunta se a JANELA esta coberta, nao se existe mandato tocando o ano.
+
+    A mensagem sempre afirmou "2018 precisa da legislatura [55]", e a guarda antiga so perguntava se
+    EXISTE um mandato de deputado tocando um dia do ano: um mandato de tres meses satisfazia o ano
+    inteiro, e o operador recebia a falha linha a linha da pos-condicao em vez da frase.
+
+    Nenhum carregador de hoje produz este mandato parcial, e e por isso que ele e plantado a mao:
+    `carregar_camara_mandatos` grava o TERMO INTEIRO da legislatura para todo deputado, lido do
+    `legislaturas.csv`. E a Tarefa 13, com `condicao` e o exercicio do `/historico`, que o torna
+    real.
+    """
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    db.registrar_coleta(banco, camara.FONTE, "votos_2018", "u", "raw/x", "ok", 1, None)
+    _mandato_de_deputado(banco, 55, "2018-01-01", "2018-03-31", nome="SUPLENTE DE TESTE")
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {2018: [55]}
+    # o termo inteiro, que e o que a Camara grava hoje, satisfaz
+    banco.execute("update mandato set inicio = '2015-02-01', fim = '2019-01-31'")
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {}
 
 
 def test_a_lacuna_nomeia_a_legislatura_mesmo_com_um_mandato_curto_dela_carregado(banco, tmp_raw):
-    """Filtrar por "legislatura ja carregada" ESCONDERIA o que falta. A mutacao mostrou, e e real.
+    """Mandato curto de 2016 na legislatura 55 nao faz 2018 contar como coberto.
 
-    `mandato.legislatura` e a legislatura de INICIO, e o mandato de um suplente pode durar poucos
-    meses. UM mandato de 2016 na legislatura 55 ja faz a 55 contar como carregada, enquanto 2018
-    continua sem cobertura nenhuma. Com o filtro, a lista vinha vazia e o operador recebia "o
-    legislaturas.csv nao foi coletado", que era falso e nao resolvia nada: um beco sem saida
-    silencioso. Sem o filtro ele recebe a verdade, que e "2018 precisa da legislatura [55]".
+    A rodada 1 removeu daqui um filtro de "legislatura ja carregada" e registrou que ele MENTIA, com
+    este exemplo. Conferido no Ruling 114: a justificativa nao se sustenta com os carregadores de
+    hoje, porque o mandato da Camara e sempre o TERMO INTEIRO da legislatura e o unico escritor de
+    janela curta e o do Senado, que o filtro de cargo ja exclui. O filtro era INERTE, nao mentiroso;
+    remove-lo continua certo porque ele nao ajudava. O que defende o comportamento hoje e a guarda
+    por JANELA, e e ela que este teste mede: o mandato plantado nao cobre dia nenhum de 2018.
     """
     _legislaturas_no_disco(banco, [(55, "2015-02-01", "2019-01-31")])
-    coleta = db.registrar_coleta(banco, camara.FONTE, "votos_2018", "u", "raw/x", "ok", 1, None)
-    pessoa = banco.execute(
-        "insert into pessoa (nome_civil, coleta_id) values ('SUPLENTE DE TESTE', %s) returning id",
-        (coleta,)).fetchone()[0]
-    banco.execute(
-        "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
-        "values (%s, 'deputado_federal', 55, '2016-01-01', '2016-03-31', %s)", (pessoa, coleta))
+    db.registrar_coleta(banco, camara.FONTE, "votos_2018", "u", "raw/x", "ok", 1, None)
+    _mandato_de_deputado(banco, 55, "2016-01-01", "2016-03-31", nome="SUPLENTE DE TESTE")
     assert backfill.lacunas_de_mandato(banco, [2018]) == {2018: [55]}
     with pytest.raises(LookupError, match="legislatura 55"):
         backfill.carregar_tudo(banco)

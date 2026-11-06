@@ -638,12 +638,13 @@ def test_recarga_sem_nascimento_preserva_o_ja_conhecido(banco, tmp_raw, zip_amos
 
 
 def test_a_faixa_de_plausibilidade_continua_e_so_a_consequencia_mudou(banco, tmp_raw, zip_amostra):
-    """Ruling 73 classifica, Ruling 109 decide o que fazer. A faixa nao foi afrouxada.
+    """Ruling 73 classifica, Ruling 109 e 111 decidem o que fazer. A faixa nao foi afrouxada.
 
     `to_date("%d/%m/%Y")` aceita '01/02/90' como 0090-02-01 sem erro, entao a faixa continua sendo o
     que pega ano de dois digitos. Os limites exatos (1900 e ano da eleicao menos 16) continuam
-    validos; um dia alem deles continua sendo recusado, agora por descarte contado em vez de por
-    reprovacao do corpo.
+    validos; um dia alem deles continua sendo recusado, agora por ANULACAO contada em
+    `coleta.datas_anuladas` (Ruling 111) em vez de por reprovacao do corpo: a candidatura e gravada,
+    so a data sai. E o que os `assert` deste teste conferem.
     """
     base = tse.parse_candidatos(zip_amostra).head(3)
     nos_limites = base.with_columns(

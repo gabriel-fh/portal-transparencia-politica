@@ -184,7 +184,8 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         nome_civil=_sentinela_para_nulo("NM_CANDIDATO"),
         # medido: DD/MM/AAAA em 21014 das 21017 linhas de 2026, as 3 restantes vazias. O texto cru fica
         # porque e a UNICA forma de distinguir "a fonte nao publicou data" (nulo legitimo) de "a fonte
-        # publicou algo que nao e data" (ilegivel, descartavel): depois do to_date os dois sao nulo.
+        # publicou algo que nao e data" (ilegivel, que ANULA o campo e conta em
+        # `coleta.datas_anuladas`): depois do to_date os dois sao nulo.
         nascimento_texto=_sentinela_para_nulo("DT_NASCIMENTO"),
     ).with_columns(
         # `strict=False` de proposito: medido, 1998 traz 12 linhas '00/00/1900' e 2002 traz 6 como
@@ -193,14 +194,17 @@ def carregar_tse_candidatos(conn, coleta_id: int) -> int:
         # traceback por causa de 12 linhas. Quem julga a data e o bloco abaixo, nao o parser.
         nascimento=pl.col("nascimento_texto").str.to_date("%d/%m/%Y", strict=False)
     )
-    # Ruling 73, corrigido pelo Ruling 109. A faixa continua: piso 1900 (126 anos em 2026: nenhum
-    # candidato) e teto ano da eleicao menos 16 (margem de dois anos sobre os 18 do minimo legal para
-    # vereador). O que mudou e a CONSEQUENCIA. Duas naturezas de data ruim, uma so consequencia:
+    # Ruling 73, corrigido pelo Ruling 109 e INVERTIDO de novo pelo Ruling 111. A faixa continua:
+    # piso 1900 (126 anos em 2026: nenhum candidato) e teto ano da eleicao menos 16 (margem de dois
+    # anos sobre os 18 do minimo legal para vereador). O que mudou duas vezes e a CONSEQUENCIA. Duas
+    # naturezas de data ruim, uma so consequencia:
     #   - ilegivel: tinha texto e nao virou data ('00/00/1900', '2508196');
     #   - fora da faixa: virou data impossivel ('1193-12-26' em 2018, '0944-07-21' em 2002).
-    # As duas sao DESCARTADAS E CONTADAS em `coleta.descartados`, como o voto com campo vazio. Uma
-    # linha podre num corpo bom nao pode reprovar o corpo: medido, uma linha de 29179 impedia 2018 de
-    # carregar, e sem 2018 a fusao de pessoas nao tem entrada nenhuma.
+    # Nas duas o CAMPO E ANULADO e a LINHA E GRAVADA, e a contagem vai para `coleta.datas_anuladas`
+    # (Ruling 111). `coleta.descartados` fica em ZERO aqui de proposito: a 018 define aquela coluna
+    # como linha que a carga NAO promoveu ao nucleo, e estas foram promovidas. Uma linha podre num
+    # corpo bom nao pode reprovar o corpo: medido, uma linha de 29179 impedia 2018 de carregar, e sem
+    # 2018 a fusao de pessoas nao tem entrada nenhuma.
     tinha_texto = pl.col("nascimento_texto").is_not_null()
     ilegivel = tinha_texto & pl.col("nascimento").is_null()
     fora_da_faixa = pl.col("nascimento").is_not_null() & (
