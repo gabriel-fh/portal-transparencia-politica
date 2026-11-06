@@ -399,3 +399,208 @@ def coletar_senadores_legislatura(conn, cliente: Cliente, legislatura: int, *,
     df = parse_lista_legislatura(cliente.obter(url))
     validar_senadores_legislatura(df, minimo_linhas=minimo_linhas)
     return raw.gravar(conn, FONTE, recurso_senadores_legislatura(legislatura), url, df)
+
+
+# ---------------------------------------------------------------------------------------------
+# Tarefa 13: filiacao partidaria, composicao de comissoes e a lideranca das duas casas.
+#
+# Medido em 2026-11-06:
+# - `/senador/{codigo}/filiacoes` traz `FiliacaoParlamentar.Parlamentar.Filiacoes.Filiacao[]`, cada
+#   item com `Partido` ({CodigoPartido, SiglaPartido, NomePartido}) e `DataFiliacao`, mais
+#   `DataDesfiliacao` quando a filiacao terminou. A ordem vem DECRESCENTE por `DataFiliacao`, entao
+#   quem quiser cronologia ordena (a view `vw_trocas_partido` o faz no banco).
+# - 219 filiacoes nos 81 senadores em exercicio, nenhum com zero, nenhuma sem `SiglaPartido` nem sem
+#   `DataFiliacao`, e 81 sem `DataDesfiliacao` (a filiacao de hoje).
+# - O senador 5672 tem REPUBLICANOS, DEM, UNIÃO e REPUBLICANOS de novo: o RETORNO a um partido
+#   anterior existe no dado real, e e por isso que `trocas` conta transicoes e nao partidos
+#   distintos (Ruling 129). Com `distinct` ele responderia 2 em vez de 3. No recorte inteiro, 17 dos
+#   81 voltaram a um partido anterior, e a definicao por `distinct` perderia 21 das 136 transicoes.
+# - ZERO grupos de (partido, inicio) repetidos na MESMA fonte, nos 81: a chave unica da migracao 004
+#   (pessoa_id, partido, inicio) nao colide com o dado real, e o Ruling 132 continua de pe.
+# - `/senador/{codigo}/comissoes` traz
+#   `MembroComissaoParlamentar.Parlamentar.MembroComissoes.Comissao[]`, com `IdentificacaoComissao`
+#   ({CodigoComissao, SiglaComissao, NomeComissao, SiglaCasaComissao}), `DescricaoParticipacao` e
+#   `DataInicio`; `DataFim` aparece em 56 dos 82 itens do senador 5672 (participacao em aberto nao
+#   traz o campo). Nos 81 senadores: 7173 linhas, nenhum com zero, 5504 com `DataFim`, participacao
+#   em 'Titular' (4663), 'Suplente' (2508) e 'Nato' (2), e casa 'SF' (4580) ou 'CN' (2593).
+#   38 grupos repetem (senador, comissao, cargo, DataInicio) com `DataFim` diferente e 3 repetem a
+#   quintupla INTEIRA: por isso `fim` entra na chave de `orgao_membro` (duas linhas, nenhuma
+#   escolhida) e o upsert consolida a duplicata exata.
+# - `/composicao/lideranca` e uma LISTA JSON sem envelope, 292 itens, e e a composicao de HOJE: so
+#   `dataDesignacao`, nunca fim. `casa` e 'CD' em 219 itens, 'CN' em 37 e 'SF' em 36, ou seja o
+#   Senado publica a lideranca de partido NA CAMARA, e e `formaTratamentoParlamentar` (nao a casa,
+#   nem a presenca de `codigoDeputado`) que diz em qual sistema o parlamentar tem identificador:
+#   medido, 27 dos 47 registros de senador tambem trazem `codigoDeputado`, que e um id antigo da
+#   Camara e nao esta no cadastro de hoje.
+# ---------------------------------------------------------------------------------------------
+RECURSO_FILIACOES_PREFIXO = "filiacoes_"
+RECURSO_COMISSOES_PREFIXO = "comissoes_"
+RECURSO_LIDERANCAS = "liderancas"
+
+COLUNAS_FILIACOES_ESPERADAS = frozenset({"CodigoParlamentar", "SiglaPartido", "DataFiliacao"})
+COLUNAS_COMISSOES_ESPERADAS = frozenset({"CodigoParlamentar", "CodigoComissao", "NomeComissao",
+                                         "SiglaCasaComissao", "DescricaoParticipacao", "DataInicio"})
+COLUNAS_LIDERANCA_ESPERADAS = frozenset({"casa", "codigoParlamentar", "formaTratamentoParlamentar",
+                                         "dataDesignacao", "descricaoTipoLideranca",
+                                         "descricaoTipoUnidadeLideranca", "idTipoUnidadeLideranca"})
+# Piso de plausibilidade: 292 registros medidos em 2026-11-06, de 18 unidades de lideranca. 150 fica
+# bem abaixo do medido e ainda recusa captura truncada; a composicao e de HOJE e encolhe entre
+# legislaturas, entao um piso perto de 292 recusaria recesso legitimo.
+MINIMO_LIDERANCAS_PRODUCAO = 150
+# Vocabulario FECHADO de quem a lideranca nomeia. Sigla nova falha alto, em vez de a carga escolher
+# um sistema errado e pendurar a lideranca na pessoa de outra casa.
+TRATAMENTO_PARA_SISTEMA = {"Deputado": "camara", "Deputada": "camara",
+                           "Senador": "senado", "Senadora": "senado"}
+# `casa` da lideranca, no vocabulario de `orgao.casa`. Tambem FECHADO.
+CASA_DA_LIDERANCA = {"CD": "camara", "SF": "senado", "CN": "congresso"}
+
+
+def _recurso_filiacoes(codigo: str) -> str:
+    return f"{RECURSO_FILIACOES_PREFIXO}{codigo}"
+
+
+def _recurso_comissoes(codigo: str) -> str:
+    return f"{RECURSO_COMISSOES_PREFIXO}{codigo}"
+
+
+def _linhas_do_parlamentar(parlamentar: dict, itens: list[dict], aninhado: str | None) -> list[dict]:
+    """Uma linha por item, com o codigo e o nome do parlamentar repetidos e `aninhado` achatado.
+
+    `CodigoParlamentar` e `NomeParlamentar` sao DERIVADOS (o corpo os traz uma vez, fora da lista), e
+    sem eles a carga nao sabe de quem e a linha. O resto e copia: nenhum campo da fonte e descartado.
+    """
+    derivadas = {"CodigoParlamentar": parlamentar.get("Codigo"), "NomeParlamentar": parlamentar.get("Nome")}
+    linhas = []
+    for item in itens:
+        interno = (item.get(aninhado) or {}) if aninhado else {}
+        linhas.append({k: v for k, v in derivadas.items() if v is not None}
+                      | _plano({k: v for k, v in item.items() if k != aninhado})
+                      | _plano(interno))
+    return linhas
+
+
+def _quadro(linhas: list[dict], colunas) -> pl.DataFrame:
+    """DataFrame de texto; sem linhas, um quadro VAZIO mas com as colunas, para a carga poder ler."""
+    if not linhas:
+        return pl.DataFrame(schema={c: pl.String for c in sorted(colunas)})
+    return pl.from_dicts(linhas, infer_schema_length=None).cast(pl.String)
+
+
+def parse_filiacoes(payload: bytes) -> pl.DataFrame:
+    """Uma linha por filiacao partidaria, com o `Partido` achatado na propria linha."""
+    parlamentar = _desce(payload, "FiliacaoParlamentar", "Parlamentar")
+    itens = _como_lista((parlamentar.get("Filiacoes") or {}).get("Filiacao"))
+    return _quadro(_linhas_do_parlamentar(parlamentar, itens, "Partido"), COLUNAS_FILIACOES_ESPERADAS)
+
+
+def validar_filiacoes(df: pl.DataFrame, codigo: str, *, minimo_linhas: int = 1) -> None:
+    """Recusa corpo de outro parlamentar, sem as colunas da carga, ou com filiacao sem data.
+
+    O piso padrao e 1, pela mesma razao de `coletar_votacoes`: corpo vazio e INDISTINGUIVEL de
+    captura truncada, e `coleta` com `ok` tem de significar copia valida. Medido em 2026-11-06, os
+    81 senadores em exercicio tem ao menos uma filiacao (219 linhas no total), entao o piso de 1 nao
+    recusa nenhum caso real conhecido. Quem coletar parlamentar antigo, de quem a fonte pode nao
+    publicar filiacao nenhuma, passa `minimo_linhas=0` de proposito.
+    """
+    faltando = sorted(COLUNAS_FILIACOES_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a lista de filiacoes: faltam colunas {faltando}")
+    if df.height < minimo_linhas:
+        raise ValueError(f"lista de filiacoes implausivel: {df.height} linhas (minimo {minimo_linhas}, "
+                         f"senador {codigo})")
+    if df.height == 0:
+        return
+    if set(df["CodigoParlamentar"].to_list()) != {codigo}:
+        raise ValueError(f"corpo de filiacoes nao e do senador {codigo}: "
+                         f"{df['CodigoParlamentar'].unique().to_list()}")
+    for campo in ("SiglaPartido", "DataFiliacao"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"filiacao sem {campo} (senador {codigo})")
+
+
+def coletar_filiacoes(conn, cliente: Cliente, codigo: str, *, minimo_linhas: int = 1) -> int:
+    """Baixa as filiacoes partidarias de um senador, valida, grava o bruto e devolve o `coleta.id`."""
+    url = f"{BASE}/senador/{codigo}/filiacoes"
+    df = parse_filiacoes(cliente.obter(url))
+    validar_filiacoes(df, codigo, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, _recurso_filiacoes(codigo), url, df)
+
+
+def parse_comissoes(payload: bytes) -> pl.DataFrame:
+    """Uma linha por participacao em comissao, com `IdentificacaoComissao` achatada na linha."""
+    parlamentar = _desce(payload, "MembroComissaoParlamentar", "Parlamentar")
+    itens = _como_lista((parlamentar.get("MembroComissoes") or {}).get("Comissao"))
+    return _quadro(_linhas_do_parlamentar(parlamentar, itens, "IdentificacaoComissao"),
+                   COLUNAS_COMISSOES_ESPERADAS)
+
+
+def validar_comissoes(df: pl.DataFrame, codigo: str, *, minimo_linhas: int = 1) -> None:
+    """Recusa corpo de outro parlamentar, sem as colunas da carga, ou com participacao sem cargo/inicio.
+
+    Piso padrao 1, pela mesma razao de `validar_filiacoes`: medido em 2026-11-06, os 81 senadores em
+    exercicio tem ao menos uma participacao (7173 linhas no total, de 'Titular', 'Suplente' e 'Nato').
+    """
+    faltando = sorted(COLUNAS_COMISSOES_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a lista de comissoes: faltam colunas {faltando}")
+    if df.height < minimo_linhas:
+        raise ValueError(f"lista de comissoes implausivel: {df.height} linhas (minimo {minimo_linhas}, "
+                         f"senador {codigo})")
+    if df.height == 0:
+        return
+    if set(df["CodigoParlamentar"].to_list()) != {codigo}:
+        raise ValueError(f"corpo de comissoes nao e do senador {codigo}: "
+                         f"{df['CodigoParlamentar'].unique().to_list()}")
+    for campo in ("CodigoComissao", "NomeComissao", "DescricaoParticipacao", "DataInicio"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"participacao em comissao sem {campo} (senador {codigo})")
+
+
+def coletar_comissoes(conn, cliente: Cliente, codigo: str, *, minimo_linhas: int = 1) -> int:
+    """Baixa as comissoes de um senador, valida, grava o bruto e devolve o `coleta.id`."""
+    url = f"{BASE}/senador/{codigo}/comissoes"
+    df = parse_comissoes(cliente.obter(url))
+    validar_comissoes(df, codigo, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, _recurso_comissoes(codigo), url, df)
+
+
+def parse_liderancas(payload: bytes) -> pl.DataFrame:
+    """Uma linha por designacao de lideranca; `observacoes` (lista) fica como texto JSON."""
+    itens = json.loads(payload)
+    if not isinstance(itens, list):
+        raise ValueError("envelope inesperado: /composicao/lideranca devolve uma lista")
+    if not all(isinstance(i, dict) for i in itens):
+        raise ValueError("envelope inesperado: item de lideranca que nao e objeto")
+    return _quadro([_plano(i) for i in itens], COLUNAS_LIDERANCA_ESPERADAS)
+
+
+def validar_liderancas(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_LIDERANCAS_PRODUCAO) -> None:
+    """Recusa corpo que nao e a composicao de lideranca, e vocabulario novo de casa ou tratamento.
+
+    Os dois vocabularios sao FECHADOS aqui, na coleta, e nao na carga: e a carga que escolhe em qual
+    sistema procurar a pessoa, e uma sigla nova que chegasse a ela penduraria a lideranca na pessoa
+    de outra casa, em silencio. Falhar na coleta deixa o motivo gravado e o nucleo intacto.
+    """
+    if df.height < minimo_linhas:
+        raise ValueError(f"composicao de lideranca implausivel: {df.height} itens (minimo {minimo_linhas})")
+    faltando = sorted(COLUNAS_LIDERANCA_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e a composicao de lideranca: faltam colunas {faltando}")
+    for campo in ("casa", "codigoParlamentar", "formaTratamentoParlamentar", "dataDesignacao",
+                  "descricaoTipoLideranca", "descricaoTipoUnidadeLideranca", "idTipoUnidadeLideranca"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"lideranca sem {campo}")
+    for coluna, vocabulario, o_que in (("casa", CASA_DA_LIDERANCA, "casa"),
+                                       ("formaTratamentoParlamentar", TRATAMENTO_PARA_SISTEMA, "tratamento")):
+        fora = sorted(set(df[coluna].to_list()) - set(vocabulario))
+        if fora:
+            raise ValueError(f"lideranca com {o_que} fora do vocabulario conhecido: {fora} "
+                             f"(conhecidos: {sorted(vocabulario)})")
+
+
+def coletar_liderancas(conn, cliente: Cliente, *, minimo_linhas: int = MINIMO_LIDERANCAS_PRODUCAO) -> int:
+    """Baixa `/composicao/lideranca` (a composicao de HOJE das duas casas), valida e grava o bruto."""
+    url = f"{BASE}/composicao/lideranca"
+    df = parse_liderancas(cliente.obter(url))
+    validar_liderancas(df, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, RECURSO_LIDERANCAS, url, df)

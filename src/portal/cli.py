@@ -487,9 +487,11 @@ def construir_parser() -> argparse.ArgumentParser:
                    help="listagem de deputados de uma legislatura (repetivel); e o que a mensagem de "
                         "lacuna do `load` pede quando falta o mandato que cobre um ano")
     p.add_argument("--dependentes", action="store_true",
-                   help="os recursos por parlamentar do Senado, cujos nomes so existem depois do "
-                        "`load` (sem eles nenhum senador tem data de nascimento, e sem data nenhum "
-                        "senador e aceito nem entra na fusao)")
+                   help="os recursos POR PARLAMENTAR, cujos nomes so existem depois do `load`: "
+                        "mandatos, detalhe, filiacoes e comissoes de cada senador, e o historico de "
+                        "cada deputado das legislaturas medidas. Sem o detalhe nenhum senador tem "
+                        "data de nascimento, e sem data nenhum senador e aceito nem entra na fusao; "
+                        "sem o historico nenhum deputado tem filiacao partidaria")
     p.add_argument("--senado-votacoes", nargs=2, metavar=("INICIO", "FIM"),
                    type=date.fromisoformat,
                    help="votacoes do Senado na janela AAAA-MM-DD AAAA-MM-DD (a fonte recusa janela "

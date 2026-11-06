@@ -56,14 +56,28 @@ comment on column schema_migracao.soma is
 -- O PREFIXO NO `id_externo` NAO E DECORACAO: a bancada liderada na Camara e identificada pela uri do
 -- PARTIDO (.../partidos/36814), que e outro namespace numerico; sem prefixo, o partido 36814 e o
 -- orgao 36814 colidiriam na mesma chave e o portal juntaria dois corpos distintos.
+--
+-- `casa` E `tipo` SAO NULOS QUANDO A FONTE NAO OS PUBLICA, e as duas nulidades foram medidas em
+-- 2026-11-06, nao supostas:
+--
+-- - `tipo`: `GET /orgaos` traz 1659 orgaos com `tipoOrgao` em 21 valores, mas 59 dos 215 orgaos que
+--   aparecem em `orgaosDeputados-L57.csv` NAO estao em `/orgaos`, e o CSV nao tem coluna de tipo.
+--   Com `not null`, a carga da composicao teria de inventar um tipo para esses 59 ou recusar a
+--   participacao de 59 orgaos reais.
+-- - `casa`: a API da Camara NAO publica casa nenhuma. Derivar a casa de `tipoOrgao` seria regra
+--   inventada aqui, e ela nao e necessaria: 6 dos 21 tipos NOMEIAM o Congresso ('Órgão do Congresso
+--   Nacional', 'Comissão Mista', 'Comissão Mista Permanente', 'Comissão Mista Especial', 'Comissão
+--   Representativa do CN', 'Comissão Parlamentar Mista de Inquérito'), entao o fato esta em `tipo`,
+--   verbatim da fonte. O Senado, ao contrario, publica a casa como campo ('CD', 'SF', 'CN'), e e so
+--   dele que esta coluna e preenchida.
 create table orgao (
     id         bigserial primary key,
     sistema    text not null check (sistema in ('camara', 'senado')),   -- quem publica
-    casa       text not null check (casa in ('camara', 'senado', 'congresso')),  -- onde funciona
+    casa       text check (casa in ('camara', 'senado', 'congresso')),  -- onde funciona; nulo se a fonte nao diz
     id_externo text not null,
     sigla      text,
     nome       text not null,
-    tipo       text not null,        -- vocabulario da fonte ('Comissão Permanente', 'Liderança de Partido...')
+    tipo       text,               -- vocabulario da fonte ('Comissão Permanente', 'Liderança de Partido...')
     coleta_id  bigint not null references coleta(id),
     unique (sistema, id_externo)
 );
@@ -71,7 +85,9 @@ create table orgao (
 comment on table orgao is
     'Colegiado (comissao, mesa, conselho) ou unidade de lideranca das duas casas. `sistema` e quem '
     'publica, `casa` e onde o orgao funciona, e os dois divergem: o Senado publica lideranca de '
-    'partido na Camara (219 de 292 registros medidos em 2026-11-06).';
+    'partido na Camara (219 de 292 registros medidos em 2026-11-06). `casa` e `tipo` sao nulos '
+    'quando a fonte do corpo nao os publica: a API da Camara nao traz casa, e 59 dos 215 orgaos de '
+    'orgaosDeputados-L57.csv nao estao em GET /orgaos, que e o unico recurso dela com tipo.';
 
 -- A chave INCLUI `fim`, e isso e decisao com medicao, nao gosto. Medido em orgaosDeputados-L57.csv
 -- (2026-11-06, 13343 linhas): 16 grupos tem a MESMA (orgao, deputado, cargo, dataInicio) com `fim`

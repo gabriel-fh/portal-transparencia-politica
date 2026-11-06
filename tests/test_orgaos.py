@@ -1,0 +1,840 @@
+"""Tarefa 13: filiacao partidaria, liderancas e composicao de comissoes.
+
+OS CINCO TESTES DO PLANO ESTAO AQUI, FORTALECIDOS, nenhum removido nem enfraquecido (Ruling 130).
+O plano os escreveu com assertivas que a tabela VAZIA satisfaz:
+
+1. `test_filiacao_do_senado_tem_periodo_com_inicio`: `count(*) where inicio is null == 0` e verdadeiro
+   numa tabela vazia;
+2. `test_filiacao_do_deputado_sai_do_historico`: `> 0` passa com UMA linha, inclusive de sorte;
+3. `test_trocas_de_partido_conta_distintos_menos_um`: a assertiva `trocas == cardinality - 1` REPETIA
+   a implementacao proposta, entao era verdadeira para qualquer dado e qualquer defeito (tautologia);
+4. `test_membro_de_comissao_tem_cargo_e_inicio`: `count(*) where ... is null == 0`, vazio passa;
+5. `test_orgao_extinto_sem_membros_carrega_sem_erro`: `>= 1` num `left join` passa quando a carga
+   gravou ZERO membros, porque ai TODO orgao fica sem membro.
+
+Cada um ganhou um piso LITERAL medido da propria fixture, e o 5 ganhou o id do orgao extinto por
+nome. A assertiva original de cada um continua no corpo do teste, acima do piso: fortalecer nao e
+mexer no que o plano pediu, e e o piso que mede.
+
+As fixtures sao dados REAIS medidos em 2026-11-06 (tests/fixtures/senado_filiacoes_5672.json,
+senado_comissoes_5672.json, camara_historico_204426.json) mais tres casos DECLARADOS que a fonte real
+nao oferece junta (a sequencia A, B, A exata do Ruling 129, a re-filiacao A, A e a filiacao unica).
+"""
+import json
+from types import SimpleNamespace
+
+import polars as pl
+import pytest
+
+from portal import db, raw
+from portal.http import Cliente
+from portal.pipeline import load
+from portal.sources import camara, senado
+from tests.test_votacoes import FIXTURES, _ler
+
+
+@pytest.fixture
+def banco(conn, sql_dir):
+    db.migrate(conn, sql_dir)
+    return conn
+
+
+def _coleta(conn, fonte, recurso, registros=1):
+    return db.registrar_coleta(conn, fonte, recurso, "http://fixture", "raw/x", "ok", registros, None)
+
+
+def _pessoa(conn, nome, sistema, id_externo, coleta):
+    pessoa = conn.execute(
+        "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+        (nome, coleta)).fetchone()[0]
+    conn.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, %s, %s, 1.0, 'fonte_direta', %s)", (pessoa, sistema, id_externo, coleta))
+    return pessoa
+
+
+def _payload_filiacoes(codigo: str, nome: str, filiacoes) -> bytes:
+    """Corpo de `/senador/{codigo}/filiacoes` no formato REAL da fonte (ver a fixture do 5672).
+
+    `filiacoes` e uma lista de (sigla, DataFiliacao, DataDesfiliacao ou None), e a ordem fica como foi
+    dada: a fonte real devolve decrescente por `DataFiliacao`, e quem ordena e a view.
+    """
+    itens = []
+    for sigla, inicio, fim in filiacoes:
+        item = {"Partido": {"CodigoPartido": str(abs(hash(sigla)) % 1000),
+                            "SiglaPartido": sigla, "NomePartido": f"Partido {sigla}"},
+                "DataFiliacao": inicio}
+        if fim is not None:
+            item["DataDesfiliacao"] = fim
+        itens.append(item)
+    return json.dumps({"FiliacaoParlamentar": {"Parlamentar": {
+        "Codigo": codigo, "Nome": nome, "Filiacoes": {"Filiacao": itens}}}}).encode()
+
+
+def _gravar_filiacoes(conn, codigo, nome, filiacoes):
+    """Passa o corpo pelo parse e pelo validador REAIS e grava o Parquet bruto da coleta."""
+    df = senado.parse_filiacoes(_payload_filiacoes(codigo, nome, filiacoes))
+    senado.validar_filiacoes(df, codigo)
+    return raw.gravar(conn, senado.FONTE, senado._recurso_filiacoes(codigo),
+                      f"{senado.BASE}/senador/{codigo}/filiacoes", df)
+
+
+# As tres sequencias do Ruling 129, declaradas, com o numero que cada uma tem de responder.
+# `trocas` conta TRANSICOES (pares adjacentes em que o partido muda), nao partidos distintos.
+CASOS_DE_TROCA = {
+    # nome da fixture: (codigo, sequencia cronologica, trocas, cardinality(partidos))
+    "vai_e_volta": ("9001", [("A", "2011-01-01", "2015-01-01"), ("B", "2015-01-01", "2019-01-01"),
+                             ("A", "2019-01-01", None)], 2, 3),
+    "re_filiacao": ("9002", [("A", "2011-01-01", "2015-01-01"), ("A", "2019-01-01", None)], 0, 2),
+    "uma_so": ("9003", [("A", "2011-01-01", None)], 0, 1),
+}
+# A fixture real: o senador 5672 tem REPUBLICANOS, DEM, UNIAO e REPUBLICANOS DE NOVO (medido em
+# 2026-11-06). E o caso "vai e volta" no dado publicado, com 3 transicoes e 4 filiacoes.
+FILIACOES_REAIS_5672 = 4
+TROCAS_REAIS_5672 = 3
+PARTIDOS_DISTINTOS_5672 = 3
+# 3 + 2 + 1 das declaradas, mais as 4 reais
+FILIACOES_NA_FIXTURE = 10
+
+
+@pytest.fixture
+def base_filiacoes(banco, tmp_raw):
+    """As filiacoes do Senado carregadas pela carga real: as tres sequencias do Ruling 129 e o 5672."""
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 4)
+    ids = SimpleNamespace()
+    for nome, (codigo, sequencia, _, _) in CASOS_DE_TROCA.items():
+        setattr(ids, nome, _pessoa(banco, f"SENADOR {codigo}", "senado", codigo, coleta_cadastro))
+        load.carregar_filiacoes(banco, _gravar_filiacoes(banco, codigo, f"SENADOR {codigo}", sequencia))
+    ids.real = _pessoa(banco, "ALAN RICK MIRANDA", "senado", "5672", coleta_cadastro)
+    df = senado.parse_filiacoes((FIXTURES / "senado_filiacoes_5672.json").read_bytes())
+    senado.validar_filiacoes(df, "5672")
+    ids.coleta_real = raw.gravar(banco, senado.FONTE, senado._recurso_filiacoes("5672"),
+                                f"{senado.BASE}/senador/5672/filiacoes", df)
+    load.carregar_filiacoes(banco, ids.coleta_real)
+    # `pid` e o nome que o plano usa no teste de trocas: a pessoa que saiu de A para B e VOLTOU para A
+    ids.pid = ids.vai_e_volta
+    return ids
+
+
+# O historico do deputado 204426 (real, medido): 6 linhas, 3 delas retrato de legislatura, e PT em
+# todas, entao UMA filiacao derivada.
+FILIACOES_DO_204426 = 1
+LINHAS_DO_HISTORICO_204426 = 6
+# O caso declarado da troca com retrato velho no meio: o retrato da legislatura 48 (PCdoB) tem o
+# `dataHora` do inicio da legislatura CORRENTE, entao sem o filtro ele cai entre PT e PSB e inventa
+# duas trocas. Com o filtro: duas filiacoes, PT e PSB, nessa ordem.
+HISTORICO_COM_TROCA = [
+    # (idLegislatura, dataHora, siglaPartido, situacao, descricaoStatus)
+    (56, "2019-02-01T11:45", "PT", "Exercício", "Entrada - Posse de Eleito Titular"),
+    (57, "2023-02-01T12:05", "PT", "Exercício", "Entrada - Posse de Eleito Titular"),
+    (57, "2024-03-15T10:00", "PSB", "Exercício", "Alteração de partido"),
+    (48, "2023-02-01T00:00", "PCdoB", None, camara.STATUS_RETRATO_DA_LEGISLATURA),
+    (57, "2023-02-01T00:00", "PT", None, camara.STATUS_RETRATO_DA_LEGISLATURA),
+]
+FILIACOES_DA_TROCA = 2
+PARTIDOS_DA_TROCA = ["PT", "PSB"]
+
+
+def _payload_historico(id_deputado: str, linhas) -> bytes:
+    """Corpo de `GET /deputados/{id}/historico` no formato REAL (ver a fixture do 204426)."""
+    return json.dumps({"dados": [
+        {"id": int(id_deputado), "nome": f"DEPUTADO {id_deputado}", "siglaPartido": partido,
+         "idLegislatura": legislatura, "dataHora": instante, "situacao": situacao,
+         "condicaoEleitoral": None, "descricaoStatus": status}
+        for legislatura, instante, partido, situacao, status in linhas]}).encode()
+
+
+def _gravar_historico(conn, id_deputado, corpo: bytes):
+    df = camara.parse_dados(corpo)
+    camara.validar_historico(df, id_deputado)
+    return raw.gravar(conn, camara.FONTE_API, camara.recurso_historico(id_deputado),
+                      camara.URL_HISTORICO.format(id=id_deputado), df)
+
+
+@pytest.fixture
+def base_historico_camara(banco, tmp_raw):
+    """O historico de dois deputados COLETADO e nao carregado: a carga e o que o teste exercita."""
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 2)
+    ids = SimpleNamespace()
+    ids.com_troca = _pessoa(banco, "DEPUTADO 999001", "camara", "999001", coleta_cadastro)
+    ids.coleta_id = _gravar_historico(banco, "999001", _payload_historico("999001", HISTORICO_COM_TROCA))
+    ids.real = _pessoa(banco, "CARLOS VERAS", "camara", "204426", coleta_cadastro)
+    ids.coleta_real = _gravar_historico(
+        banco, "204426", (FIXTURES / "camara_historico_204426.json").read_bytes())
+    return ids
+
+
+# A amostra de `/orgaos`: tres orgaos REAIS do corpo medido em 2026-11-06, um deles (a comissao
+# especial 2473, extinta) sem composicao nenhuma nos outros corpos. O nome e o que o teste procura.
+ORGAOS_DA_FIXTURE = [
+    {"id": 2040, "sigla": "GPARGENTINA", "nome": "Grupo Parlamentar Brasil - Argentina",
+     "codTipoOrgao": 2, "tipoOrgao": "Comissão Permanente", "apelido": None,
+     "nomePublicacao": "Grupo Parlamentar Brasil - Argentina", "nomeResumido": None},
+    {"id": 4, "sigla": "MESA", "nome": "Mesa Diretora da Câmara dos Deputados",
+     "codTipoOrgao": 1, "tipoOrgao": "Comissão Diretora", "apelido": "Mesa Diretora",
+     "nomePublicacao": "Mesa Diretora", "nomeResumido": None},
+    {"id": 2473, "sigla": "PEC00106", "nome": "PEC 106/19 - Comissão Especial Extinta",
+     "codTipoOrgao": 3, "tipoOrgao": "Comissão Especial", "apelido": None,
+     "nomePublicacao": "PEC 106/19", "nomeResumido": None},
+]
+ORGAO_EXTINTO = "PEC 106/19 - Comissão Especial Extinta"
+# Medido na fixture real do senador 5672: 82 participacoes ('Suplente' em 47, 'Titular' em 35), 41
+# comissoes distintas (21 do Congresso e 20 do Senado) e ZERO repeticao da chave inteira.
+MEMBROS_DO_5672 = 82
+COMISSOES_DO_5672 = 41
+
+
+@pytest.fixture
+def base_comissoes(banco, tmp_raw):
+    """Orgaos da Camara (com um extinto, sem composicao) e as comissoes reais do senador 5672."""
+    ids = SimpleNamespace()
+    df_orgaos = camara.parse_dados(json.dumps({"dados": ORGAOS_DA_FIXTURE}).encode())
+    camara.validar_orgaos(df_orgaos, minimo_linhas=len(ORGAOS_DA_FIXTURE))
+    ids.coleta_orgaos = raw.gravar(banco, camara.FONTE_API, camara.RECURSO_ORGAOS,
+                                   camara.URL_ORGAOS, df_orgaos)
+    load.carregar_orgaos(banco, ids.coleta_orgaos)
+
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    ids.senador = _pessoa(banco, "ALAN RICK MIRANDA", "senado", "5672", coleta_cadastro)
+    df = senado.parse_comissoes((FIXTURES / "senado_comissoes_5672.json").read_bytes())
+    senado.validar_comissoes(df, "5672")
+    ids.coleta_comissoes = raw.gravar(banco, senado.FONTE, senado._recurso_comissoes("5672"),
+                                      f"{senado.BASE}/senador/5672/comissoes", df)
+    ids.membros = load.carregar_comissoes(banco, ids.coleta_comissoes)
+    ids.orgao_extinto = banco.execute(
+        "select id from orgao where nome = %s", (ORGAO_EXTINTO,)).fetchone()[0]
+    return ids
+
+
+# ------------------------------------------------------------------ os cinco testes do plano
+
+def test_filiacao_do_senado_tem_periodo_com_inicio(banco, base_filiacoes):
+    """Do plano, com piso: `inicio` nulo e zero E a tabela tem as 10 filiacoes da fixture.
+
+    Sem o piso, a assertiva do plano e verdadeira numa tabela VAZIA, que e o estado em que esta
+    tabela viveu desde a migracao 004 (Ruling 131).
+    """
+    with banco.cursor() as c:
+        c.execute("select count(*) from filiacao where inicio is null")
+        assert c.fetchone()[0] == 0
+        c.execute("select count(*) from filiacao")
+        assert c.fetchone()[0] == FILIACOES_NA_FIXTURE
+        # o corpo REAL do 5672, isolado: quatro filiacoes, nenhuma sem inicio
+        c.execute("select count(*) from filiacao where pessoa_id = %s", (base_filiacoes.real,))
+        assert c.fetchone()[0] == FILIACOES_REAIS_5672
+
+
+def test_filiacao_do_deputado_sai_do_historico(banco, base_historico_camara):
+    """Do plano, com piso e com a ORDEM dos partidos: `> 0` passava com uma linha de sorte.
+
+    A sequencia esperada e tambem o que prova que o retrato de legislatura ficou fora: com ele
+    dentro, o PCdoB da legislatura 48 (datado no inicio da legislatura CORRENTE) cairia entre PT e
+    PSB e a lista teria tres partidos.
+    """
+    load.carregar_filiacoes(banco, base_historico_camara.coleta_id)
+    with banco.cursor() as c:
+        c.execute("""select count(*) from filiacao f
+                     join pessoa_identificador pi on pi.pessoa_id = f.pessoa_id
+                     where pi.sistema = 'camara'""")
+        assert c.fetchone()[0] > 0
+        c.execute("""select count(*) from filiacao f
+                     join pessoa_identificador pi on pi.pessoa_id = f.pessoa_id
+                     where pi.sistema = 'camara'""")
+        assert c.fetchone()[0] == FILIACOES_DA_TROCA
+        c.execute("select partido, inicio, fim from filiacao where pessoa_id = %s order by inicio",
+                  (base_historico_camara.com_troca,))
+        linhas = c.fetchall()
+    assert [p for p, _, _ in linhas] == PARTIDOS_DA_TROCA
+    # `fim` da primeira e o instante em que a segunda comeca, nao o dia anterior
+    assert str(linhas[0][2]) == "2024-03-15" and str(linhas[1][1]) == "2024-03-15"
+    assert linhas[1][2] is None
+
+
+@pytest.mark.parametrize("caso", sorted(CASOS_DE_TROCA))
+def test_trocas_de_partido_conta_distintos_menos_um(banco, base_filiacoes, caso):
+    """Do plano, com o NUMERO LITERAL em vez da aritmetica da implementacao (Ruling 129).
+
+    A assertiva do plano (`trocas == cardinality(partidos) - 1`) repetia a definicao proposta no
+    Step 3, entao era verdadeira para qualquer dado e sobrevivia a qualquer mutante que mantivesse a
+    aritmetica. Aqui cada sequencia declara o seu proprio par de numeros, e o caso "vai e volta"
+    (A, B, A) separa as duas definicoes: transicoes da 2, partidos distintos menos um daria 1.
+    """
+    _, _, trocas_esperadas, cardinalidade_esperada = CASOS_DE_TROCA[caso]
+    with banco.cursor() as c:
+        c.execute("select trocas, cardinality(partidos) from vw_trocas_partido where pessoa_id = %s",
+                  (getattr(base_filiacoes, caso),))
+        trocas, n = c.fetchone()
+    assert (trocas, n) == (trocas_esperadas, cardinalidade_esperada)
+
+
+def test_membro_de_comissao_tem_cargo_e_inicio(banco, base_comissoes):
+    """Do plano, com piso: `cargo` e `inicio` nulos sao zero E a tabela tem as 82 participacoes."""
+    with banco.cursor() as c:
+        c.execute("select count(*) from orgao_membro where cargo is null or inicio is null")
+        assert c.fetchone()[0] == 0
+        c.execute("select count(*) from orgao_membro")
+        assert c.fetchone()[0] == MEMBROS_DO_5672
+        c.execute("select count(distinct orgao_id) from orgao_membro")
+        assert c.fetchone()[0] == COMISSOES_DO_5672
+
+
+def test_orgao_extinto_sem_membros_carrega_sem_erro(banco, base_comissoes):
+    """Do plano, com o ID DO ORGAO EXTINTO em vez do agregado (Ruling 130).
+
+    `>= 1` num `left join` passa quando a carga gravou ZERO membros, porque ai todo orgao fica sem
+    membro: o teste que devia provar que a comissao extinta carrega bem passava tambem quando nada
+    carregava. Aqui o orgao e nomeado, e a prova e que ELE nao tem membro e que os outros tem.
+    """
+    with banco.cursor() as c:
+        c.execute("""select count(*) from orgao o
+                     left join orgao_membro m on m.orgao_id = o.id where m.orgao_id is null""")
+        assert c.fetchone()[0] >= 1
+        c.execute("select count(*) from orgao_membro where orgao_id = %s", (base_comissoes.orgao_extinto,))
+        assert c.fetchone()[0] == 0
+        # e nao e "nada carregou": as comissoes do senador tem membro, e o extinto nao esta entre elas
+        c.execute("select count(*) from orgao_membro")
+        assert c.fetchone()[0] == MEMBROS_DO_5672
+        c.execute("select tipo, sistema, casa from orgao where id = %s", (base_comissoes.orgao_extinto,))
+        assert c.fetchone() == ("Comissão Especial", "camara", None)
+
+
+# ------------------------------------------------------------------ a view, alem dos tres casos
+
+def test_trocas_de_partido_usa_a_sequencia_e_nao_o_conjunto(banco, base_filiacoes):
+    """O dado REAL do 5672: 4 filiacoes, 3 transicoes e 3 partidos distintos.
+
+    E a medicao que derruba a definicao do plano: `cardinality(array_agg(distinct partido)) - 1`
+    responderia 2, porque REPUBLICANOS aparece duas vezes.
+    """
+    with banco.cursor() as c:
+        c.execute("select trocas, partidos from vw_trocas_partido where pessoa_id = %s",
+                  (base_filiacoes.real,))
+        trocas, partidos = c.fetchone()
+    assert len(partidos) == FILIACOES_REAIS_5672
+    assert len(set(partidos)) == PARTIDOS_DISTINTOS_5672
+    assert trocas == TROCAS_REAIS_5672
+    # a sequencia e CRONOLOGICA, e e isso que faz o retorno aparecer no fim
+    assert partidos == ["REPUBLICANOS", "DEM", "UNIÃO", "REPUBLICANOS"]
+
+
+def test_pessoa_sem_filiacao_nao_aparece_na_view(banco, base_filiacoes):
+    """A view agrega `filiacao`: quem nao tem linha nenhuma nao e uma pessoa com zero trocas."""
+    coleta = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    sem_nada = _pessoa(banco, "SENADOR SEM FILIACAO", "senado", "9009", coleta)
+    with banco.cursor() as c:
+        c.execute("select count(*) from vw_trocas_partido where pessoa_id = %s", (sem_nada,))
+        assert c.fetchone()[0] == 0
+
+
+# ------------------------------------------------------------------ a derivacao do historico
+
+def test_historico_real_sem_troca_de_partido_da_uma_filiacao(banco, base_historico_camara):
+    """O corpo real do 204426: 6 linhas, 3 retratos, PT em todas, uma filiacao aberta."""
+    assert load.carregar_filiacoes(banco, base_historico_camara.coleta_real) == FILIACOES_DO_204426
+    with banco.cursor() as c:
+        c.execute("select partido, inicio, fim from filiacao where pessoa_id = %s",
+                  (base_historico_camara.real,))
+        assert c.fetchall() == [("PT", __import__("datetime").date(2019, 2, 1), None)]
+        c.execute("select registros, descartados from coleta where id = %s",
+                  (base_historico_camara.coleta_real,))
+        # 6 linhas do corpo, 1 linha propria no nucleo: as outras 5 contam como consolidadas
+        assert c.fetchone() == (LINHAS_DO_HISTORICO_204426, LINHAS_DO_HISTORICO_204426 - 1)
+
+
+def test_retrato_de_legislatura_nao_vira_troca_de_partido(banco, base_historico_camara):
+    """A medicao central da carga: o retrato traz o `dataHora` da legislatura CORRENTE, nao da sua.
+
+    Medido em 2026-11-06 nos 648 deputados da legislatura 57: as 1801 linhas de retrato (legislaturas
+    48 a 58) tem todas `dataHora` 2023-02-01T00:00. Com elas dentro, 202 deputados ficavam com dois
+    partidos no mesmo instante e 195 pareciam ter voltado a um partido anterior; sem elas, zero e 19.
+    """
+    load.carregar_filiacoes(banco, base_historico_camara.coleta_id)
+    with banco.cursor() as c:
+        c.execute("select trocas, partidos from vw_trocas_partido where pessoa_id = %s",
+                  (base_historico_camara.com_troca,))
+        trocas, partidos = c.fetchone()
+    assert (trocas, partidos) == (1, PARTIDOS_DA_TROCA)
+    assert "PCdoB" not in partidos      # o retrato da legislatura 48, que o `dataHora` datou em 2023
+
+
+def test_retrato_com_os_dois_sinais_discordando_falha_alto(banco, tmp_raw):
+    """`descricaoStatus` de retrato e `situacao` nula concordam em 1801 de 1801 linhas medidas.
+
+    Se a fonte renomear o status, filtrar por um sinal so deixaria o retrato voltar para dentro e as
+    trocas inventadas voltariam com ele, em silencio. A carga recusa em vez de adivinhar.
+    """
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    _pessoa(banco, "DEPUTADO 999002", "camara", "999002", coleta_cadastro)
+    linhas = [
+        (57, "2023-02-01T12:05", "PT", "Exercício", "Entrada - Posse de Eleito Titular"),
+        # retrato com `situacao` preenchida: os dois sinais discordam
+        (48, "2023-02-01T00:00", "PCdoB", "Exercício", camara.STATUS_RETRATO_DA_LEGISLATURA),
+    ]
+    coleta = _gravar_historico(banco, "999002", _payload_historico("999002", linhas))
+    with pytest.raises(ValueError, match="dois sinais do retrato"):
+        load.carregar_filiacoes(banco, coleta)
+
+
+def test_filiacao_de_coleta_que_nao_publica_filiacao_e_recusada(banco, tmp_raw, base_comissoes):
+    """`carregar_filiacoes` aceita DOIS recursos; qualquer outro e `LookupError`, nao carga vazia."""
+    with pytest.raises(LookupError, match="nem as filiacoes de um senador"):
+        load.carregar_filiacoes(banco, base_comissoes.coleta_comissoes)
+
+
+def test_filiacao_de_deputado_sem_pessoa_falha_alto(banco, tmp_raw):
+    """Filiacao de id sem pessoa nunca vira linha orfa nem e pulada em silencio."""
+    coleta = _gravar_historico(banco, "999003", _payload_historico("999003", HISTORICO_COM_TROCA))
+    with pytest.raises(ValueError, match="filiacao de deputado sem pessoa carregada"):
+        load.carregar_filiacoes(banco, coleta)
+
+
+def test_recarregar_a_mesma_filiacao_e_idempotente(banco, base_filiacoes):
+    """Mesma fonte, mesmo corpo: o upsert atualiza em vez de duplicar (a chave da 004 nao tem `fim`)."""
+    antes = banco.execute("select count(*) from filiacao").fetchone()[0]
+    load.carregar_filiacoes(banco, base_filiacoes.coleta_real)
+    assert banco.execute("select count(*) from filiacao").fetchone()[0] == antes
+
+
+def test_filiacao_de_outra_fonte_nao_reescreve_o_fim_da_primeira(banco, base_filiacoes, tmp_raw):
+    """Ruling 92 e 132: discordancia de `fim` entre duas fontes e trabalho humano, nao escolha da carga.
+
+    A mesma pessoa com identificador nas duas casas (o estado DEPOIS de uma fusao) recebe a mesma
+    filiacao das duas fontes. A chave da 004 nao tem `fim`, entao as duas linhas nao cabem; a que
+    chegou primeiro FICA, e a carga nao escolhe por ordem de execucao.
+    """
+    pessoa = base_filiacoes.vai_e_volta
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'camara', '999004', 1.0, 'fonte_direta', %s)", (pessoa, coleta_cadastro))
+    # o historico diz que a filiacao em A comecada em 2011-01-01 terminou em outra data
+    linhas = [(57, "2011-01-01T00:00", "A", "Exercício", "Entrada - Posse de Eleito Titular"),
+              (57, "2016-06-01T00:00", "C", "Exercício", "Alteração de partido")]
+    coleta = _gravar_historico(banco, "999004", _payload_historico("999004", linhas))
+    load.carregar_filiacoes(banco, coleta)
+    with banco.cursor() as c:
+        c.execute("select fim from filiacao where pessoa_id = %s and partido = 'A' and inicio = %s",
+                  (pessoa, "2011-01-01"))
+        # o `fim` do Senado (2015-01-01) sobrevive; o da Camara (2016-06-01) nao o reescreve
+        assert str(c.fetchone()[0]) == "2015-01-01"
+        c.execute("select count(*) from filiacao where pessoa_id = %s and partido = 'C'", (pessoa,))
+        assert c.fetchone()[0] == 1      # o que NAO conflita entra normalmente
+
+
+# ------------------------------------------------------------------ orgao e composicao
+
+def test_orgao_do_csv_que_a_api_nao_lista_entra_sem_apagar_o_tipo(banco, base_comissoes, tmp_raw):
+    """Medido: 59 dos 215 orgaos de orgaosDeputados-L57.csv nao estao em `GET /orgaos`.
+
+    A carga do CSV insere os ausentes com `tipo` nulo e NAO apaga o tipo dos que `/orgaos` trouxe: sem
+    o `coalesce` do upsert, a ordem de carga passaria a decidir o conteudo da coluna.
+    """
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    _pessoa(banco, "DEPUTADO 999005", "camara", "999005", coleta_cadastro)
+    linhas = [
+        # o orgao 4 (MESA) ja veio de /orgaos com tipo; o 539158 e um dos 59 que so o CSV tem
+        {"uriOrgao": "https://dadosabertos.camara.leg.br/api/v2/orgaos/4", "siglaOrgao": "MESA",
+         "nomeOrgao": "Mesa Diretora da Câmara dos Deputados", "nomePublicacaoOrgao": "Mesa Diretora",
+         "uriDeputado": "https://dadosabertos.camara.leg.br/api/v2/deputados/999005",
+         "nomeDeputado": "DEPUTADO 999005", "siglaPartido": "PT", "siglaUF": "DF",
+         "cargo": "1º Vice-Presidente", "dataInicio": "2025-02-01", "dataFim": ""},
+        {"uriOrgao": "https://dadosabertos.camara.leg.br/api/v2/orgaos/539158", "siglaOrgao": "CEXTRA",
+         "nomeOrgao": "Comissão que so o CSV lista", "nomePublicacaoOrgao": "",
+         "uriDeputado": "https://dadosabertos.camara.leg.br/api/v2/deputados/999005",
+         "nomeDeputado": "DEPUTADO 999005", "siglaPartido": "PT", "siglaUF": "DF",
+         "cargo": "Titular", "dataInicio": "2023-08-23", "dataFim": "2024-11-19"},
+    ]
+    df = pl.from_dicts(linhas).cast(pl.String)
+    camara.validar_orgaos_deputados(df, minimo_linhas=len(linhas))
+    coleta = raw.gravar(banco, camara.FONTE, camara.recurso_orgaos_deputados(57),
+                        camara.URL_ORGAOS_DEPUTADOS.format(legislatura=57), df)
+    assert load.carregar_orgaos_deputados(banco, coleta) == 2
+    with banco.cursor() as c:
+        c.execute("select tipo from orgao where sistema = 'camara' and id_externo = '4'")
+        assert c.fetchone() == ("Comissão Diretora",)       # o tipo de /orgaos sobreviveu
+        c.execute("select tipo, nome from orgao where sistema = 'camara' and id_externo = '539158'")
+        assert c.fetchone() == (None, "Comissão que so o CSV lista")
+
+
+def test_a_mesma_participacao_aberta_e_fechada_fica_como_duas_linhas(banco, tmp_raw):
+    """Medido: 16 grupos da L57 repetem (orgao, deputado, cargo, dataInicio) com `fim` diferente.
+
+    `fim` entra na chave unica da 034 exatamente por isso: colapsar com `do update set fim` seria
+    ESCOLHER qual fim vale, que e o julgamento que o Ruling 92 recusou para `filiacao`.
+    """
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    _pessoa(banco, "DEPUTADO 999006", "camara", "999006", coleta_cadastro)
+    base = {"uriOrgao": "https://dadosabertos.camara.leg.br/api/v2/orgaos/5973", "siglaOrgao": "CPI",
+            "nomeOrgao": "Comissao com linha aberta e fechada", "nomePublicacaoOrgao": "CPI",
+            "uriDeputado": "https://dadosabertos.camara.leg.br/api/v2/deputados/999006",
+            "nomeDeputado": "DEPUTADO 999006", "siglaPartido": "PT", "siglaUF": "DF",
+            "cargo": "Suplente", "dataInicio": "2023-08-23"}
+    df = pl.from_dicts([base | {"dataFim": ""}, base | {"dataFim": "2024-11-19"}]).cast(pl.String)
+    camara.validar_orgaos_deputados(df, minimo_linhas=2)
+    coleta = raw.gravar(banco, camara.FONTE, camara.recurso_orgaos_deputados(57),
+                        camara.URL_ORGAOS_DEPUTADOS.format(legislatura=57), df)
+    assert load.carregar_orgaos_deputados(banco, coleta) == 2
+    with banco.cursor() as c:
+        c.execute("select fim from orgao_membro order by fim nulls last")
+        assert [str(f[0]) if f[0] else None for f in c.fetchall()] == ["2024-11-19", None]
+
+
+def test_a_participacao_identica_repetida_na_fonte_e_consolidada(banco, base_comissoes):
+    """Medido: 3 grupos de `/senador/{codigo}/comissoes` repetem a quintupla INTEIRA.
+
+    Duplicata exata e o mesmo fato duas vezes, e consolidar isso e consolidacao, nao escolha. A
+    diferenca entre o corpo e o nucleo aparece em `coleta.descartados`.
+    """
+    with banco.cursor() as c:
+        c.execute("select registros, descartados from coleta where id = %s",
+                  (base_comissoes.coleta_comissoes,))
+        registros, descartados = c.fetchone()
+    assert registros == MEMBROS_DO_5672
+    assert descartados == registros - base_comissoes.membros
+
+
+def test_comissao_do_senado_leva_a_casa_que_a_fonte_publica(banco, base_comissoes):
+    """`SiglaCasaComissao` e campo da fonte ('SF' e 'CN' nas 7173 linhas medidas), nao derivacao."""
+    with banco.cursor() as c:
+        c.execute("select casa, count(*) from orgao where sistema = 'senado' group by casa order by casa")
+        por_casa = dict(c.fetchall())
+    assert set(por_casa) == {"congresso", "senado"}
+    assert sum(por_casa.values()) == COMISSOES_DO_5672
+    with banco.cursor() as c:
+        c.execute("select count(*) from orgao where sistema = 'senado' and id_externo not like 'comissao:%'")
+        assert c.fetchone()[0] == 0
+
+
+def test_lideranca_procura_a_pessoa_pelo_tratamento_e_nao_pelo_codigo_do_deputado(banco, tmp_raw):
+    """Medido: 27 dos 47 registros de SENADOR tambem trazem `codigoDeputado`, que e id antigo.
+
+    Usar a presenca de `codigoDeputado` como gatilho faria a carga procurar o senador Magno Malta
+    (codigoDeputado 3540) no cadastro da Camara de hoje, onde ele nao esta, e acusar a fonte de um
+    defeito que e de leitura.
+    """
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 2)
+    senador = _pessoa(banco, "MAGNO MALTA", "senado", "631", coleta_cadastro)
+    deputado = _pessoa(banco, "ANTONIO BRITO", "camara", "160553", coleta_cadastro)
+    itens = [
+        {"casa": "CN", "codigo": 15585, "codigoDeputado": 3540, "codigoParlamentar": 631,
+         "codigoPartidoFiliacao": 523, "dataDesignacao": "2023-04-25",
+         "descricaoTipoLideranca": "Vice-líder do Congresso Nacional",
+         "descricaoTipoUnidadeLideranca": "Liderança da Minoria no Congresso Nacional",
+         "formaTratamentoParlamentar": "Senador", "idTipoUnidadeLideranca": 8,
+         "nomeParlamentar": "Magno Malta", "nomePartidoFiliacao": "Partido Liberal",
+         "siglaPartidoFiliacao": "PL", "siglaTipoLideranca": "V", "siglaTipoUnidadeLideranca": "I",
+         "uf": "ES"},
+        {"casa": "CD", "codigo": 15203, "codigoDeputado": 160553, "codigoParlamentar": 5221,
+         "codigoPartido": 557, "codigoPartidoFiliacao": 557, "dataDesignacao": "2023-02-01",
+         "descricaoTipoLideranca": "Líder da Câmara dos Deputados",
+         "descricaoTipoUnidadeLideranca": "Liderança de Partido na Câmara dos Deputados",
+         "formaTratamentoParlamentar": "Deputado", "idTipoUnidadeLideranca": 9,
+         "nomeParlamentar": "Antonio Brito", "nomePartidoFiliacao": "Partido Social Democrático",
+         "siglaPartido": "PSD", "siglaPartidoFiliacao": "PSD", "siglaTipoLideranca": "L",
+         "siglaTipoUnidadeLideranca": "P", "uf": "BA"},
+    ]
+    df = senado.parse_liderancas(json.dumps(itens).encode())
+    senado.validar_liderancas(df, minimo_linhas=len(itens))
+    coleta = raw.gravar(banco, senado.FONTE, senado.RECURSO_LIDERANCAS,
+                        f"{senado.BASE}/composicao/lideranca", df)
+    assert load.carregar_liderancas(banco, coleta) == 2
+    with banco.cursor() as c:
+        c.execute("select m.pessoa_id, o.casa, o.id_externo, m.cargo, m.fim from orgao_membro m "
+                  "join orgao o on o.id = m.orgao_id order by o.id_externo")
+        linhas = c.fetchall()
+    assert linhas == [
+        (senador, "congresso", "lideranca:8:", "Vice-líder do Congresso Nacional", None),
+        (deputado, "camara", "lideranca:9:557", "Líder da Câmara dos Deputados", None),
+    ]
+
+
+def test_lideranca_com_tratamento_novo_falha_na_coleta(banco):
+    """Vocabulario FECHADO: sigla nova nao pode virar lideranca pendurada na pessoa de outra casa."""
+    itens = [{"casa": "SF", "codigo": 1, "codigoParlamentar": 631, "codigoPartidoFiliacao": 1,
+              "dataDesignacao": "2023-04-25", "descricaoTipoLideranca": "Líder",
+              "descricaoTipoUnidadeLideranca": "Liderança de Partido no Senado Federal",
+              "formaTratamentoParlamentar": "Vereador", "idTipoUnidadeLideranca": 1,
+              "nomeParlamentar": "X", "nomePartidoFiliacao": "P", "siglaPartidoFiliacao": "P",
+              "siglaTipoLideranca": "L", "siglaTipoUnidadeLideranca": "P", "uf": "ES"}]
+    df = senado.parse_liderancas(json.dumps(itens).encode())
+    with pytest.raises(ValueError, match="tratamento"):
+        senado.validar_liderancas(df, minimo_linhas=1)
+
+
+def test_bancada_sem_uri_entra_pelo_nome(banco, tmp_raw):
+    """Medido: 'Governo na CD' (1 de 100) nao tem uri, e o nome e a unica chave estavel dela."""
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    deputado = _pessoa(banco, "DEPUTADO 74554", "camara", "74554", coleta_cadastro)
+    itens = [
+        {"parlamentar": {"id": 74554, "nome": "X", "siglaPartido": "PR", "siglaUf": "BA",
+                         "idLegislatura": 56, "uri": "u", "uriPartido": "p", "email": None,
+                         "urlFoto": "f"},
+         "titulo": "Líder",
+         "bancada": {"tipo": "Partido Político", "nome": "PR",
+                     "uri": "https://dadosabertos.camara.leg.br/api/v2/partidos/36814"},
+         "dataInicio": "2019-02-01", "dataFim": "2019-03-20"},
+        {"parlamentar": {"id": 74554, "nome": "X", "siglaPartido": "PR", "siglaUf": "BA",
+                         "idLegislatura": 56, "uri": "u", "uriPartido": "p", "email": None,
+                         "urlFoto": "f"},
+         "titulo": "Representante",
+         "bancada": {"tipo": "Governo na CD", "nome": "Governo na CD", "uri": None},
+         "dataInicio": "2019-02-01", "dataFim": "2019-12-31"},
+    ]
+    df = camara.parse_dados(json.dumps({"dados": itens}).encode())
+    camara.validar_lideres(df, 56, minimo_linhas=len(itens))
+    coleta = raw.gravar(banco, camara.FONTE_API, camara.recurso_lideres(56),
+                        camara.URL_LIDERES.format(legislatura=56), df)
+    assert load.carregar_lideres(banco, coleta) == 2
+    with banco.cursor() as c:
+        c.execute("select id_externo, tipo, sigla from orgao order by id_externo")
+        assert c.fetchall() == [
+            ("bancada:nome:Governo na CD", "Governo na CD", "Governo na CD"),
+            ("bancada:partidos/36814", "Partido Político", "PR"),
+        ]
+        c.execute("select count(*) from orgao_membro where pessoa_id = %s", (deputado,))
+        assert c.fetchone()[0] == 2
+
+
+def test_a_amostra_real_de_lideres_carrega(banco, tmp_raw):
+    """A primeira pagina REAL de `/legislaturas/56/lideres` (100 itens), a unica que a fonte entregou."""
+    corpo = (FIXTURES / "camara_lideres_L56_amostra.json").read_bytes()
+    df = camara.parse_dados(corpo)
+    camara.validar_lideres(df, 56, minimo_linhas=100)
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    for id_externo in sorted(set(df["parlamentar.id"].to_list())):
+        _pessoa(banco, f"DEPUTADO {id_externo}", "camara", id_externo, coleta_cadastro)
+    coleta = raw.gravar(banco, camara.FONTE_API, camara.recurso_lideres(56),
+                        camara.URL_LIDERES.format(legislatura=56), df)
+    assert load.carregar_lideres(banco, coleta) == 100
+    with banco.cursor() as c:
+        c.execute("select count(*) from orgao where id_externo like 'bancada:%'")
+        # 29 bancadas com uri (de /partidos e de /blocos) e a 'Governo na CD', que nao tem uri
+        assert c.fetchone()[0] == 30
+        c.execute("select count(distinct cargo) from orgao_membro")
+        assert c.fetchone()[0] == 4         # Líder, Vice-Líder, 1º Vice-Líder, Representante
+        # as duas uri de namespace diferente provam por que o prefixo precisa dos DOIS segmentos
+        c.execute("select count(*) from orgao where id_externo like 'bancada:blocos/%'")
+        bloco = c.fetchone()[0]
+        c.execute("select count(*) from orgao where id_externo like 'bancada:partidos/%'")
+        assert (bloco, c.fetchone()[0]) == (2, 27)
+
+
+# ------------------------------------------------------------------ os coletores
+
+def _servir(servidor, caminho, corpo: bytes, tipo="application/json"):
+    servidor.responder(caminho, tipo=tipo, corpo=corpo)
+
+
+def test_coletar_orgaos_percorre_as_paginas(banco, tmp_raw, servidor_falso, monkeypatch):
+    """`GET /orgaos` e paginado (17 paginas de 100 medidas), e o apendice orcou UMA requisicao."""
+    primeira = {"dados": ORGAOS_DA_FIXTURE[:2],
+                "links": [{"rel": "next", "href": servidor_falso.url("/orgaos2")}]}
+    segunda = {"dados": ORGAOS_DA_FIXTURE[2:], "links": [{"rel": "self", "href": "x"}]}
+    _servir(servidor_falso, "/orgaos", json.dumps(primeira).encode())
+    _servir(servidor_falso, "/orgaos2", json.dumps(segunda).encode())
+    monkeypatch.setattr(camara, "URL_ORGAOS", servidor_falso.url("/orgaos"))
+    with Cliente("camara_api") as cliente:
+        cid = camara.coletar_orgaos(banco, cliente, minimo_linhas=3)
+    assert banco.execute("select recurso, registros from coleta where id = %s", (cid,)).fetchone() == (
+        camara.RECURSO_ORGAOS, 3)
+    assert servidor_falso.chamadas("/orgaos2") == 1
+
+
+def test_coletar_lideres_recusa_legislatura_nao_medida(banco, tmp_raw):
+    """Ruling 135: legislatura fora das medidas recusa ANTES da rede, dizendo como incluir."""
+    with Cliente("camara_api") as cliente, pytest.raises(ValueError, match="nao esta entre as medidas"):
+        camara.coletar_lideres(banco, cliente, 55)
+    with pytest.raises(ValueError, match="MINIMO_ORGAOS_DEPUTADOS_PRODUCAO"):
+        camara.coletar_orgaos_deputados(banco, None, 54)
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+def test_coletar_historico_recusa_corpo_de_outro_deputado(banco, tmp_raw, servidor_falso, monkeypatch):
+    corpo = (FIXTURES / "camara_historico_204426.json").read_bytes()
+    _servir(servidor_falso, "/dep/204426/historico", corpo)
+    # o MESMO corpo servido no caminho de outro deputado: e o 404 que a fonte nao da
+    _servir(servidor_falso, "/dep/999/historico", corpo)
+    monkeypatch.setattr(camara, "URL_HISTORICO", servidor_falso.url("/dep/{id}/historico"))
+    with Cliente("camara_api") as cliente:
+        cid = camara.coletar_historico(banco, cliente, "204426")
+        assert banco.execute("select registros from coleta where id = %s", (cid,)).fetchone() == (6,)
+        with pytest.raises(ValueError, match="nao e do deputado 999"):
+            camara.coletar_historico(banco, cliente, "999")
+    # e nada do corpo errado virou copia valida
+    assert banco.execute("select count(*) from coleta where recurso = 'historico_999'").fetchone()[0] == 0
+
+
+def test_coletar_filiacoes_e_comissoes_gravam_o_recurso_do_senador(banco, tmp_raw, servidor_falso,
+                                                                   monkeypatch):
+    _servir(servidor_falso, "/senador/5672/filiacoes",
+            (FIXTURES / "senado_filiacoes_5672.json").read_bytes())
+    _servir(servidor_falso, "/senador/5672/comissoes",
+            (FIXTURES / "senado_comissoes_5672.json").read_bytes())
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente:
+        a = senado.coletar_filiacoes(banco, cliente, "5672")
+        b = senado.coletar_comissoes(banco, cliente, "5672")
+    recursos = dict(banco.execute("select id, recurso from coleta where id = any(%s)", ([a, b],)).fetchall())
+    assert recursos == {a: "filiacoes_5672", b: "comissoes_5672"}
+    assert raw.ler(senado.FONTE, "filiacoes_5672").height == FILIACOES_REAIS_5672
+    assert raw.ler(senado.FONTE, "comissoes_5672").height == MEMBROS_DO_5672
+
+
+def test_coletar_filiacoes_recusa_corpo_vazio(banco, tmp_raw, servidor_falso, monkeypatch):
+    """Piso 1: corpo vazio e indistinguivel de captura truncada, e 81 de 81 senadores tem filiacao."""
+    vazio = json.dumps({"FiliacaoParlamentar": {"Parlamentar": {"Codigo": "5672", "Nome": "X"}}}).encode()
+    _servir(servidor_falso, "/senador/5672/filiacoes", vazio)
+    monkeypatch.setattr(senado, "BASE", servidor_falso.url(""))
+    with Cliente("senado_api") as cliente, pytest.raises(ValueError, match="implausivel"):
+        senado.coletar_filiacoes(banco, cliente, "5672")
+    assert banco.execute("select count(*) from coleta").fetchone()[0] == 0
+
+
+# ------------------------------------------------------------------ frescor (Ruling 136)
+
+def test_as_tabelas_novas_entram_na_vw_freshness_nucleo(banco, base_comissoes):
+    """Ruling 136 dizia que tabela nova entra na view AUTOMATICAMENTE. Nao entra, e este teste mede.
+
+    A regra "toda tabela que referencia coleta" esta no comentario da view e no gate do portal, mas a
+    uniao e lista escrita a mao: `orgao` e `orgao_membro` precisaram ser acrescentadas na 034. A conta
+    independente aqui sai do CATALOGO, nao de uma copia da uniao, entao a proxima tabela com
+    `coleta_id` que ficar de fora reprova por aqui tambem.
+    """
+    colunas = banco.execute(
+        "select c.table_name, c.column_name from information_schema.columns c "
+        "join information_schema.tables t on t.table_schema = c.table_schema "
+        "and t.table_name = c.table_name "
+        "where c.table_schema = current_schema() and t.table_type = 'BASE TABLE' "
+        "and c.column_name in ('coleta_id', 'nascimento_coleta_id') "
+        "order by c.table_name, c.column_name").fetchall()
+    assert len(colunas) == 24 and len({t for t, _ in colunas}) == 23
+    assert {"orgao", "orgao_membro"} <= {t for t, _ in colunas}
+    referenciadas = set()
+    for tabela, coluna in colunas:
+        referenciadas |= {linha[0] for linha in banco.execute(
+            f"select distinct {coluna} from {tabela} where {coluna} is not null")}
+    esperado = dict(banco.execute(
+        "select fonte, count(*) from coleta where id = any(%s) group by fonte",
+        (sorted(referenciadas),)).fetchall())
+    da_view = dict(banco.execute("select fonte, coletas_no_nucleo from vw_freshness_nucleo").fetchall())
+    assert da_view == esperado
+    # a fixture tem de ter as duas fontes, senao a comparacao nao distingue nada
+    assert set(esperado) == {"camara_api", "senado_api"}
+    # e a coleta dos orgaos so e referenciada por `orgao`: sem a tabela na uniao, a conta divergiria
+    so_em_orgao = banco.execute(
+        "select count(*) from orgao where coleta_id = %s", (base_comissoes.coleta_orgaos,)).fetchone()[0]
+    assert so_em_orgao == len(ORGAOS_DA_FIXTURE)
+
+
+# ------------------------------------------------------------------ o que a carga da base real achou
+#
+# Os dois defeitos desta secao NAO sairam de leitura: sairam de rodar a carga inteira num clone do
+# `portal_med11`, com os 81 senadores, os 648 deputados e os 1659 orgaos reais (Ruling 131).
+
+def test_comissoes_sem_nenhuma_participacao_encerrada_carregam(banco, tmp_raw):
+    """Medido: o senador 5977 tem 9 comissoes e NENHUMA encerrada, entao o corpo nao tem `DataFim`.
+
+    A camada bruta e copia exata, entao a coluna nao existe no Parquet e a carga morria com
+    `ColumnNotFoundError`. Com `--continuar`, esse senador ficaria sem comissao nenhuma no portal.
+    """
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    senador = _pessoa(banco, "SENADOR 5977", "senado", "5977", coleta_cadastro)
+    itens = [{"IdentificacaoComissao": {"CodigoComissao": "54", "SiglaComissao": "CAE",
+                                        "NomeComissao": "Comissão de Assuntos Econômicos",
+                                        "SiglaCasaComissao": "SF"},
+              "DescricaoParticipacao": "Titular", "DataInicio": "2023-02-01"}]
+    corpo = json.dumps({"MembroComissaoParlamentar": {"Parlamentar": {
+        "Codigo": "5977", "Nome": "SENADOR 5977",
+        "MembroComissoes": {"Comissao": itens}}}}).encode()
+    df = senado.parse_comissoes(corpo)
+    assert "DataFim" not in df.columns      # a fonte nao mandou, e o bruto nao inventa
+    senado.validar_comissoes(df, "5977")
+    coleta = raw.gravar(banco, senado.FONTE, senado._recurso_comissoes("5977"),
+                        f"{senado.BASE}/senador/5977/comissoes", df)
+    assert load.carregar_comissoes(banco, coleta) == 1
+    with banco.cursor() as c:
+        c.execute("select cargo, inicio, fim from orgao_membro where pessoa_id = %s", (senador,))
+        assert c.fetchall() == [("Titular", __import__("datetime").date(2023, 2, 1), None)]
+
+
+def test_filiacao_unica_e_aberta_carrega_sem_a_coluna_de_desfiliacao(banco, tmp_raw):
+    """Medido: 29 dos 81 senadores tem uma filiacao so, aberta, e o corpo vem sem `DataDesfiliacao`."""
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    senador = _pessoa(banco, "SENADOR 475", "senado", "475", coleta_cadastro)
+    coleta = _gravar_filiacoes(banco, "475", "SENADOR 475", [("MDB", "1994-10-03", None)])
+    assert load.carregar_filiacoes(banco, coleta) == 1
+    with banco.cursor() as c:
+        c.execute("select partido, fim from filiacao where pessoa_id = %s", (senador,))
+        assert c.fetchall() == [("MDB", None)]
+
+
+def _corpo_de_lideranca(itens):
+    return json.dumps(itens).encode()
+
+
+def _lideranca(codigo_parlamentar, tratamento, codigo_deputado=None, casa="SF", unidade=1):
+    item = {"casa": casa, "codigo": 1000 + codigo_parlamentar, "codigoParlamentar": codigo_parlamentar,
+            "codigoPartidoFiliacao": 1, "dataDesignacao": "2023-02-01",
+            "descricaoTipoLideranca": "Líder", "descricaoTipoUnidadeLideranca": "Liderança de Partido",
+            "formaTratamentoParlamentar": tratamento, "idTipoUnidadeLideranca": unidade,
+            "nomeParlamentar": f"PARLAMENTAR {codigo_parlamentar}", "nomePartidoFiliacao": "P",
+            "siglaPartidoFiliacao": "P", "siglaTipoLideranca": "L", "siglaTipoUnidadeLideranca": "P",
+            "uf": "DF", "codigoPartido": 557, "siglaPartido": "PSD"}
+    if codigo_deputado is not None:
+        item["codigoDeputado"] = codigo_deputado
+    return item
+
+
+def test_lideranca_de_quem_nao_esta_carregado_e_descartada_e_contada(banco, tmp_raw):
+    """Medido: 1 das 292 designacoes e da ex-senadora 5979, que nao esta em `/senador/lista/atual`.
+
+    Com a recusa de `_pessoas_por_sistema`, essa UMA linha derrubava `portal load` inteiro e a
+    lideranca das outras 291 nao entrava. O descarte e contado em `coleta.descartados` e nomeado no
+    log, com o comando que o fecha.
+    """
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    conhecida = _pessoa(banco, "SENADOR 5672", "senado", "5672", coleta_cadastro)
+    itens = [_lideranca(5672, "Senador"), _lideranca(5979, "Senadora", unidade=2)]
+    df = senado.parse_liderancas(_corpo_de_lideranca(itens))
+    senado.validar_liderancas(df, minimo_linhas=len(itens))
+    coleta = raw.gravar(banco, senado.FONTE, senado.RECURSO_LIDERANCAS,
+                        f"{senado.BASE}/composicao/lideranca", df)
+    assert load.carregar_liderancas(banco, coleta) == 1
+    with banco.cursor() as c:
+        c.execute("select pessoa_id from orgao_membro")
+        assert c.fetchall() == [(conhecida,)]
+        c.execute("select registros, descartados from coleta where id = %s", (coleta,))
+        assert c.fetchone() == (2, 1)
+
+
+def test_lideranca_sem_nenhum_parlamentar_carregado_falha_alto(banco, tmp_raw):
+    """Ruling 105: zero gravado COM descarte e a assinatura de cadastro ausente, nao de fonte vazia."""
+    itens = [_lideranca(5979, "Senadora"), _lideranca(5980, "Senador", unidade=2)]
+    df = senado.parse_liderancas(_corpo_de_lideranca(itens))
+    coleta = raw.gravar(banco, senado.FONTE, senado.RECURSO_LIDERANCAS,
+                        f"{senado.BASE}/composicao/lideranca", df)
+    with pytest.raises(ValueError, match="nada foi gravado"):
+        load.carregar_liderancas(banco, coleta)
+    assert banco.execute("select count(*) from orgao_membro").fetchone()[0] == 0
+
+
+def test_historico_so_de_retrato_nao_deriva_filiacao_e_nao_derruba_a_carga(banco, tmp_raw, caplog):
+    """Medido: o deputado 73771 nao tem NENHUMA linha de evento no `/historico`.
+
+    A primeira versao desta carga levantava, e com isso UM deputado antigo derrubava `portal load`
+    inteiro. O corpo e valido (a fonte respondeu o que tem) e so nao ha instante de mudanca: zero
+    filiacao, corpo inteiro em `coleta.descartados`, motivo no log.
+    """
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    pessoa = _pessoa(banco, "DEPUTADO 73771", "camara", "73771", coleta_cadastro)
+    linhas = [(50, "2023-02-01T00:00", "PFL", None, camara.STATUS_RETRATO_DA_LEGISLATURA),
+              (51, "2023-02-01T00:00", "PFL", None, camara.STATUS_RETRATO_DA_LEGISLATURA)]
+    coleta = _gravar_historico(banco, "73771", _payload_historico("73771", linhas))
+    with caplog.at_level("WARNING"):
+        assert load.carregar_filiacoes(banco, coleta) == 0
+    assert "so retrato de legislatura" in caplog.text
+    with banco.cursor() as c:
+        c.execute("select count(*) from filiacao where pessoa_id = %s", (pessoa,))
+        assert c.fetchone()[0] == 0
+        c.execute("select registros, descartados from coleta where id = %s", (coleta,))
+        assert c.fetchone() == (2, 2)

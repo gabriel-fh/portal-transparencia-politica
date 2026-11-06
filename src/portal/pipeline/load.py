@@ -501,11 +501,22 @@ RESULTADO_SENADO = {"A": True, "R": False}
 FORMATO_DATA_HORA = "%Y-%m-%dT%H:%M:%S"
 
 
-def _pessoas_por_sistema(conn, sistema: str, ids: list[str], descricao: str) -> dict[str, int]:
-    """`id_externo` para `pessoa_id` de quem tem identificador no sistema; o que faltar falha alto, nomeado."""
-    achados = dict(conn.execute(
+def _pessoas_conhecidas(conn, sistema: str, ids: list[str]) -> dict[str, int]:
+    """`id_externo` para `pessoa_id` de quem TEM identificador no sistema; o que falta so falta.
+
+    Irma de `_pessoas_por_sistema`, com a MESMA consulta e sem a recusa. Existe porque a composicao
+    de lideranca (Tarefa 13) nomeia parlamentar que o portal pode legitimamente nao ter: ela e
+    publicada pelo Senado para as duas casas e inclui quem nao esta mais em exercicio. Duas copias da
+    consulta divergiriam no primeiro conserto que uma delas recebesse.
+    """
+    return dict(conn.execute(
         "select id_externo, pessoa_id from pessoa_identificador where sistema = %s and id_externo = any(%s)",
         (sistema, ids)).fetchall())
+
+
+def _pessoas_por_sistema(conn, sistema: str, ids: list[str], descricao: str) -> dict[str, int]:
+    """`id_externo` para `pessoa_id` de quem tem identificador no sistema; o que faltar falha alto, nomeado."""
+    achados = _pessoas_conhecidas(conn, sistema, ids)
     faltando = sorted(set(ids) - set(achados))
     if faltando:
         raise ValueError(f"{descricao} sem pessoa carregada ({sistema}: {', '.join(faltando[:10])}"
@@ -1416,4 +1427,513 @@ def carregar_temas(conn, coleta_id: int) -> int:
         ).rowcount
         conn.execute("drop table stage_tema")
         _registrar_descartados(conn, coleta_id, orfas.height)
+    return gravadas
+
+
+# ---------------------------------------------------------------------------------------------
+# Tarefa 13: filiacao partidaria, orgaos e composicao (comissao e lideranca).
+#
+# ESTA E A PRIMEIRA CARGA QUE ESCREVE EM `filiacao` (Ruling 131). A tabela existe desde a migracao
+# 004 e nunca recebeu uma linha: antes desta tarefa as unicas mencoes a ela em `src/` estavam em
+# `fusao.py`, que MOVE linhas de uma pessoa para outra. Dois caminhos da fusao (o `update ... where
+# not exists` e o relatorio `filiacao (conflito de fim)`) nunca rodaram contra dado, e os numeros
+# deles estao no relatorio da tarefa.
+#
+# QUATRO RECURSOS ESCREVEM COMPOSICAO e dois escrevem filiacao, e e por isso que a normalizacao fica
+# em cada carga e o upsert fica em UMA funcao (`_gravar_composicao`): o que muda entre as fontes e o
+# nome dos campos, nao a regra de gravar.
+# ---------------------------------------------------------------------------------------------
+
+# `dataHora` do `/historico` vem SEM segundos ("2023-02-01T12:05"), diferente de `dataHoraVoto` e de
+# `dataHoraInicio`, que tem. Medido: 6867 de 6867 linhas com 16 caracteres. Estrito de proposito.
+FORMATO_DATA_HORA_CURTA = "%Y-%m-%dT%H:%M"
+
+COLUNAS_DO_ORGAO = ("sistema", "casa", "id_externo", "sigla", "nome", "tipo")
+STAGE_DO_ORGAO = "sistema text, casa text, id_externo text, sigla text, nome text, tipo text"
+COLUNAS_DO_MEMBRO = ("sistema", "id_externo", "pessoa_id", "cargo", "inicio", "fim")
+STAGE_DO_MEMBRO = "sistema text, id_externo text, pessoa_id bigint, cargo text, inicio date, fim date"
+
+# `coalesce` nas tres colunas opcionais, e isso e load-bearing: 59 dos 215 orgaos de
+# `orgaosDeputados-L57.csv` nao estao em `GET /orgaos`, e o CSV nao publica `tipo` nem casa. Sem o
+# coalesce, carregar o CSV depois de `/orgaos` APAGARIA o tipo dos 156 que o tinham, e a ordem de
+# carga passaria a decidir o conteudo da coluna.
+ORGAO_UPSERT = (
+    "insert into orgao (sistema, casa, id_externo, sigla, nome, tipo, coleta_id) "
+    "select sistema, casa, id_externo, sigla, nome, tipo, %s from "
+    "(select distinct on (sistema, id_externo) * from stage_orgao order by sistema, id_externo) s "
+    "on conflict (sistema, id_externo) do update set "
+    "casa = coalesce(excluded.casa, orgao.casa), sigla = coalesce(excluded.sigla, orgao.sigla), "
+    "nome = excluded.nome, tipo = coalesce(excluded.tipo, orgao.tipo), coleta_id = excluded.coleta_id"
+)
+
+MEMBRO_UPSERT = (
+    "insert into orgao_membro (orgao_id, pessoa_id, cargo, inicio, fim, coleta_id) "
+    "select o.id, s.pessoa_id, s.cargo, s.inicio, s.fim, %s from stage_membro s "
+    "join orgao o on o.sistema = s.sistema and o.id_externo = s.id_externo "
+    "on conflict (orgao_id, pessoa_id, cargo, inicio, fim) do update set coleta_id = excluded.coleta_id"
+)
+
+
+def _gravar_composicao(conn, coleta_id: int, df: pl.DataFrame, linhas_do_corpo: int) -> int:
+    """Upsert de `orgao` e `orgao_membro` de um corpo JA NORMALIZADO; devolve as linhas promovidas.
+
+    `df` tem as seis colunas do orgao (repetidas uma vez por membro) e as da participacao, ou so as
+    do orgao quando `pessoa_id` nao esta nele (o caso de `GET /orgaos`, que lista orgao sem
+    composicao). `linhas_do_corpo` e quantas linhas o Parquet tinha, para `coleta.descartados` poder
+    contar a diferenca entre o que a fonte mandou e o que virou linha propria.
+
+    `unique` nos dois estagios NAO e defensivo, e as duas razoes foram medidas em 2026-11-06: o corpo
+    REPETE o orgao uma vez por membro (215 orgaos em 13343 linhas na L57) e `on conflict do update`
+    morre com "cannot affect row a second time" quando a mesma chave aparece duas vezes no MESMO
+    insert; e a fonte repete a participacao INTEIRA (3 grupos com a quintupla identica em
+    `/senador/{codigo}/comissoes`), e consolidar duplicata exata e consolidacao, nao escolha.
+    """
+    tem_membro = "pessoa_id" in df.columns
+    with conn.transaction():
+        _stage_e_copia(conn, "stage_orgao", STAGE_DO_ORGAO,
+                       df.select(COLUNAS_DO_ORGAO).unique().iter_rows())
+        orgaos = conn.execute(ORGAO_UPSERT, (coleta_id,)).rowcount
+        gravadas = 0
+        if tem_membro:
+            _stage_e_copia(conn, "stage_membro", STAGE_DO_MEMBRO,
+                           df.select(COLUNAS_DO_MEMBRO).unique().iter_rows())
+            gravadas = conn.execute(MEMBRO_UPSERT, (coleta_id,)).rowcount
+            conn.execute("drop table stage_membro")
+        conn.execute("drop table stage_orgao")
+        promovidas = gravadas if tem_membro else orgaos
+        _registrar_descartados(conn, coleta_id, max(0, linhas_do_corpo - promovidas))
+    return promovidas
+
+
+def _id_da_uri(coluna: str) -> pl.Expr:
+    """O id numerico no fim de uma uri da API da Camara (".../orgaos/4" vira "4")."""
+    return pl.col(coluna).str.strip_chars().str.extract(r"/(\d+)/?$")
+
+
+def _com_colunas_opcionais(bruto: pl.DataFrame, *opcionais: str) -> pl.DataFrame:
+    """Garante as colunas que a fonte OMITE quando nenhum item do corpo as tem; devolve o quadro.
+
+    A camada bruta e copia EXATA da fonte: coluna ausente na fonte nao existe no Parquet, e e por
+    isso que a validacao por presenca de coluna consegue recusar corpo errado. Logo o default nulo e
+    desta carga, nao do bruto.
+
+    MEDIDO EM 2026-11-06, e nao suposto: dos 81 senadores, o 5977 nao tem NENHUMA participacao
+    encerrada, entao o corpo inteiro de `/comissoes` vem sem `DataFim` e a carga morria com
+    `ColumnNotFoundError`; e 29 dos 81 tem uma filiacao so, aberta, entao o corpo de `/filiacoes`
+    vem sem `DataDesfiliacao`. Sem esta funcao, a carga do parlamentar que esta em todas as suas
+    comissoes ate hoje falha, e com `--continuar` ele fica SEM comissao nenhuma no portal.
+    """
+    faltando = [coluna for coluna in opcionais if coluna not in bruto.columns]
+    if not faltando:
+        return bruto
+    return bruto.with_columns([pl.lit(None, dtype=pl.String).alias(coluna) for coluna in faltando])
+
+
+def carregar_orgaos(conn, coleta_id: int) -> int:
+    """Upsert de `orgao` a partir de `GET /orgaos`, chave (sistema, id_externo). Devolve as gravadas.
+
+    E o unico recurso da Camara que publica o TIPO do orgao (21 valores em 1659 orgaos, medidos em
+    2026-11-06), e por isso ele vem antes da composicao na ordem de carga: o CSV de composicao conhece
+    215 orgaos, 59 deles ausentes daqui, e nao sabe o tipo de nenhum.
+
+    `casa` fica NULA: a API da Camara nao publica casa, e derivar a casa do tipo seria regra inventada
+    aqui. Seis dos 21 tipos nomeiam o Congresso, entao o fato esta em `tipo`, verbatim da fonte.
+    """
+    caminho = _caminho_da_coleta(conn, coleta_id, camara.FONTE_API, lambda r: r == camara.RECURSO_ORGAOS,
+                                 "a lista de orgaos da Camara")
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "sigla")
+    df = bruto.select(
+        id_externo=_vazio_para_nulo("id"),
+        sigla=_vazio_para_nulo("sigla"),
+        nome=_vazio_para_nulo("nome"),
+        tipo=_vazio_para_nulo("tipoOrgao"),
+    ).with_columns(sistema=pl.lit("camara"), casa=pl.lit(None, dtype=pl.String))
+    if df["id_externo"].null_count() or df["nome"].null_count():
+        raise ValueError("orgao da Camara sem id ou sem nome")
+    return _gravar_composicao(conn, coleta_id, df, bruto.height)
+
+
+def carregar_orgaos_deputados(conn, coleta_id: int) -> int:
+    """Upsert da composicao dos orgaos da Camara numa legislatura. Devolve os membros gravados.
+
+    O deputado tem de estar carregado antes (`carregar_camara_deputados`): participacao de id sem
+    pessoa falha alto, nomeada, nunca vira linha orfa nem e pulada em silencio.
+
+    Orgao que o CSV traz e `/orgaos` nao tem (59 dos 215 medidos na L57) e INSERIDO aqui, com sigla e
+    nome do proprio CSV e `tipo` nulo: recusar a participacao de 59 orgaos reais seria perder dado
+    publicado, e inventar um tipo para eles seria pior.
+    """
+    caminho = _caminho_da_coleta(conn, coleta_id, FONTE,
+                                 lambda r: r.startswith(camara.RECURSO_ORGAOS_DEPUTADOS_PREFIXO),
+                                 "a composicao dos orgaos da Camara")
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "dataFim")
+    df = bruto.select(
+        id_externo=_id_da_uri("uriOrgao"),
+        sigla=_vazio_para_nulo("siglaOrgao"),
+        nome=_vazio_para_nulo("nomeOrgao"),
+        deputado=_id_da_uri("uriDeputado"),
+        cargo=_vazio_para_nulo("cargo"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("dataInicio").str.to_date("%Y-%m-%d"),
+        fim=_vazio_para_nulo("dataFim").str.to_date("%Y-%m-%d"),
+    ).with_columns(sistema=pl.lit("camara"), casa=pl.lit(None, dtype=pl.String),
+                   tipo=pl.lit(None, dtype=pl.String))
+    for coluna in ("id_externo", "nome", "deputado", "cargo", "inicio"):
+        if df[coluna].null_count():
+            raise ValueError(f"participacao em orgao da Camara sem {coluna}")
+    pessoas = _pessoas_por_sistema(conn, "camara", df["deputado"].unique().to_list(),
+                                   "participacao em orgao da Camara")
+    df = df.with_columns(pessoa_id=pl.col("deputado").replace_strict(pessoas, return_dtype=pl.Int64))
+    return _gravar_composicao(conn, coleta_id, df, bruto.height)
+
+
+def carregar_lideres(conn, coleta_id: int) -> int:
+    """Upsert das liderancas de bancada de uma legislatura da Camara. Devolve os membros gravados.
+
+    O ORGAO AQUI E A BANCADA LIDERADA, e o `id_externo` dela leva o prefixo `bancada:` mais os dois
+    ultimos segmentos da uri (`bancada:partidos/36814`): a uri de bancada aponta para o PARTIDO ou
+    para o BLOCO, que sao outros namespaces numericos da mesma fonte, e sem prefixo o partido 36814 e
+    o orgao 36814 colidiriam na chave (sistema, id_externo). Bancada sem uri (medido: 'Governo na CD',
+    1 de 100) entra por `bancada:nome:<nome>`, que e a unica chave estavel que a fonte da para ela.
+    """
+    caminho = _caminho_da_coleta(conn, coleta_id, camara.FONTE_API,
+                                 lambda r: r.startswith(camara.RECURSO_LIDERES_PREFIXO),
+                                 "a lista de lideres de uma legislatura da Camara")
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "bancada.uri", "dataFim")
+    df = bruto.select(
+        deputado=_vazio_para_nulo("parlamentar.id"),
+        cargo=_vazio_para_nulo("titulo"),
+        tipo=_vazio_para_nulo("bancada.tipo"),
+        nome=_vazio_para_nulo("bancada.nome"),
+        uri=_vazio_para_nulo("bancada.uri"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("dataInicio").str.to_date("%Y-%m-%d"),
+        fim=_vazio_para_nulo("dataFim").str.to_date("%Y-%m-%d"),
+    )
+    for coluna in ("deputado", "cargo", "tipo", "nome", "inicio"):
+        if df[coluna].null_count():
+            raise ValueError(f"lideranca da Camara sem {coluna}")
+    df = df.with_columns(
+        sistema=pl.lit("camara"), casa=pl.lit(None, dtype=pl.String), sigla=pl.col("nome"),
+        id_externo=pl.when(pl.col("uri").is_null())
+        .then(pl.lit("bancada:nome:") + pl.col("nome"))
+        .otherwise(pl.lit("bancada:") + pl.col("uri").str.extract(r"/([^/]+/[^/]+)/?$")),
+    )
+    if df["id_externo"].null_count():
+        raise ValueError("lideranca da Camara com uri de bancada em formato inesperado")
+    pessoas = _pessoas_por_sistema(conn, "camara", df["deputado"].unique().to_list(),
+                                   "lideranca de deputado")
+    df = df.with_columns(pessoa_id=pl.col("deputado").replace_strict(pessoas, return_dtype=pl.Int64))
+    return _gravar_composicao(conn, coleta_id, df, bruto.height)
+
+
+def carregar_comissoes(conn, coleta_id: int) -> int:
+    """Upsert das comissoes de um senador, com `comissao:` no `id_externo`. Devolve os membros gravados.
+
+    `casa` vem da fonte (`SiglaCasaComissao`: 'SF' em 4580 e 'CN' em 2593 das 7173 linhas medidas em
+    2026-11-06), traduzida pelo vocabulario FECHADO de `senado.CASA_DA_LIDERANCA`. `tipo` fica nulo:
+    este recurso nao publica tipo de comissao.
+    """
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith(senado.RECURSO_COMISSOES_PREFIXO))
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "SiglaComissao", "DataFim")
+    df = bruto.select(
+        codigo=_vazio_para_nulo("CodigoParlamentar"),
+        comissao=_vazio_para_nulo("CodigoComissao"),
+        sigla=_vazio_para_nulo("SiglaComissao"),
+        nome=_vazio_para_nulo("NomeComissao"),
+        casa_fonte=_vazio_para_nulo("SiglaCasaComissao"),
+        cargo=_vazio_para_nulo("DescricaoParticipacao"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("DataInicio").str.to_date("%Y-%m-%d"),
+        fim=_vazio_para_nulo("DataFim").str.to_date("%Y-%m-%d"),
+    )
+    for coluna in ("codigo", "comissao", "nome", "cargo", "inicio"):
+        if df[coluna].null_count():
+            raise ValueError(f"participacao em comissao do Senado sem {coluna}")
+    _fora_do_vocabulario(df, "casa_fonte", senado.CASA_DA_LIDERANCA, "casa da comissao do Senado")
+    pessoas = _pessoas_por_sistema(conn, "senado", df["codigo"].unique().to_list(),
+                                   "participacao em comissao do Senado")
+    df = df.with_columns(
+        sistema=pl.lit("senado"), tipo=pl.lit(None, dtype=pl.String),
+        casa=pl.col("casa_fonte").replace_strict(senado.CASA_DA_LIDERANCA, default=None),
+        id_externo=pl.lit("comissao:") + pl.col("comissao"),
+        pessoa_id=pl.col("codigo").replace_strict(pessoas, return_dtype=pl.Int64),
+    )
+    return _gravar_composicao(conn, coleta_id, df, bruto.height)
+
+
+def carregar_liderancas(conn, coleta_id: int) -> int:
+    """Upsert da composicao de lideranca das duas casas, publicada pelo Senado. Devolve os membros.
+
+    O ORGAO AQUI E A UNIDADE DE LIDERANCA ('Liderança de Partido no Senado Federal'), e o `id_externo`
+    dela e `lideranca:<idTipoUnidadeLideranca>:<codigo do partido ou do bloco>`: a unidade sozinha nao
+    identifica a bancada (18 unidades para 292 designacoes medidas em 2026-11-06), e o partido ou o
+    bloco e o que a separa. A unidade de Governo, Maioria e Minoria nao tem nem partido nem bloco, e
+    ai o sufixo fica vazio.
+
+    EM QUAL SISTEMA A PESSOA E PROCURADA: por `formaTratamentoParlamentar`, nao por `casa` nem pela
+    presenca de `codigoDeputado`. Medido: 27 dos 47 registros de SENADOR tambem trazem
+    `codigoDeputado`, que e um id antigo da Camara e nao esta no cadastro de hoje (3154 e 3540, de dois
+    senadores que foram deputados). Usar `codigoDeputado` como gatilho faria a carga procurar senador
+    no cadastro da Camara e falhar alto por "pessoa nao carregada", acusando a fonte de um defeito que
+    e de leitura.
+
+    `fim` e SEMPRE NULO, e e a verdade da fonte: `/composicao/lideranca` publica a composicao de HOJE
+    e traz so `dataDesignacao`. Lideranca encerrada nao aparece neste recurso.
+
+    PARLAMENTAR SEM PESSOA CARREGADA E DESCARTADO E CONTADO, nao falha alto (ver o comentario junto
+    do filtro): e o unico recurso que nomeia as duas casas e inclui quem saiu do exercicio.
+    """
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r == senado.RECURSO_LIDERANCAS)
+    # estes campos faltam na designacao que nao tem partido nem bloco, e ai podem faltar no corpo todo
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "codigoPartido", "siglaPartido",
+                                   "codigoBloco", "siglaBloco", "codigoDeputado")
+    df = bruto.select(
+        codigo_senado=_vazio_para_nulo("codigoParlamentar"),
+        codigo_camara=_vazio_para_nulo("codigoDeputado"),
+        tratamento=_vazio_para_nulo("formaTratamentoParlamentar"),
+        casa_fonte=_vazio_para_nulo("casa"),
+        unidade=_vazio_para_nulo("idTipoUnidadeLideranca"),
+        nome=_vazio_para_nulo("descricaoTipoUnidadeLideranca"),
+        cargo=_vazio_para_nulo("descricaoTipoLideranca"),
+        partido=_vazio_para_nulo("codigoPartido"),
+        bloco=_vazio_para_nulo("codigoBloco"),
+        sigla_partido=_vazio_para_nulo("siglaPartido"),
+        sigla_bloco=_vazio_para_nulo("siglaBloco"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("dataDesignacao").str.to_date("%Y-%m-%d"),
+    )
+    for coluna in ("codigo_senado", "tratamento", "casa_fonte", "unidade", "nome", "cargo", "inicio"):
+        if df[coluna].null_count():
+            raise ValueError(f"lideranca do Senado sem {coluna}")
+    _fora_do_vocabulario(df, "casa_fonte", senado.CASA_DA_LIDERANCA, "casa da lideranca")
+    _fora_do_vocabulario(df, "tratamento", senado.TRATAMENTO_PARA_SISTEMA, "tratamento na lideranca")
+    df = df.with_columns(
+        sistema_da_pessoa=pl.col("tratamento").replace_strict(senado.TRATAMENTO_PARA_SISTEMA, default=None),
+        sistema=pl.lit("senado"), tipo=pl.lit(None, dtype=pl.String), fim=pl.lit(None, dtype=pl.Date),
+        casa=pl.col("casa_fonte").replace_strict(senado.CASA_DA_LIDERANCA, default=None),
+        sigla=pl.coalesce("sigla_partido", "sigla_bloco"),
+        id_externo=(pl.lit("lideranca:") + pl.col("unidade") + pl.lit(":")
+                    + pl.coalesce("partido", "bloco").fill_null("")),
+    ).with_columns(
+        id_da_pessoa=pl.when(pl.col("sistema_da_pessoa") == "camara")
+        .then(pl.col("codigo_camara")).otherwise(pl.col("codigo_senado")))
+    sem_id = df.filter(pl.col("id_da_pessoa").is_null())
+    if sem_id.height:
+        raise ValueError(f"{sem_id.height} lideranca(s) de deputado sem codigoDeputado: "
+                         f"{sem_id['nome'].to_list()[:5]}")
+    df = df.with_columns(pessoa_id=pl.lit(None, dtype=pl.Int64))
+    for sistema in sorted(set(df["sistema_da_pessoa"].to_list())):
+        do_sistema = df.filter(pl.col("sistema_da_pessoa") == sistema)
+        pessoas = _pessoas_conhecidas(conn, sistema, do_sistema["id_da_pessoa"].unique().to_list())
+        df = df.with_columns(pessoa_id=pl.when(pl.col("sistema_da_pessoa") == sistema)
+                             .then(pl.col("id_da_pessoa").replace_strict(pessoas, default=None,
+                                                                        return_dtype=pl.Int64))
+                             .otherwise(pl.col("pessoa_id")))
+    # DESCARTA quem nao esta carregado, em vez de falhar alto, e isto e a correcao de uma medicao:
+    # este e o unico recurso do projeto que nomeia parlamentar das DUAS casas E inclui quem nao esta
+    # mais em exercicio. Medido em 2026-11-06, 1 das 292 designacoes e da ex-senadora 5979, que esta
+    # em `/senador/lista/legislatura/57` e nao em `/senador/lista/atual`: com a recusa de
+    # `_pessoas_por_sistema`, essa UMA linha derrubava `portal load` inteiro, e a lideranca das outras
+    # 291 nao entrava. A regra do Ruling 105 fica: descarte e contado, e zero gravado com orfa levanta.
+    orfas = df.filter(pl.col("pessoa_id").is_null())
+    if orfas.height:
+        ausentes = sorted({f"{s}:{i}" for s, i in zip(orfas["sistema_da_pessoa"], orfas["id_da_pessoa"])})
+        logger.warning(
+            "%d lideranca(s) de parlamentar sem pessoa carregada, descartada(s): %s. Quem teve "
+            "mandato e nao esta em exercicio entra com `portal collect --senado-legislatura N` e "
+            "`portal load`", orfas.height, ", ".join(ausentes[:10]))
+    df = df.filter(pl.col("pessoa_id").is_not_null())
+    if not df.height and orfas.height:
+        raise ValueError(
+            f"nada foi gravado e {orfas.height} lideranca(s) foram descartadas por parlamentar sem "
+            f"pessoa: carregue o cadastro das duas casas antes (`portal collect` e `portal load`, "
+            f"mais `portal collect --senado-legislatura N` para quem nao esta em exercicio)")
+    return _gravar_composicao(conn, coleta_id, df, bruto.height)
+
+
+# ---------------------------------------------------------------------------------------------
+# `filiacao`: os dois corpos que a publicam, e o unico lugar do projeto que escreve nela
+# ---------------------------------------------------------------------------------------------
+
+# Ruling 132: a chave unica da 004 e (pessoa_id, partido, inicio) e NAO inclui `fim`, e nao se mexe
+# nela. O upsert so atualiza `fim` quando a linha que esta la veio da MESMA FONTE: recoletar o mesmo
+# senador e idempotente, e a Camara nao reescreve o `fim` que o Senado publicou (nem o contrario).
+# Quando as duas fontes discordam do `fim` da mesma filiacao, a linha que chegou primeiro FICA, e a
+# segunda e NOMEADA no log e contada em `coleta.descartados`: escolher qual `fim` vale e julgamento
+# (Ruling 92), e o schema de hoje nao tem onde guardar as duas para a MESMA pessoa (para duas pessoas
+# que a fusao depois junta, ele tem, e e esse o conflito que `fusao.CONFLITO_DE_FILIACAO` registra).
+#
+# Medido em 2026-11-06 nos 81 senadores: ZERO grupos de (partido, inicio) repetidos dentro da mesma
+# fonte, e zero nos 648 deputados da legislatura 57. O caminho de cima existe para o encontro das
+# DUAS fontes na mesma pessoa, que so acontece depois de uma fusao.
+FILIACAO_UPSERT = (
+    "insert into filiacao (pessoa_id, partido, inicio, fim, coleta_id) "
+    "select pessoa_id, partido, inicio, fim, %(coleta)s from stage_filiacao "
+    "on conflict (pessoa_id, partido, inicio) do update set fim = excluded.fim, "
+    "coleta_id = excluded.coleta_id "
+    "where (select c.fonte from coleta c where c.id = filiacao.coleta_id) = %(fonte)s"
+)
+
+FILIACAO_DE_OUTRA_FONTE = """
+select c.fonte, s.pessoa_id, s.partido, s.inicio, f.fim, s.fim from stage_filiacao s
+join filiacao f on f.pessoa_id = s.pessoa_id and f.partido = s.partido
+  and f.inicio is not distinct from s.inicio
+join coleta c on c.id = f.coleta_id
+where c.fonte <> %s and f.fim is distinct from s.fim
+order by s.pessoa_id, s.partido, s.inicio
+"""
+
+
+def _filiacoes_do_senado(conn, coleta_id: int) -> tuple[pl.DataFrame, int]:
+    """Uma linha de `filiacao` por linha do corpo: o Senado publica a filiacao como FATO, com datas."""
+    caminho = _coleta_do_senado(conn, coleta_id, lambda r: r.startswith(senado.RECURSO_FILIACOES_PREFIXO))
+    # 29 dos 81 senadores tem uma filiacao so, aberta, e ai o corpo inteiro vem sem o campo
+    bruto = _com_colunas_opcionais(pl.read_parquet(caminho), "DataDesfiliacao")
+    df = bruto.select(
+        codigo=_vazio_para_nulo("CodigoParlamentar"),
+        partido=_vazio_para_nulo("SiglaPartido"),
+        # estrito: formato de data novo na fonte falha alto em vez de virar NULL em silencio
+        inicio=_vazio_para_nulo("DataFiliacao").str.to_date("%Y-%m-%d"),
+        fim=_vazio_para_nulo("DataDesfiliacao").str.to_date("%Y-%m-%d"),
+    )
+    if df["codigo"].null_count() or df["partido"].null_count() or df["inicio"].null_count():
+        raise ValueError("filiacao do Senado sem CodigoParlamentar, SiglaPartido ou DataFiliacao")
+    pessoas = _pessoas_por_sistema(conn, "senado", df["codigo"].unique().to_list(), "filiacao de senador")
+    return df.with_columns(
+        pessoa_id=pl.col("codigo").replace_strict(pessoas, return_dtype=pl.Int64)), bruto.height
+
+
+def _filiacoes_do_historico(conn, coleta_id: int) -> tuple[pl.DataFrame, int]:
+    """Deriva `filiacao` do `/historico`: cada corrida do mesmo partido, em ordem, e uma filiacao.
+
+    A Camara NAO publica filiacao partidaria, e o TSE nao publica filiacao nenhuma (so o partido de
+    cada candidatura). O que existe e o `/historico`, uma linha por mudanca de nome, de partido ou de
+    exercicio, cada uma com o partido vigente naquele instante. Colapsando as corridas do mesmo
+    `siglaPartido` em ordem, cada corrida e uma filiacao: `inicio` no primeiro instante dela e `fim`
+    no instante em que a corrida seguinte comeca (nulo na ultima, que e a de hoje).
+
+    O RETRATO DE LEGISLATURA FICA DE FORA, e esta e a medicao mais importante desta carga. A fonte
+    publica, alem dos eventos, uma linha "Nome no inicio da legislatura / Partido no inicio da
+    legislatura" por legislatura em que a pessoa teve mandato, e TODAS elas trazem o MESMO
+    `dataHora`: medido em 2026-11-06 nos 648 deputados da legislatura 57, os 1801 retratos (de
+    legislaturas 48 a 58) tem `dataHora` 2023-02-01T00:00, que e o inicio da legislatura CORRENTE e
+    nao o da legislatura de cada linha. Com eles dentro, o retrato do PCdoB na legislatura 48 de um
+    deputado do PSB cai em 2023 e a derivacao inventa duas trocas que nunca houve: 202 dos 648
+    deputados ficavam com dois partidos no mesmo instante e 195 pareciam ter voltado a um partido
+    anterior. Sem eles: zero instantes ambiguos, 1287 filiacoes, 340 deputados com mais de uma e 19
+    retornos reais.
+
+    CORPO SO DE RETRATO existe: medido, o deputado 73771 nao tem nenhuma linha de evento, e ai a
+    derivacao devolve ZERO filiacao e conta o corpo inteiro em `coleta.descartados`, em vez de
+    derrubar a carga.
+
+    A GUARDA DOS DOIS SINAIS. O retrato se reconhece de duas formas independentes, pelo
+    `descricaoStatus` e por `situacao` nula, e medido elas concordam em 1801 de 1801 linhas. A carga
+    confere a concordancia e FALHA ALTO quando ela quebra, em vez de filtrar por uma das duas e
+    deixar a fonte renomear o status em silencio: nesse dia o retrato voltaria para dentro e as trocas
+    inventadas voltariam com ele, sem nada reclamar.
+
+    A ordem e (instante, legislatura, partido), para ser TOTAL: `shift` sobre ordem parcial compara
+    pares diferentes a cada execucao. Medido, nenhuma linha de EVENTO divide `dataHora` com outra de
+    partido diferente, entao hoje o desempate nao muda resultado nenhum; ele e o que garante que a
+    mesma copia bruta sempre derive o mesmo numero.
+
+    `fim` e a data em que a corrida seguinte comeca, nao o dia anterior: a fonte publica UM instante
+    de mudanca, e inventar "o dia antes" afirmaria um dia de filiacao que ela nao diz.
+    """
+    caminho = _caminho_da_coleta(conn, coleta_id, camara.FONTE_API,
+                                 lambda r: r.startswith(camara.RECURSO_HISTORICO_PREFIXO),
+                                 "o historico de um deputado")
+    bruto = pl.read_parquet(caminho)
+    df = bruto.select(
+        id_externo=_vazio_para_nulo("id"),
+        partido=_vazio_para_nulo("siglaPartido"),
+        # estrito: o `/historico` nao tem segundos no `dataHora`, e formato novo falha alto
+        instante=_vazio_para_nulo("dataHora").str.to_datetime(FORMATO_DATA_HORA_CURTA),
+        legislatura=_vazio_para_nulo("idLegislatura").cast(pl.Int32),
+        situacao=_vazio_para_nulo("situacao"),
+        status=_vazio_para_nulo("descricaoStatus"),
+    )
+    if any(df[c].null_count() for c in ("id_externo", "partido", "instante", "legislatura")):
+        raise ValueError("historico de deputado sem id, siglaPartido, dataHora ou idLegislatura")
+    quem = df["id_externo"][0]
+    eh_retrato = pl.col("status") == camara.STATUS_RETRATO_DA_LEGISLATURA
+    discordam = df.filter(eh_retrato != pl.col("situacao").is_null())
+    if discordam.height:
+        raise ValueError(
+            f"{discordam.height} linha(s) do historico do deputado {quem} em que os dois sinais do "
+            f"retrato de legislatura discordam: medido em 2026-11-06, `descricaoStatus` de retrato e "
+            f"`situacao` nula concordavam em 1801 de 1801 linhas, e a derivacao da filiacao depende "
+            f"disso para nao datar o retrato de uma legislatura antiga no inicio da atual. Exemplo: "
+            f"status {discordam['status'][0]!r}, situacao {discordam['situacao'][0]!r}. Meca o corpo "
+            f"novo antes de mudar o filtro")
+    eventos = df.filter(~eh_retrato)
+    if eventos.height == 0:
+        # NAO levanta, e isso e correcao de medicao: o deputado 73771 tem historico SO de retrato, e
+        # a primeira versao desta carga derrubava `portal load` por causa dele. O corpo e valido (a
+        # fonte respondeu o que tem), e so nao ha instante real de filiacao nenhuma: zero linha
+        # gravada e o corpo inteiro contado em `coleta.descartados`. Derivar a data do retrato pelo
+        # inicio da legislatura exigiria cruzar com o `legislaturas.csv` e inventar um dia que a
+        # fonte nao publica, e isso fica declarado como fora de escopo no relatorio da Tarefa 13.
+        logger.warning(
+            "historico do deputado %s tem so retrato de legislatura (%d linha(s)): nenhuma filiacao "
+            "derivada, porque o retrato nao traz instante de mudanca", quem, df.height)
+    pessoas = _pessoas_por_sistema(conn, "camara", df["id_externo"].unique().to_list(),
+                                   "filiacao de deputado")
+    corridas = (
+        eventos.sort("instante", "legislatura", "partido")
+        .with_columns(corrida=(pl.col("partido") != pl.col("partido").shift(1)).fill_null(True).cum_sum())
+        .group_by("corrida")
+        .agg(id_externo=pl.col("id_externo").first(), partido=pl.col("partido").first(),
+             inicio=pl.col("instante").min())
+        .sort("corrida")
+        .with_columns(fim=pl.col("inicio").shift(-1))
+    )
+    return corridas.select(
+        pessoa_id=pl.col("id_externo").replace_strict(pessoas, return_dtype=pl.Int64),
+        partido=pl.col("partido"),
+        inicio=pl.col("inicio").dt.date(),
+        fim=pl.col("fim").dt.date(),
+    ), bruto.height
+
+
+def carregar_filiacoes(conn, coleta_id: int) -> int:
+    """Upsert de `filiacao` a partir de um dos DOIS corpos que a publicam. Devolve as linhas gravadas.
+
+    - `senado_api/filiacoes_{codigo}`: a filiacao e fato publicado, com `DataFiliacao` e
+      `DataDesfiliacao`. Uma linha do corpo vira uma linha de `filiacao`.
+    - `camara_api/historico_{id}`: DERIVADA das corridas de partido do `/historico` (ver
+      `_filiacoes_do_historico`), porque a Camara nao tem endpoint de filiacao.
+
+    A pessoa tem de estar carregada antes: filiacao de id sem pessoa falha alto, nomeada.
+    """
+    linha = conn.execute("select fonte, recurso from coleta where id = %s", (coleta_id,)).fetchone()
+    fonte, recurso = (linha[0], linha[1]) if linha else (None, "")
+    if fonte == senado.FONTE and recurso.startswith(senado.RECURSO_FILIACOES_PREFIXO):
+        df, linhas_do_corpo = _filiacoes_do_senado(conn, coleta_id)
+    elif fonte == camara.FONTE_API and recurso.startswith(camara.RECURSO_HISTORICO_PREFIXO):
+        df, linhas_do_corpo = _filiacoes_do_historico(conn, coleta_id)
+    else:
+        raise LookupError(
+            f"coleta {coleta_id} nao e nem as filiacoes de um senador "
+            f"({senado.FONTE}/{senado.RECURSO_FILIACOES_PREFIXO}*) nem o historico de um deputado "
+            f"({camara.FONTE_API}/{camara.RECURSO_HISTORICO_PREFIXO}*)")
+
+    with conn.transaction():
+        _stage_e_copia(conn, "stage_filiacao", "pessoa_id bigint, partido text, inicio date, fim date",
+                       df.select("pessoa_id", "partido", "inicio", "fim").unique().iter_rows())
+        # Ruling 92: a discordancia de `fim` entre duas fontes e trabalho humano, nao escolha da
+        # carga. Ela e NOMEADA no log antes de o upsert a deixar de fora, para nao desaparecer.
+        de_outra_fonte = conn.execute(FILIACAO_DE_OUTRA_FONTE, (fonte,)).fetchall()
+        if de_outra_fonte:
+            logger.warning(
+                "%d filiacao(oes) com o mesmo (pessoa, partido, inicio) de OUTRA fonte e `fim` "
+                "diferente: a linha que ja estava fica, e esta coleta nao a reescreve. %s",
+                len(de_outra_fonte),
+                "; ".join(f"pessoa {p} {part} desde {i}: {outra} de {f}, {nosso} aqui"
+                          for f, p, part, i, outra, nosso in de_outra_fonte[:10]))
+        gravadas = conn.execute(FILIACAO_UPSERT, {"coleta": coleta_id, "fonte": fonte}).rowcount
+        conn.execute("drop table stage_filiacao")
+        _registrar_descartados(conn, coleta_id, max(0, linhas_do_corpo - gravadas))
     return gravadas

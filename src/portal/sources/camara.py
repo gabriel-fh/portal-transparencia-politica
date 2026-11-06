@@ -185,14 +185,40 @@ def coletar_legislaturas(conn, cliente: Cliente, *, minimo_linhas: int = MINIMO_
     return raw.gravar(conn, FONTE, RECURSO_LEGISLATURAS, URL_LEGISLATURAS, df)
 
 
-def parse_deputados_legislatura(conteudo: bytes) -> pl.DataFrame:
-    """`{"dados": [...]}` da listagem; um registro por item, tudo como texto, nenhum campo descartado."""
+def _achatar(registro: dict, prefixo: str = "") -> dict:
+    """Achata um registro aninhado em colunas de nome PONTUADO, a convencao da propria fonte.
+
+    `eventos-{ano}.csv` ja vem com `localCamara.nome` e `localCamara.sala`, entao o nome pontuado e
+    como a Camara achata objeto em tabela, nao uma convencao inventada aqui. Lista vira texto JSON,
+    pelo mesmo motivo de `senado._plano`: a camada bruta e a copia inteira da fonte, entao nenhum
+    campo e descartado, so achatado (`/composicao/lideranca` e `/lideres` trazem objeto aninhado, e
+    `cast(pl.String)` sobre uma coluna de struct levantaria).
+    """
+    plano: dict = {}
+    for chave, valor in registro.items():
+        nome = f"{prefixo}{chave}"
+        if isinstance(valor, dict):
+            plano |= _achatar(valor, f"{nome}.")
+        elif isinstance(valor, list):
+            plano[nome] = json.dumps(valor, ensure_ascii=False)
+        else:
+            plano[nome] = valor
+    return plano
+
+
+def parse_dados(conteudo: bytes) -> pl.DataFrame:
+    """`{"dados": [...]}` da API; um registro por item, tudo como texto, nenhum campo descartado."""
     corpo = json.loads(conteudo)
     if not isinstance(corpo, dict) or not isinstance(corpo.get("dados"), list):
         raise ValueError("envelope inesperado: falta dados")
     if not corpo["dados"]:
         return pl.DataFrame()
-    return pl.from_dicts(corpo["dados"], infer_schema_length=None).cast(pl.String)
+    return pl.from_dicts([_achatar(i) for i in corpo["dados"]], infer_schema_length=None).cast(pl.String)
+
+
+def parse_deputados_legislatura(conteudo: bytes) -> pl.DataFrame:
+    """A listagem da legislatura e um `{"dados": [...]}` sem campo aninhado: o envelope e o mesmo."""
+    return parse_dados(conteudo)
 
 
 def _proxima_pagina(conteudo: bytes, atual: str) -> str | None:
@@ -206,16 +232,17 @@ def _proxima_pagina(conteudo: bytes, atual: str) -> str | None:
     return None
 
 
-def coletar_deputados_legislatura(conn, cliente: Cliente, legislatura: int, *,
-                                  minimo_linhas: int = MINIMO_DEPUTADOS_LEGISLATURA_PRODUCAO) -> int:
-    """Percorre `GET /deputados?idLegislatura=N` (paginado, 100 por pagina) e grava o bruto concatenado.
+def _paginar(cliente: Cliente, url: str, params: dict | None) -> pl.DataFrame:
+    """Concatena todas as paginas de um endpoint paginado da API da Camara, em um quadro de texto.
 
-    A proxima pagina vem em `links[rel=next]`; ela tem de ficar no mesmo servidor e nao pode repetir
-    uma pagina ja lida. Medido: 504 intermitente (o `Cliente` retenta) e envelope `{dados, links}`.
-    A listagem NAO tem datas: o termo vem de `legislaturas.csv`.
+    UMA definicao do laco, para os tres recursos paginados desta fonte, porque os tres medem coisas
+    bem diferentes e duas copias divergiriam no primeiro conserto que um lado recebesse: 9 paginas na
+    listagem da legislatura 57, 17 em `/orgaos` e 50 em `/legislaturas/56/lideres` (medidos em
+    2026-11-05 e 2026-11-06).
+
+    A proxima pagina vem em `links[rel=next]`, tem de ficar no mesmo servidor e nao pode repetir uma
+    pagina ja lida. `params` vale so na primeira chamada: o `href` do `next` ja carrega os dele.
     """
-    url = URL_DEPUTADOS_API
-    params = {"idLegislatura": legislatura, "itens": 100}
     vistas: set[str] = set()
     paginas: list[pl.DataFrame] = []
     while url is not None:
@@ -223,11 +250,21 @@ def coletar_deputados_legislatura(conn, cliente: Cliente, legislatura: int, *,
             raise ValueError(f"paginacao em ciclo ou sem fim em {url} depois de {len(vistas)} paginas")
         vistas.add(url)
         conteudo = cliente.obter(url, params=params)
-        pagina = parse_deputados_legislatura(conteudo)
+        pagina = parse_dados(conteudo)
         if pagina.height:
             paginas.append(pagina)
         url, params = _proxima_pagina(conteudo, url), None
-    df = pl.concat(paginas, how="diagonal") if paginas else pl.DataFrame()
+    return pl.concat(paginas, how="diagonal") if paginas else pl.DataFrame()
+
+
+def coletar_deputados_legislatura(conn, cliente: Cliente, legislatura: int, *,
+                                  minimo_linhas: int = MINIMO_DEPUTADOS_LEGISLATURA_PRODUCAO) -> int:
+    """Percorre `GET /deputados?idLegislatura=N` (paginado, 100 por pagina) e grava o bruto concatenado.
+
+    Medido: 504 intermitente (o `Cliente` retenta) e envelope `{dados, links}`. A listagem NAO tem
+    datas: o termo vem de `legislaturas.csv`.
+    """
+    df = _paginar(cliente, URL_DEPUTADOS_API, {"idLegislatura": legislatura, "itens": 100})
     _validar_csv(df, COLUNAS_DEPUTADOS_LEGISLATURA_ESPERADAS, "deputados da legislatura", minimo_linhas)
     return raw.gravar(conn, FONTE_API, recurso_deputados_legislatura(legislatura),
                       f"{URL_DEPUTADOS_API}?idLegislatura={legislatura}", df)
@@ -546,3 +583,204 @@ def coletar_autores(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MI
 
 def coletar_temas(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINIMO_TEMAS_PRODUCAO) -> int:
     return _coletar_anual(conn, cliente, URL_TEMAS, ano, recurso_temas(ano), validar_temas, minimo_linhas)
+
+
+# ---------------------------------------------------------------------------------------------
+# Tarefa 13: orgaos, composicao de comissao, lideranca e o historico do deputado.
+#
+# Medido em 2026-11-06:
+# - `GET /orgaos` e PAGINADO: 17 paginas de 100, 1659 orgaos, ids distintos nos 1659, 21 valores de
+#   `tipoOrgao` e 2 orgaos sem sigla. O apendice da tarefa orcou UMA requisicao para este recurso.
+# - `GET /legislaturas/{id}/lideres` tambem e paginado, e e o recurso MAIS INSTAVEL do projeto: a L56
+#   anunciou 50 paginas em `links[rel=last]` e devolveu 100 itens na primeira; depois disso toda
+#   tentativa nas duas legislaturas respondeu 504 text/plain, inclusive a PRIMEIRA pagina, com 8
+#   tentativas e espera base de 2s. O total nunca foi medido, e o piso diz isso.
+#   O item traz `parlamentar` (objeto), `titulo` ('Líder'), `bancada` ({tipo, nome, uri}) e as datas.
+# - `GET /deputados/{id}/historico` traz `{"dados": [...]}`, uma linha por mudanca de nome, partido ou
+#   exercicio, com `dataHora`, `siglaPartido`, `idLegislatura`, `situacao`, `condicaoEleitoral` e
+#   `descricaoStatus`. NAO e paginado (so `links[rel=self]`). O deputado 204426 tem 6 linhas, 3 delas
+#   com o mesmo `dataHora` e `idLegislatura` diferente (56, 57 e 58), entao a ordem total precisa dos
+#   dois campos.
+# - `orgaosDeputados-L{n}.csv`: 13343 linhas na L57, utf-8-sig, ';', octet-stream, 215 orgaos e 663
+#   deputados. Nenhuma linha sem `cargo` nem sem `dataInicio`; 3078 sem `dataFim`; 59 dos 215 orgaos
+#   NAO estao em `/orgaos`. O download caiu uma vez no meio do corpo (`RemoteProtocolError`), e o
+#   `Cliente` trata isso como falha de rede e retenta.
+# ---------------------------------------------------------------------------------------------
+URL_ORGAOS = "https://dadosabertos.camara.leg.br/api/v2/orgaos"
+URL_LIDERES = "https://dadosabertos.camara.leg.br/api/v2/legislaturas/{legislatura}/lideres"
+URL_HISTORICO = "https://dadosabertos.camara.leg.br/api/v2/deputados/{id}/historico"
+URL_ORGAOS_DEPUTADOS = "https://dadosabertos.camara.leg.br/arquivos/orgaosDeputados/csv/orgaosDeputados-L{legislatura}.csv"
+
+RECURSO_ORGAOS = "orgaos"
+RECURSO_LIDERES_PREFIXO = "lideres_"
+RECURSO_HISTORICO_PREFIXO = "historico_"
+RECURSO_ORGAOS_DEPUTADOS_PREFIXO = "orgaos_deputados_"
+
+# O `descricaoStatus` do RETRATO de legislatura, que nao e um evento datado e por isso nao entra na
+# derivacao de filiacao. Medido em 2026-11-06 nos 648 deputados da legislatura 57: as 1801 linhas com
+# este status, de legislaturas 48 a 58, trazem todas o MESMO `dataHora` (2023-02-01T00:00, o inicio da
+# legislatura CORRENTE), e as mesmas 1801 sao as unicas com `situacao` nula. A razao inteira esta em
+# `load._filiacoes_do_historico`, que e quem depende disto.
+STATUS_RETRATO_DA_LEGISLATURA = "Nome no início da legislatura / Partido no início da legislatura"
+
+COLUNAS_ORGAOS_ESPERADAS = frozenset({"id", "sigla", "nome", "codTipoOrgao", "tipoOrgao"})
+COLUNAS_LIDERES_ESPERADAS = frozenset({"parlamentar.id", "titulo", "bancada.tipo", "bancada.nome", "dataInicio"})
+COLUNAS_HISTORICO_ESPERADAS = frozenset({"id", "siglaPartido", "dataHora", "idLegislatura", "descricaoStatus"})
+COLUNAS_ORGAOS_DEPUTADOS_ESPERADAS = frozenset({"uriOrgao", "siglaOrgao", "nomeOrgao", "uriDeputado",
+                                                "cargo", "dataInicio", "dataFim"})
+
+# 1659 orgaos medidos. O cadastro e cumulativo (lista todo orgao da historia, 1404 deles comissoes de
+# medida provisoria), entao so cresce; 1000 recusa captura truncada com folga e nao foi calibrado em
+# fixture.
+MINIMO_ORGAOS_PRODUCAO = 1000
+# NAO MEDIDO: o total de lideres de uma legislatura. O que se mediu foi UMA pagina de 100 itens na L56
+# e o `links[rel=last]` dizendo 50 paginas; o resto respondeu 504 em toda tentativa. O piso fica em 50,
+# abaixo de uma pagina, exatamente porque o numero real e desconhecido: subir o piso com base no
+# `rel=last` seria calibrar em algo que nunca chegou. Quem medir o total deve subir este piso.
+MINIMO_LIDERES_PRODUCAO = 50
+# 13343 linhas medidas na L57 (unica legislatura medida). 5000 fica bem abaixo e acima de uma captura
+# truncada; legislatura antiga, com menos orgaos, pode cair abaixo dele e ser recusada como corpo
+# implausivel, e nesse dia o piso e que precisa de medicao.
+MINIMO_ORGAOS_DEPUTADOS_PRODUCAO = 5_000
+
+
+def recurso_lideres(legislatura: int) -> str:
+    return f"{RECURSO_LIDERES_PREFIXO}{legislatura}"
+
+
+def recurso_historico(id_deputado: str) -> str:
+    return f"{RECURSO_HISTORICO_PREFIXO}{id_deputado}"
+
+
+def recurso_orgaos_deputados(legislatura: int) -> str:
+    return f"{RECURSO_ORGAOS_DEPUTADOS_PREFIXO}{legislatura}"
+
+
+def exigir_legislatura_medida(legislatura) -> None:
+    """Recusa legislatura fora das medidas, dizendo o que falta e como obter (Ruling 135).
+
+    `coletar_lideres` e `coletar_orgaos_deputados` sao o primeiro codigo deste projeto que recebe a
+    legislatura DO CHAMADOR e nao de uma constante, e o piso das legislaturas 54 para tras continua
+    nao medido. Buscar a URL de uma legislatura nao medida devolveria 404 ou corpo implausivel, e
+    `backfill._rodar_unidade` gravaria isso como erro DA FONTE, que e erro que nao e erro de fonte e
+    estraga o relatorio do `freshness`. Recusar antes da rede e a mesma decisao que
+    `unidades_anuais_da_camara` toma para ano fora da janela.
+
+    A lista vive em `backfill.LEGISLATURAS_MEDIDAS`, onde ela ja decide quais listagens a etapa base
+    coleta, e e IMPORTADA aqui em vez de copiada: duas listas de "legislaturas medidas" divergiriam
+    no primeiro dia em que alguem medisse a 55, e a divergencia seria silenciosa (uma coleta que a
+    base faz e o coletor recusa). O import fica DENTRO da funcao porque `backfill` importa este
+    modulo: no topo seria ciclo de importacao. A alternativa, mover a constante para ca, trocaria uma
+    linha de import por mexer no alvo de `monkeypatch` de dois testes da Tarefa 11.
+    """
+    from portal.pipeline.backfill import LEGISLATURAS_MEDIDAS
+    if isinstance(legislatura, bool) or not isinstance(legislatura, int):
+        raise ValueError(f"legislatura invalida: {legislatura!r}")
+    if legislatura not in LEGISLATURAS_MEDIDAS:
+        raise ValueError(
+            f"legislatura {legislatura} nao esta entre as medidas {LEGISLATURAS_MEDIDAS}: o piso de "
+            f"plausibilidade dela nao foi medido, e coletar sem piso aceitaria corpo truncado como "
+            f"copia valida. Para incluir a {legislatura}, meca quantos orgaos e quantos lideres a "
+            f"fonte publica nela, ponha o piso em MINIMO_LIDERES_PRODUCAO ou "
+            f"MINIMO_ORGAOS_DEPUTADOS_PRODUCAO e acrescente-a a backfill.LEGISLATURAS_MEDIDAS")
+
+
+def validar_orgaos(df: pl.DataFrame, *, minimo_linhas: int = MINIMO_ORGAOS_PRODUCAO) -> None:
+    """Recusa corpo que nao e a lista de orgaos. O `id` nao repete (1659 distintos em 1659 medidos)."""
+    _validar_csv(df, COLUNAS_ORGAOS_ESPERADAS, "orgaos", minimo_linhas)
+    _exigir_sem_repeticao(df, ["id"], "orgaos")
+    if df["nome"].is_null().any() or (df["nome"].str.strip_chars() == "").any():
+        raise ValueError("orgao sem nome")
+
+
+def coletar_orgaos(conn, cliente: Cliente, *, minimo_linhas: int = MINIMO_ORGAOS_PRODUCAO) -> int:
+    """Percorre `GET /orgaos` (paginado) e grava o bruto concatenado; devolve o `coleta.id`."""
+    df = _paginar(cliente, URL_ORGAOS, {"itens": 100})
+    validar_orgaos(df, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE_API, RECURSO_ORGAOS, URL_ORGAOS, df)
+
+
+def validar_lideres(df: pl.DataFrame, legislatura: int, *, minimo_linhas: int = MINIMO_LIDERES_PRODUCAO) -> None:
+    """Recusa corpo que nao e a lista de lideres, ou designacao sem parlamentar, bancada ou inicio."""
+    _validar_csv(df, COLUNAS_LIDERES_ESPERADAS, f"lideres da legislatura {legislatura}", minimo_linhas)
+    for campo in ("parlamentar.id", "titulo", "bancada.tipo", "bancada.nome", "dataInicio"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"lideranca sem {campo} (legislatura {legislatura})")
+
+
+def coletar_lideres(conn, cliente: Cliente, legislatura: int, *,
+                    minimo_linhas: int = MINIMO_LIDERES_PRODUCAO) -> int:
+    """Percorre `GET /legislaturas/{id}/lideres` (paginado) e grava o bruto; devolve o `coleta.id`.
+
+    Legislatura fora das medidas recusa ANTES da rede (Ruling 135). Uma pagina que caia no meio da
+    paginacao sobe como `FonteIndisponivel` e NADA e gravado: copia parcial de recurso paginado nao e
+    copia valida, e foi assim que as duas legislaturas ficaram sem lideranca em 2026-11-06.
+    """
+    exigir_legislatura_medida(legislatura)
+    url = URL_LIDERES.format(legislatura=legislatura)
+    df = _paginar(cliente, url, {"itens": 100})
+    validar_lideres(df, legislatura, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE_API, recurso_lideres(legislatura), url, df)
+
+
+def validar_historico(df: pl.DataFrame, id_deputado: str) -> None:
+    """Recusa corpo vazio, de outro deputado, ou com linha sem data, partido ou legislatura.
+
+    Piso de UMA linha: todo deputado do cadastro tem historico (ao menos a posse), e corpo vazio e
+    indistinguivel de captura truncada.
+    """
+    faltando = sorted(COLUNAS_HISTORICO_ESPERADAS - set(df.columns))
+    if faltando:
+        raise ValueError(f"corpo nao e o historico do deputado: faltam colunas {faltando}")
+    if df.height == 0:
+        raise ValueError(f"historico vazio para o deputado {id_deputado}")
+    if set(df["id"].to_list()) != {str(id_deputado)}:
+        raise ValueError(f"corpo do historico nao e do deputado {id_deputado}: {df['id'].unique().to_list()}")
+    for campo in ("dataHora", "siglaPartido", "idLegislatura"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"historico sem {campo} (deputado {id_deputado})")
+
+
+def coletar_historico(conn, cliente: Cliente, id_deputado: str) -> int:
+    """Baixa `GET /deputados/{id}/historico`, valida, grava o bruto e devolve o `coleta.id`.
+
+    E a UNICA fonte de filiacao partidaria do deputado: a Camara nao publica endpoint de filiacao, e
+    o TSE nao publica filiacao nenhuma (so o partido de cada candidatura). Por isso o corpo INTEIRO
+    vai para a camada bruta, sem recorte de campo (Ruling 133): `condicao` e o exercicio real saem
+    dele na tarefa seguinte, e recoletar custa uma requisicao por deputado.
+    """
+    url = URL_HISTORICO.format(id=id_deputado)
+    df = parse_dados(cliente.obter(url))
+    validar_historico(df, id_deputado)
+    return raw.gravar(conn, FONTE_API, recurso_historico(id_deputado), url, df)
+
+
+def validar_orgaos_deputados(df: pl.DataFrame, *,
+                             minimo_linhas: int = MINIMO_ORGAOS_DEPUTADOS_PRODUCAO) -> None:
+    """Recusa corpo que nao e a composicao dos orgaos, ou participacao sem orgao, cargo ou inicio.
+
+    NAO exige chave sem repeticao, e isso e medicao: 16 grupos de
+    (uriOrgao, uriDeputado, cargo, dataInicio) aparecem duas vezes na L57, sempre com um `dataFim`
+    vazio e um preenchido. Com `dataFim` na chave, zero repeticao. Quem decide o que fazer com isso e
+    a carga, e a decisao esta na migracao 034: as duas linhas ficam.
+    """
+    _validar_csv(df, COLUNAS_ORGAOS_DEPUTADOS_ESPERADAS, "composicao dos orgaos", minimo_linhas)
+    for campo in ("uriOrgao", "nomeOrgao", "uriDeputado", "cargo", "dataInicio"):
+        if df[campo].is_null().any() or (df[campo].str.strip_chars() == "").any():
+            raise ValueError(f"participacao em orgao sem {campo}")
+    _exigir_sem_repeticao(df, ["uriOrgao", "uriDeputado", "cargo", "dataInicio", "dataFim"],
+                          "composicao dos orgaos")
+
+
+def coletar_orgaos_deputados(conn, cliente: Cliente, legislatura: int, *,
+                             minimo_linhas: int = MINIMO_ORGAOS_DEPUTADOS_PRODUCAO) -> int:
+    """Baixa `orgaosDeputados-L{n}.csv` (a composicao dos orgaos da Camara na legislatura).
+
+    E o recurso que torna a composicao de comissao BARATA: uma requisicao traz as 13343 participacoes
+    da L57, contra uma por deputado se ela saisse de `/deputados/{id}/orgaos`.
+    """
+    exigir_legislatura_medida(legislatura)
+    url = URL_ORGAOS_DEPUTADOS.format(legislatura=legislatura)
+    df = parse_csv(cliente.obter(url, tipo_esperado=TIPO_CSV))
+    validar_orgaos_deputados(df, minimo_linhas=minimo_linhas)
+    return raw.gravar(conn, FONTE, recurso_orgaos_deputados(legislatura), url, df)

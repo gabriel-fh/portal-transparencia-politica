@@ -1200,11 +1200,25 @@ def test_codigo_de_mandato_renumerado_pela_fonte_insere_linha_nova_e_deixa_a_ant
 
 
 def test_toda_funcao_de_carga_escreve_descartados():
-    """Garantia de inventario: `base_votos` so exercita parte das cargas (TSE e detalhe do Senado ficam de fora)."""
+    """Garantia de inventario: `base_votos` so exercita parte das cargas (TSE e detalhe do Senado ficam de fora).
+
+    A conferencia segue UM nivel de indirecao desde a Tarefa 13, que trouxe quatro cargas de
+    composicao delegando o upsert (e o `_registrar_descartados`) a `load._gravar_composicao`. Olhar so
+    o corpo da propria funcao acusaria as quatro, que de fato escrevem a coluna; aceitar qualquer
+    delegacao deixaria passar quem delega a helper que NAO escreve. Entao o texto procurado e o da
+    funcao mais o das helpers privadas do modulo que ela chama, e a promessa continua a mesma.
+    """
     import inspect
     cargas = [n for n in dir(load) if n.startswith("carregar_") and callable(getattr(load, n))]
-    assert len(cargas) >= 11
-    sem = [n for n in cargas if "descartados" not in inspect.getsource(getattr(load, n))]
+    assert len(cargas) >= 23     # 17 antes da Tarefa 13, que acrescentou seis
+    helpers = {n: inspect.getsource(getattr(load, n)) for n in dir(load)
+               if n.startswith("_") and callable(getattr(load, n)) and not n.startswith("__")}
+    sem = []
+    for nome in cargas:
+        fonte = inspect.getsource(getattr(load, nome))
+        alcancado = fonte + "".join(texto for helper, texto in helpers.items() if helper + "(" in fonte)
+        if "descartados" not in alcancado:
+            sem.append(nome)
     assert sem == []
 
 
