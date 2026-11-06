@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { buscar, quantasPessoas } from "@/lib/queries";
+import { LIMITE_DA_BUSCA, buscar, quantasPessoas } from "@/lib/queries";
 import { cargo, numero } from "@/lib/texto";
 import BancoIlegivel from "./banco-ilegivel";
 
@@ -21,11 +21,11 @@ export default async function Busca({
   // tela que um operador ve, num banco recem-criado, tem de dizer o que fazer. Medido em
   // 2026-11-06: sem este ramo a rota devolvia 500 com rastro de pilha, e a instrucao util
   // (`migrate`) nao aparecia em lugar nenhum da tela.
-  let resultados: Awaited<ReturnType<typeof buscar>> = [];
+  let achados: Awaited<ReturnType<typeof buscar>> = { resultados: [], total: 0, cortou: false };
   let total = 0;
   let semBanco: unknown = null;
   try {
-    resultados = termo.length >= 2 ? await buscar(termo) : [];
+    if (termo.length >= 2) achados = await buscar(termo);
     total = await quantasPessoas();
   } catch (erro) {
     // o ERRO inteiro, e nao so a mensagem: o `code` do Postgres e o que distingue banco
@@ -70,15 +70,28 @@ export default async function Busca({
         <p className="nota">Digite ao menos duas letras.</p>
       )}
 
-      {termo.length >= 2 && resultados.length === 0 && (
+      {termo.length >= 2 && achados.resultados.length === 0 && (
         <p className="nota">
           Nenhuma pessoa com esse nome. Isso não quer dizer que ela não exista: quer dizer que não
           está no que o portal coletou até agora, e o rodapé diz de quando é cada fonte.
         </p>
       )}
 
+      {/* O CORTE E DITO. Sem esta linha, a lista de 50 em ordem alfabetica ensina o leitor a
+          concluir que o portal nao tem uma pessoa que ele tem, e a frase de zero resultado logo
+          acima ensina exatamente essa leitura. Medido: "SILVA" casa 509 pessoas no banco de
+          medicao, e a tela mostrava 50 comecando em "Abilio Santana", sem uma palavra. */}
+      {achados.cortou && (
+        <p className="aviso" data-testid="busca-cortada">
+          {numero(achados.total, "pessoa casa", "pessoas casam")} esta busca, e esta página mostra
+          as {LIMITE_DA_BUSCA} primeiras em ordem alfabética. As outras{" "}
+          {achados.total - LIMITE_DA_BUSCA} não estão aqui, e isso não quer dizer que o portal não
+          as tenha: escreva mais do nome para estreitar a busca.
+        </p>
+      )}
+
       <ul className="lista">
-        {resultados.map((r) => (
+        {achados.resultados.map((r) => (
           <li key={r.id} data-testid="resultado">
             <Link href={`/politico/${r.id}`}>{r.nome_urna ?? r.nome_civil}</Link>
             {r.nome_urna && r.nome_urna !== r.nome_civil && (
@@ -86,7 +99,7 @@ export default async function Busca({
             )}
             <div className="nota">
               {r.cargos
-                ? r.cargos.split(", ").map((c) => cargo(c)).join(", ")
+                ? r.cargos.split(", ").map((c) => cargo(c, r.sexo)).join(", ")
                 : "sem mandato carregado"}
               {r.ufs ? ` (${r.ufs})` : ""}
             </div>

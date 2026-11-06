@@ -31,6 +31,9 @@ export type Resultado = {
   id: number;
   nome_civil: string;
   nome_urna: string | null;
+  // `sexo` vem da fonte e existe para o rotulo do cargo concordar com o do perfil: a busca dizia
+  // "Deputado federal" na linha de quem o perfil chama de "Deputada federal" (achado 15).
+  sexo: string | null;
   cargos: string | null;
   ufs: string | null;
 };
@@ -108,22 +111,44 @@ const DIA = (coluna: string) => `to_char(${coluna}, 'DD/MM/YYYY')`;
 // Busca
 // ---------------------------------------------------------------------------------------------
 
-export async function buscar(termo: string, limite = 50): Promise<Resultado[]> {
+export const LIMITE_DA_BUSCA = 50;
+
+const CASA_O_TERMO = `
+      where p.fundida_em is null
+        and (p.nome_civil ilike $1 or p.nome_urna ilike $1
+             or exists (select 1 from pessoa_alias a where a.pessoa_id = p.id and a.alias ilike $1))`;
+
+/** Os resultados da busca, e QUANTOS ficaram de fora.
+ *
+ *  A lista cortada em 50 sem dizer nada ensinava o leitor a ler o corte como ausencia do portal,
+ *  e a propria tela reforcava a licao ("nao esta no que o portal coletou ate agora"). Medido no
+ *  banco de medicao: `SILVA` casa 509 pessoas e a tela mostrava 50, em ordem alfabetica, sem uma
+ *  palavra. Para qualquer termo com mais de 50 casamentos a licao passava a ser falsa.
+ *
+ *  Pede `limite + 1` para saber que ha mais sem pagar um `count` em toda busca, e so conta o total
+ *  quando ha mais, que e quando o numero vai para a tela. */
+export async function buscar(
+  termo: string,
+  limite = LIMITE_DA_BUSCA,
+): Promise<{ resultados: Resultado[]; total: number; cortou: boolean }> {
   // `fundida_em is null` aqui e o que impede o resultado duplicado: a linha absorvida continua
   // existindo, com nome e alias proprios, e sem o filtro ela aparece como uma segunda pessoa.
   // O alias entra na busca porque e por ele que se acha quem a fonte grafa de outro jeito.
-  return consultar<Resultado>(
-    `select p.id, p.nome_civil, p.nome_urna,
+  const linhas = await consultar<Resultado>(
+    `select p.id, p.nome_civil, p.nome_urna, p.sexo,
             (select string_agg(distinct m.cargo, ', ' order by m.cargo) from mandato m where m.pessoa_id = p.id) as cargos,
             (select string_agg(distinct m.uf, ', ' order by m.uf) from mandato m where m.pessoa_id = p.id and m.uf is not null) as ufs
-       from pessoa p
-      where p.fundida_em is null
-        and (p.nome_civil ilike $1 or p.nome_urna ilike $1
-             or exists (select 1 from pessoa_alias a where a.pessoa_id = p.id and a.alias ilike $1))
+       from pessoa p` + CASA_O_TERMO + `
       order by coalesce(p.nome_urna, p.nome_civil)
       limit $2`,
-    [`%${termo}%`, limite],
+    [`%${termo}%`, limite + 1],
   );
+  if (linhas.length <= limite) {
+    return { resultados: linhas, total: linhas.length, cortou: false };
+  }
+  const contagem = await consultarUm<{ n: string }>(
+    `select count(*)::text as n from pessoa p` + CASA_O_TERMO, [`%${termo}%`]);
+  return { resultados: linhas.slice(0, limite), total: Number(contagem?.n ?? limite), cortou: true };
 }
 
 export async function quantasPessoas(): Promise<number> {

@@ -78,7 +78,20 @@ insert into pessoa (id, nome_civil, nome_urna, nascimento, uf_nascimento, munici
  --    menos de 10 presencas, e o pior caso 2 presencas em 98 sessoes.
  (7, 'FLORISBELA TEIXEIRA DO AMARAL', 'FLORISBELA AMARAL', null, null, null, 'F', 1, null);
 
-select setval('pessoa_id_seq', 7, true);
+-- 101 a 155: CINQUENTA E CINCO pessoas sinteticas com o mesmo sobrenome, e elas existem por um
+-- motivo so: a busca corta em 50 e tem de DIZER que cortou. Sem passar do corte, o teste do corte
+-- so poderia existir com um limite de mentira, medido em condicao que a producao nunca vive.
+-- Medido no banco de medicao: `SILVA` casa 509 pessoas nao fundidas e a tela mostrava 50, em
+-- ordem alfabetica, sem uma palavra sobre o corte, logo abaixo de "7945 pessoas no portal".
+insert into pessoa (id, nome_civil, nome_urna, sexo, coleta_id)
+select 100 + n,
+       'PESSOA SINTETICA ' || lpad(n::text, 2, '0') || ' DA SILVA',
+       'SINTETICA ' || lpad(n::text, 2, '0'),
+       case when n % 2 = 0 then 'F' else 'M' end,
+       1
+from generate_series(1, 55) as n;
+
+select setval('pessoa_id_seq', 155, true);
 
 -- Grafia alternativa que a busca encontra. A da pessoa 2 (absorvida) existe de proposito: busca que
 -- nao filtra `fundida_em` devolve a mesma pessoa duas vezes.

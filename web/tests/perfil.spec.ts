@@ -178,6 +178,32 @@ test("a linha absorvida nao vira um segundo resultado na busca", async ({ page }
   await expect(page.getByTestId("resultado")).toHaveCount(1);
 });
 
+// Ruling 123: a busca nunca ensina que ausencia da lista e ausencia do portal. A fixture tem 55
+// pessoas sinteticas com o mesmo sobrenome justamente para passar do corte de 50.
+test("a busca que corta diz quantas ficaram de fora", async ({ page }) => {
+  await page.goto("/?q=SINTETICA");
+  await expect(page.getByTestId("resultado")).toHaveCount(50);
+  const aviso = page.getByTestId("busca-cortada");
+  await expect(aviso).toContainText("55 pessoas casam esta busca");
+  await expect(aviso).toContainText("mostra as 50 primeiras");
+  await expect(aviso).toContainText("não quer dizer que o portal não as tenha");
+});
+
+// E a busca que NAO corta nao pode inventar corte nenhum.
+test("a busca que cabe inteira nao fala em corte", async ({ page }) => {
+  await page.goto("/?q=ANDRADINA");
+  await expect(page.getByTestId("busca-cortada")).toHaveCount(0);
+});
+
+// Achado 15: o rotulo do cargo na busca tem de concordar com o do perfil, e os dois saem da mesma
+// funcao com o mesmo `sexo` da fonte.
+test("o cargo na busca concorda com o cargo no perfil", async ({ page }) => {
+  await page.goto("/?q=ANDRADINA");
+  await expect(page.getByTestId("resultado").first()).toContainText("Deputada federal");
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  await expect(page.getByTestId("presenca")).toContainText("Deputada federal");
+});
+
 // Regra 5, do outro lado: quem abre o id da absorvida tem de chegar a pagina que tem os fatos, e
 // os fatos dos dois sistemas estao numa pagina so.
 test("perfil de fundida reune os dois sistemas, e a absorvida aponta para ela", async ({ page }) => {
