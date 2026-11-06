@@ -73,6 +73,7 @@ export type Frescor = {
   registros: number;
   nucleo_em: string | null;
   nucleo_coletas: number;
+  nucleo_atrasado: boolean;
 };
 
 export type RecursoQuebrado = {
@@ -404,7 +405,13 @@ export async function frescor(): Promise<Frescor[]> {
              and (f.ultima_coleta_ok is null or f.ultimo_erro > f.ultima_coleta_ok)) as caindo,
             f.recursos, f.ok, f.parcial, f.erro, f.registros,
             ${INSTANTE("n.copia_no_nucleo")} as nucleo_em,
-            coalesce(n.coletas_no_nucleo, 0) as nucleo_coletas
+            coalesce(n.coletas_no_nucleo, 0) as nucleo_coletas,
+            -- A COMPARACAO E DE INSTANTE, NO BANCO, e nao de texto na tela. As duas datas sao
+            -- formatadas ate o MINUTO, entao comparar os textos faz uma coleta mais nova que a
+            -- carga por menos de um minuto ler como igual, e o alerta nao acende. A fixture tem
+            -- coletas a um minuto uma da outra, ou seja o cenario nao e hipotetico.
+            (n.copia_no_nucleo is not null and f.ultima_coleta_ok is not null
+             and n.copia_no_nucleo < f.ultima_coleta_ok) as nucleo_atrasado
        from vw_freshness_fonte f
        left join vw_freshness_nucleo n on n.fonte = f.fonte
       order by f.fonte`,

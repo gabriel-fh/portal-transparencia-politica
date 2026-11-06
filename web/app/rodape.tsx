@@ -62,9 +62,10 @@ export default async function Rodape() {
                     {f.nucleo_em
                       ? `o núcleo usa a cópia de ${f.nucleo_em} UTC`
                       : "nenhuma cópia desta fonte chegou ao núcleo"}
-                    {f.nucleo_em && f.atualizado_em && f.nucleo_em !== f.atualizado_em && (
-                      <div className="nota">
-                        a coleta é mais nova que a carga: o que está na tela ainda é a cópia anterior
+                    {f.nucleo_atrasado && (
+                      <div className="nota" data-testid="nucleo-atrasado">
+                        a coleta é mais nova que a carga: o que está na tela ainda é a cópia
+                        anterior desta fonte
                       </div>
                     )}
                   </td>

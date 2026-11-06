@@ -279,5 +279,22 @@ test("rodape separa a fonte que caiu, com a classe, e a copia que o nucleo usa",
   await expect(rodape).toContainText("tse_cdn");
   await expect(rodape).toContainText("FonteIndisponivel");
   await expect(rodape).toContainText("consulta_cand_2018");
-  await expect(rodape).toContainText("o núcleo usa a cópia de 04/11/2026");
+  // COM HORA E MINUTO: so com a data, `max(dt_coleta)` e `min(dt_coleta)` formatam igual (as tres
+  // coletas de tse_cdn da fixture sao do mesmo dia) e o mutante que inverte o sentido da view
+  // passava com o portao verde. A mais nova e 22:30; a mais velha, 22:10.
+  await expect(rodape).toContainText("o núcleo usa a cópia de 04/11/2026 22:30");
+  await expect(rodape).not.toContainText("o núcleo usa a cópia de 04/11/2026 22:10");
+});
+
+// A DIVIDA DA `freshness` PROVADA NA TELA, e nao so na consulta: a fonte que coletou de novo sem
+// a carga rodar tem de dizer que o que esta na tela ainda e a copia anterior. Na fixture,
+// camara_arquivos tem copia valida de 06/11 07:00 e o nucleo usa a de 05/11 09:07.
+test("coleta mais nova que a carga acende o alerta, e so nela", async ({ page }) => {
+  await page.goto("/");
+  const atrasado = page.getByTestId("nucleo-atrasado");
+  await expect(atrasado).toHaveCount(1);
+  await expect(atrasado).toContainText("ainda é a cópia anterior");
+  const rodape = page.getByTestId("freshness");
+  await expect(rodape).toContainText("atualizado em 06/11/2026 07:00");
+  await expect(rodape).toContainText("o núcleo usa a cópia de 05/11/2026 09:07");
 });

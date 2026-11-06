@@ -37,18 +37,27 @@ insert into coleta (id, fonte, recurso, url, dt_coleta, dt_fato, caminho_raw, st
  -- que detectaria candidatura indeferida, e ele nao existe nesta era.
  (12, 'tse_cdn',        'consulta_cand_2026',   'https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_2026.zip',           '2026-11-04 22:30:00+00', '2026-11-04', 'raw/tse_cdn/consulta_cand_2026/dt=2026-11-04', 'ok', 3, 0, 1);
 
+-- COLETA SEM CARGA: copia valida mais nova que tudo o que o nucleo referencia desta fonte. E o
+-- caso que a divida da `freshness` existe para expor: `ultima_coleta_ok` anda, as tabelas de fato
+-- continuam apontando para a coleta anterior, e quem le a tela conclui que o numero e do dia da
+-- coleta. Nenhuma linha de fato aponta para esta: e esse o ponto.
+insert into coleta (id, fonte, recurso, url, dt_coleta, dt_fato, caminho_raw, status, registros, descartados, datas_anuladas) values
+ (14, 'camara_arquivos', 'deputados', 'https://dadosabertos.camara.leg.br/arquivos/deputados/csv/deputados.csv', '2026-11-06 07:00:00+00', '2026-11-06', 'raw/camara_arquivos/deputados/dt=2026-11-06', 'ok', 7, 0, 0);
+
 -- Recurso QUEBRADO AGORA: a linha de erro sem copia valida mais nova da mesma chave. O rodape a
 -- mostra com a classe, que e o que separa fonte fora do ar de defeito nosso (Ruling 115).
 insert into coleta (id, fonte, recurso, url, dt_coleta, dt_fato, caminho_raw, status, registros, erro_classe, erro_msg) values
  (13, 'tse_cdn', 'consulta_cand_2018', 'https://cdn.tse.jus.br/estatistica/sead/odsele/consulta_cand/consulta_cand_2018.zip', '2026-11-06 01:15:00+00', null, null, 'erro', null,
   'FonteIndisponivel', 'fonte fora do ar: HTTP 503 em cdn.tse.jus.br apos 3 tentativas');
 
-select setval('coleta_id_seq', 13, true);
+select setval('coleta_id_seq', 14, true);
 
 -- Resumo por fonte. `tse_cdn` esta CAINDO AGORA (ultimo erro depois da ultima copia valida), e o
 -- erro nao e limpo por sucesso posterior, de proposito (migracao 026).
 insert into freshness (fonte, ultima_coleta_ok, ultimo_erro, ultimo_erro_msg) values
- ('camara_arquivos', '2026-11-05 09:07:00+00', null, null),
+ -- camara_arquivos coletou de novo em 06/11 07:00 e a carga nao rodou: o nucleo ainda usa a copia
+ -- de 05/11 09:07, e o rodape tem de dizer isso em vez de deixar o leitor supor
+ ('camara_arquivos', '2026-11-06 07:00:00+00', null, null),
  ('senado_api',      '2026-11-05 08:30:00+00', null, null),
  ('tse_cdn',         '2026-11-04 22:30:00+00', '2026-11-06 01:15:00+00', 'fonte fora do ar: HTTP 503 em cdn.tse.jus.br apos 3 tentativas');
 
