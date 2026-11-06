@@ -169,11 +169,16 @@ export default async function Perfil({
       {/* ---------------------------------------------------------------------------------- */}
       <h2>Presença</h2>
       <section data-testid="presenca">
-        <p className="nota">
-          A fonte lista só quem esteve presente: não existe registro de ausência, e por isso esta
-          página não publica taxa de presença. As partes aparecem inteiras, para serem lidas nas
-          duas direções.
-        </p>
+        {/* a nota explica o que a secao mostra, entao ela so existe quando ha o que mostrar: em
+            perfil sem mandato nenhum (1.347 pessoas nao fundidas do banco de medicao tem fato e
+            nenhum mandato) ela afirmava sobre uma secao vazia */}
+        {cargos.length > 0 && (
+          <p className="nota">
+            A fonte lista só quem esteve presente: não existe registro de ausência, e por isso esta
+            página não publica taxa de presença. As partes aparecem inteiras, para serem lidas nas
+            duas direções.
+          </p>
+        )}
 
         {cargos.length === 0 && (
           <p>Sem mandato carregado: não há cargo para o qual consultar presença.</p>
@@ -303,11 +308,14 @@ export default async function Perfil({
             . Mostrando {primeiro} a {ultimo}, do mais recente para o mais antigo, com o que a fonte
             publica sem dia no fim.
           </p>
-          <p className="nota">
-            Voto e orientação da bancada aparecem lado a lado, sem rótulo de fidelidade: abstenção e
-            votação presidida não contam como voto contra, e essa comparação é do leitor, não do
-            portal.
-          </p>
+          {/* mesma regra: a nota fala de voto, entao so sai quando ha voto nesta pagina */}
+          {(contagem.porTipo.voto ?? 0) > 0 && (
+            <p className="nota">
+              Voto e orientação da bancada aparecem lado a lado, sem rótulo de fidelidade:
+              abstenção e votação presidida não contam como voto contra, e essa comparação é do
+              leitor, não do portal.
+            </p>
+          )}
           <ul className="lista" data-testid="linha-do-tempo">
             {fatos.map((f, i) => (
               <ItemDoFato key={`${f.tipo}-${i}`} f={f} sexo={p.sexo} />

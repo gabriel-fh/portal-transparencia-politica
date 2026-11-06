@@ -3,9 +3,12 @@ import { consultar, consultarUm } from "./db";
 // Todas as consultas do portal. Tres regras valem para o arquivo inteiro:
 //
 // 1. TODA consulta por `pessoa_id` filtra `fundida_em`. Pessoa absorvida continua no banco, de
-//    proposito (a fusao e nao destrutiva), e qualquer leitura de `filiacao`, `pessoa_alias`,
-//    `mandato` ou `candidatura` que esqueca o filtro mostra a mesma pessoa duas vezes, ou mostra
-//    fato numa pagina e nao na outra. Ha 25 pessoas fundidas no banco de medicao.
+//    proposito (a fusao e nao destrutiva), e leitura por `pessoa_id` que esqueca o filtro mostra a
+//    mesma pessoa duas vezes, ou mostra fato numa pagina e nao na outra. Ha 25 pessoas fundidas no
+//    banco de medicao. As tabelas que ESTE arquivo le por pessoa sao `pessoa`, `pessoa_alias`,
+//    `pessoa_identificador`, `mandato`, `candidatura`, `voto`, `presenca`, `proposicao_autoria` e
+//    `identidade_decisao`; `filiacao` NAO esta aqui, porque o portal ainda nao mostra historico de
+//    filiacao partidaria em lugar nenhum, e listar a tabela criaria a crenca de que mostra.
 // 2. TODO fato traz a `coleta.url` que o prova. Fato sem link para a fonte nao vai para a tela.
 // 3. Data vira texto no BANCO, com `at time zone 'UTC'`, e nao em JavaScript: `timestamptz` que
 //    passe por `new Date()` carrega o fuso de quem renderiza, e a camada de coleta ja pagou esse

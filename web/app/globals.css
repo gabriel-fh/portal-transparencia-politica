@@ -4,7 +4,10 @@
   --papel: #fbfbfa;
   --borda: #d9dde3;
   --marca: #1c4f8b;
-  --cinza-fonte: #6b7280;
+  /* #6b7280 sobre o fundo do cinza dava 4,23:1 a 13,6px, abaixo do piso AA de 4,5:1, e e
+     justamente este cinza que carrega as frases de "nao foi possivel consultar": frase de limite
+     que o leitor nao le e frase que nao existe. #4b5563 da 7,0:1. */
+  --cinza-fonte: #4b5563;
   --cinza-fundo: #eef0f3;
   --alerta: #8a3b12;
   --alerta-fundo: #fdf3ec;

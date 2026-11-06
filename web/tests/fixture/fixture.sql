@@ -152,9 +152,18 @@ insert into candidatura (id, pessoa_id, ano, turno, cargo, uf, municipio, partid
  (7, 6, 2026, 1, 'SENADOR',          'PE', null, 'PSD', null, '200000900007', null,   'ELEITO',       12, '\x5202020202020202020202020202020202020202020202020202020202020202'::bytea, 'PE', '1978-06-22', 'ELISA M. QUEIROGA'),
  -- candidatura SEM data de nascimento: 488 assim no portal_med11. Sem data a identidade nao a
  -- indexa, entao ela nunca casa automaticamente, e a pagina diz isso onde importa.
- (8, 7, 2022, 1, 'DEPUTADO FEDERAL', 'GO', null, 'MDB', null, '090000900008', 'APTO', 'SUPLENTE', 10, null, 'GO', null, 'FLORISBELA TEIXEIRA DO AMARAL');
+ (8, 7, 2022, 1, 'DEPUTADO FEDERAL', 'GO', null, 'MDB', null, '090000900008', 'APTO', 'SUPLENTE', 10, null, 'GO', null, 'FLORISBELA TEIXEIRA DO AMARAL'),
 
-select setval('candidatura_id_seq', 8, true);
+ -- 9: candidatura ligada por decisao ATIVA a pessoa 2, que JA FOI FUNDIDA na 1, e com o mesmo
+ --    cpf_hash da 1. E o estado que o achado 8 descreve: `identidade` monta o mapa de pessoa a
+ --    partir de pessoa_identificador sem filtrar `fundida_em`, e as 25 absorvidas do banco de
+ --    medicao RETEM um identificador `tse`, entao uma decisao apontando para absorvida e
+ --    permitida pelo schema e produzivel pelo codigo que ja existe. Sem o filtro na consulta, a
+ --    pagina da pessoa 1 diria que ha "outro registro com o mesmo CPF que nao esta unificado a
+ --    este", que e o contrario do que aconteceu com ele.
+ (9, null, 2010, 1, 'DEPUTADO ESTADUAL', 'MS', null, 'PMDB', null, '120000900009', 'DEFERIDO', 'NAO ELEITO', 10, 'Q01010101010101010101010101010101010101010101010101010101010101'::bytea, 'MS', '1971-04-12', 'ANDRADINA F DE SOUSA LIMA');
+
+select setval('candidatura_id_seq', 9, true);
 
 -- ---------------------------------------------------------------------------------------------
 -- IDENTIDADE: identificadores e decisoes.
@@ -184,9 +193,12 @@ insert into identidade_decisao (id, sistema, id_externo, candidatura_id, pessoa_
  (5, 'camara', '220001', 5, 1, 'nome_nascimento', 'perdida',  0.950, 0.9600, null, null, 10, 1, '2026-08-11 08:00:00+00', '2026-10-28 03:15:00+00'),
  (6, 'camara', '220005', 6, 5, 'nome_nascimento', 'ativa',    0.950, 0.9500, null, null, 10, 1, '2026-10-01 10:10:00+00', '2026-10-01 10:10:00+00'),
  (7, 'senado', '5902',   7, 6, 'humano',          'ativa',    1.000, null, 'revisor.teste', '2026-10-02 14:00:00+00', 12, 9, '2026-10-02 14:00:00+00', '2026-10-02 14:00:00+00'),
- (8, 'camara', '220007', 8, 7, 'nome_nascimento', 'ativa',    0.950, 0.9400, null, null, 10, 1, '2026-10-01 10:15:00+00', '2026-10-01 10:15:00+00');
+ (8, 'camara', '220007', 8, 7, 'nome_nascimento', 'ativa',    0.950, 0.9400, null, null, 10, 1, '2026-10-01 10:15:00+00', '2026-10-01 10:15:00+00'),
 
-select setval('identidade_decisao_id_seq', 8, true);
+ -- a decisao do caso acima: ativa, apontando para a linha JA ABSORVIDA
+ (9, 'senado', '5901',   9, 2, 'nome_nascimento', 'ativa',    0.950, 0.9300, null, null, 10, 9, '2026-11-05 01:00:00+00', '2026-11-05 01:00:00+00');
+
+select setval('identidade_decisao_id_seq', 9, true);
 
 insert into fila_identidade (id, sistema, id_externo, candidatura_id, score, motivo, estado, coleta_id) values
  (1, 'camara', '220001', 5, 0.9600, 'data de nascimento deixou de confirmar na recarga de 2026-10-28', 'pendente', 10);

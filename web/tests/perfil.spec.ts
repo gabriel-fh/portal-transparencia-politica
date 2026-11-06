@@ -236,6 +236,29 @@ test("par que nao se unifica avisa o revisor, com a razao", async ({ page }) => 
   await expect(aviso).toContainText("decisão humana");
 });
 
+// O OUTRO LADO DO MESMO AVISO (achado 8): quem JA foi unificado nao pode aparecer como "outro
+// registro com o mesmo CPF que nao esta unificado a este", que e o contrario do que aconteceu.
+// A fixture tem o caso: decisao ATIVA apontando para a pessoa 2, que ja foi fundida na 1, com o
+// mesmo cpf_hash. O filtro `fundida_em is null` da consulta e o que impede, e ele nao tinha teste.
+test("quem ja foi unificado nao reaparece como par nao unificado", async ({ page }) => {
+  await page.goto(`/politico/${ID_DEPUTADO}`);
+  await expect(page.getByTestId("nao-unificado")).toHaveCount(0);
+  // e a pagina continua sendo a dela, com os fatos: o filtro nao pode ter escondido a pessoa
+  await expect(page.getByRole("heading", { level: 1 })).toContainText(NOME_DEPUTADO);
+  expect(await page.getByTestId("fato").count()).toBeGreaterThanOrEqual(20);
+});
+
+// Achado 9: a protecao que `lib/db.ts` AFIRMA em comentario ("o portal so le, e quem garante e o
+// banco") nao tinha teste nenhum, e tirar `default_transaction_read_only=on` do pool deixava o
+// portao verde. A rota de prontidao publica o que o PROPRIO pool do portal ve.
+test("a conexao do portal e somente leitura, e quem diz e o banco", async ({ request }) => {
+  const resposta = await request.get("/pronto/banco");
+  expect(resposta.status()).toBe(200);
+  const corpo = await resposta.json();
+  expect(corpo.somente_leitura).toBe("on");
+  expect(Number(corpo.pessoas)).toBeGreaterThan(0);
+});
+
 // Regra 6: semaforo cinza onde a FONTE suprimiu. Nao e erro nosso e nao pode parecer erro nosso.
 test("campo suprimido pela fonte aparece cinza, e nao como ausencia da pessoa", async ({ page }) => {
   await page.goto(`/politico/${ID_VEREADOR}`);
