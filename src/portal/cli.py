@@ -233,8 +233,42 @@ def _imprimir_resumo_de_coleta(resumo: backfill.Resumo) -> int:
     return 1 if resumo.erros_que_nao_sao_da_fonte else 0
 
 
+# As cinco portas de `collect`, na ordem em que o laco as testa. Nomes de atributo do `argparse`.
+PORTAS_DE_COLETA = ("dependentes", "senado_votacoes", "senado_legislatura", "legislatura", "ano")
+
+
+def _portas_pedidas(args) -> list[str]:
+    """As portas que o operador pediu, com o nome da bandeira, na ordem da precedencia."""
+    return [f"--{nome.replace('_', '-')}" for nome in PORTAS_DE_COLETA if getattr(args, nome)]
+
+
 def comando_collect(conn, args) -> int:
-    """Coleta a base (padrao), os anuais da Camara de anos dados, ou os dependentes da carga."""
+    """Coleta a base (padrao), os anuais da Camara de anos dados, ou os dependentes da carga.
+
+    UMA porta por rodada, e duas portas juntas sao RECUSADAS com codigo 2. O laco abaixo e uma cadeia
+    de `elif` com precedencia, entao pedir duas fazia a segunda ser ignorada EM SILENCIO: o operador
+    pedia duas coisas, recebia uma, nada reclamava e a saida era 0. E a familia que custou cinco
+    defeitos a esta tarefa (mensagem que nao destrava, numero que ninguem le, porta que nao existe),
+    e ela entraria na `main` por um `elif`.
+
+    A recusa e EXPLICITA aqui, e nao um `add_mutually_exclusive_group` do `argparse`, por duas razoes
+    medidas: o grupo diz "not allowed with argument" e NAO tem como dizer qual e a ordem certa, que e
+    a metade util da mensagem; e ele recusa com `SystemExit(2)` de dentro do parser, o que quebraria a
+    promessa de `main` de nunca levantar `SystemExit` para quem embute o cli.
+
+    O conserto e RECUSAR, nao executar as duas: o defeito e o silencio, nao a limitacao.
+    """
+    pedidas = _portas_pedidas(args)
+    if len(pedidas) > 1:
+        print(f"uso errado: {', '.join(pedidas)} pedidas na mesma rodada, e `collect` abre UMA porta "
+              f"por vez. Nenhuma coleta foi feita.")
+        print("A ordem que funciona, porque cada passo depende do anterior estar no banco:")
+        print("  1. `portal collect` (a base: cadastro das casas, legislaturas, blocos) e `portal load`")
+        print("  2. `portal collect --legislatura N`, `--senado-legislatura N`, `--senado-votacoes "
+              "INICIO FIM` ou `--ano N`, uma por vez, e `portal load` depois de cada")
+        print("  3. `portal collect --dependentes` e `portal load`, POR ULTIMO: os recursos por "
+              "parlamentar do Senado tem o codigo no nome, e o codigo so existe depois da carga")
+        return 2
     with backfill.Clientes() as clientes:
         if args.dependentes:
             # ciclo coletar -> carregar -> COLETAR: os nomes destes recursos saem do banco
@@ -335,9 +369,38 @@ def _resolver_identidade(conn, args) -> int:
     return codigo
 
 
+DECISOES_ATIVAS = "select count(*) from identidade_decisao where estado = 'ativa'"
+
+
+def _explicar_fusao_zero(conn) -> None:
+    """Diz o que o zero da fusao SIGNIFICA, e e o ultimo lugar onde ele aparecia sem contexto.
+
+    Este zero custou dez tarefas a este projeto: a fusao da base real devolvia 0, foi lido como
+    "nao ha o que fundir" e registrado como "a Tarefa 8b nao resolve o problema", e era AUSENCIA DE
+    ENTRADA, nao ausencia de caso. A entrada da fusao e `identidade_decisao` no estado `ativa`, e
+    quem a produz e a resolucao.
+
+    As duas naturezas do zero sao distinguiveis com UMA consulta, e por isso nao ha razao para
+    imprimir o numero sem ela: sem decisao ativa o zero e de entrada, com decisao ativa ele e de
+    caso. Imprimir so o numero deixa a leitura por conta de quem le, e ja sabemos qual leitura sai.
+    """
+    ativas = conn.execute(DECISOES_ATIVAS).fetchone()[0]
+    if ativas == 0:
+        print("ESTE ZERO E AUSENCIA DE ENTRADA, NAO AUSENCIA DE CASO: ha 0 decisao(oes) de "
+              "identidade no estado `ativa` no banco, e e delas que a fusao sai.")
+        print("  Quem produz a entrada e a resolucao: rode `portal identity --ano N` com o ano do "
+              "TSE (ou `portal identity --ano N --fusao`, que faz as duas na ordem) e so entao "
+              "espere numero diferente de zero aqui.")
+    else:
+        print(f"este zero e de CASO, e nao de entrada: ha {ativas} decisao(oes) `ativa`(s) no banco "
+              f"e nenhum `cpf_hash` provado por DUAS pessoas distintas, que e o que a fusao exige.")
+
+
 def _fundir(conn) -> int:
     resumo = backfill.rodar_fusao(conn)
     print(f"fusao: {resumo.fundidas} pessoa(s) fundida(s), {resumo.recusadas} recusa(s)")
+    if resumo.fundidas == 0 and resumo.recusadas == 0:
+        _explicar_fusao_zero(conn)
     for tabela, movidos in sorted(resumo.movidos.items()):
         if movidos:
             print(f"  {movidos:>7} linhas movidas  {tabela}")

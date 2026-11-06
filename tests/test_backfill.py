@@ -2004,6 +2004,86 @@ def test_cli_identity_fusao_sozinha_nao_resolve_e_sai_zero(banco, monkeypatch):
     assert cli.main(["identity", "--fusao"], conexao=lambda: banco) == 0
 
 
+def test_cli_collect_recusa_duas_portas_na_mesma_rodada(banco, tmp_raw, monkeypatch, capsys):
+    """Adjudicacao 1: a cadeia de `elif` ignorava a segunda porta EM SILENCIO.
+
+    O operador pedia duas coisas, recebia uma, nada reclamava e a saida era 0. E a familia que custou
+    cinco defeitos a esta tarefa, e entraria na `main` por um `elif`. O conserto e RECUSAR, nao
+    executar as duas: o defeito e o silencio, nao a limitacao.
+    """
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    pedidos = []
+    monkeypatch.setattr(backfill, "unidades_de_legislatura",
+                        lambda ns: pedidos.append(("legislatura", sorted(ns))) or [])
+    monkeypatch.setattr(backfill, "unidades_anuais_da_camara",
+                        lambda ano: pedidos.append(("ano", ano)) or [])
+    assert cli.main(["collect", "--legislatura", "55", "--ano", "2019"],
+                    conexao=lambda: banco) == 2
+    saida = capsys.readouterr().out
+    assert "--legislatura, --ano pedidas na mesma rodada" in saida
+    assert "Nenhuma coleta foi feita." in saida
+    assert "A ordem que funciona" in saida
+    # e nada foi pedido a registro nenhum, nem a porta de maior precedencia
+    assert pedidos == []
+    assert banco.execute("select count(*) from coleta").fetchone() == (0,)
+
+
+def test_cli_collect_com_uma_porta_so_e_com_a_bandeira_repetida_continua_passando(
+        banco, tmp_raw, monkeypatch):
+    """A recusa e de portas DIFERENTES: a mesma bandeira repetida e uso legitimo."""
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    pedidos = []
+    monkeypatch.setattr(backfill, "unidades_anuais_da_camara",
+                        lambda ano: pedidos.append(ano) or [])
+    assert cli.main(["collect", "--ano", "2019", "--ano", "2021"], conexao=lambda: banco) == 0
+    assert pedidos == [2019, 2021]
+
+
+def test_cli_identity_fusao_zero_diz_que_e_ausencia_de_entrada(banco, monkeypatch, capsys):
+    """Adjudicacao 2: o ultimo lugar onde AQUELE zero aparecia sem contexto.
+
+    A fusao da base real devolveu 0, foi lido como "nao ha o que fundir" e registrado como "a Tarefa
+    8b nao resolve o problema do revisor". Era ausencia de ENTRADA: a fusao consome
+    `identidade_decisao` no estado `ativa`, e quem a produz e a resolucao.
+    """
+    from portal import cli
+    monkeypatch.setattr(backfill, "rodar_fusao",
+                        lambda conn: backfill.fusao.Resumo(fundidas=0, recusadas=0))
+    assert cli.main(["identity", "--fusao"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "fusao: 0 pessoa(s) fundida(s)" in saida
+    assert "AUSENCIA DE ENTRADA, NAO AUSENCIA DE CASO" in saida
+    assert "identity --ano N" in saida
+
+
+def test_cli_identity_fusao_zero_com_decisao_ativa_diz_que_e_de_caso(banco, monkeypatch, capsys):
+    """A outra natureza do mesmo zero, e e a consulta que as distingue que torna a frase honesta."""
+    from portal import cli
+    coleta = db.registrar_coleta(banco, tse.FONTE, "consulta_cand_2026", "u", "raw/x", "ok", 1, None)
+    pessoa = banco.execute(
+        "insert into pessoa (nome_civil, coleta_id) values ('ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    candidatura = banco.execute(
+        "insert into candidatura (ano, turno, cargo, sq_candidato, nome_civil, coleta_id) "
+        "values (2026, 1, 'DEPUTADO FEDERAL', '9001', 'ANA DE TESTE', %s) returning id",
+        (coleta,)).fetchone()[0]
+    banco.execute(
+        "insert into identidade_decisao (sistema, id_externo, candidatura_id, pessoa_id, metodo, "
+        "estado, confianca, score, coleta_id, coleta_registro_id) "
+        "values ('camara', '1', %s, %s, 'nome_nascimento', 'ativa', 1.0, 1.0, %s, %s)",
+        (candidatura, pessoa, coleta, coleta))
+    monkeypatch.setattr(backfill, "rodar_fusao",
+                        lambda conn: backfill.fusao.Resumo(fundidas=0, recusadas=0))
+    assert cli.main(["identity", "--fusao"], conexao=lambda: banco) == 0
+    saida = capsys.readouterr().out
+    assert "este zero e de CASO, e nao de entrada: ha 1 decisao(oes) `ativa`(s)" in saida
+    assert "AUSENCIA DE ENTRADA" not in saida
+
+
 def test_cli_identity_sem_nada_pedido_recusa_com_codigo_dois(banco, capsys):
     from portal import cli
     assert cli.main(["identity"], conexao=lambda: banco) == 2
