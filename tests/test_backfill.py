@@ -1022,6 +1022,40 @@ def test_a_lacuna_nomeia_a_legislatura_mesmo_com_um_mandato_curto_dela_carregado
         backfill.carregar_tudo(banco)
 
 
+def test_coletar_a_legislatura_e_carregar_na_mesma_rodada_destrava_o_ano(banco, tmp_raw):
+    """Achado 4 (B3): a POSICAO da conferencia de legislatura e propriedade, e nada a defendia.
+
+    E o defeito que a rodada 1 achou rodando o fluxo do operador: conferindo ANTES do laco, a carga
+    recusava por falta da legislatura 55 e nunca chegava a carregar os mandatos da legislatura 55
+    que o operador acabara de coletar, entao seguir a instrucao da mensagem nao destravava nada. O
+    conserto foi mover a checagem para DENTRO do laco, onde os passos de mandato ja rodaram, e
+    recolocar a pre-computacao antes do laco sobrevivia a suite inteira com 718 passed.
+
+    Aqui as duas coletas entram na MESMA rodada de `carregar_tudo`, que e exatamente o que a
+    instrucao manda fazer: `portal collect --legislatura 55` e `portal load`.
+    """
+    _legislaturas_no_disco(banco, JANELAS_REAIS)
+    raw.gravar(banco, camara.FONTE, camara.RECURSO, "u", pl.DataFrame({
+        "uri": ["https://dadosabertos.camara.leg.br/api/v2/deputados/1"],
+        "nome": ["ANA"], "nomeCivil": ["ANA DE TESTE"], "dataNascimento": ["1957-09-29"],
+        "ufNascimento": ["SP"], "municipioNascimento": ["SAO PAULO"], "siglaSexo": ["F"]}))
+    raw.gravar(banco, camara.FONTE_API, camara.recurso_deputados_legislatura(55), "u",
+               pl.DataFrame({"id": ["1"], "siglaUf": ["SP"], "siglaPartido": ["P"],
+                             "idLegislatura": ["55"]}))
+    # `votos_2018` vazio: o que este teste mede e a GUARDA, nao a carga de voto
+    raw.gravar(banco, camara.FONTE, "votos_2018", "u", pl.DataFrame({
+        "idVotacao": [], "deputado_id": [], "voto": [], "deputado_siglaPartido": [],
+        "deputado_siglaUf": [], "dataHoraVoto": []}, schema={
+        "idVotacao": pl.String, "deputado_id": pl.String, "voto": pl.String,
+        "deputado_siglaPartido": pl.String, "deputado_siglaUf": pl.String,
+        "dataHoraVoto": pl.String}))
+    # a instrucao do operador, numa rodada so, SEM --continuar: tem de passar
+    resumo = backfill.carregar_tudo(banco)
+    assert resumo.linhas["carregar_camara_mandatos"] == 1
+    assert "carregar_votos" in resumo.linhas          # chegou ao passo, em vez de recusar antes
+    assert backfill.lacunas_de_mandato(banco, [2018]) == {}
+
+
 def test_unidades_de_legislatura_pedem_o_recurso_que_a_carga_consome(banco):
     etapas = backfill.unidades_de_legislatura([55, 54])
     assert [e.nome for e in etapas] == ["camara_legislatura_54", "camara_legislatura_55"]
@@ -1275,3 +1309,162 @@ def test_cli_load_nao_abre_cliente_http(banco, tmp_raw, bloquear_rede):
     with pytest.raises(RuntimeError, match="rede bloqueada"):
         socket.socket()
     assert cli.main(["load"], conexao=lambda: banco) == 0
+
+
+# ------------------------------------------------------------------------------------------------
+# Achado 6: as sete superficies do `cli` que nenhum teste chamava
+#
+# A suite chamava `cli.main` em 7 testes e nao tocava `migrate`, `identity --fusao`,
+# `identity --reparar`, `identity --diagnostico`, `collect` (o caminho padrao), `collect --ano` nem
+# `collect --legislatura`. Os quatro primeiros nem precisam de rede. E assim que um `return` no
+# lugar errado sobrevive a uma suite de 718: ninguem chama o comando.
+# ------------------------------------------------------------------------------------------------
+class ProvedorFalso(ClienteFalso):
+    """`ClienteFalso` no lugar de `backfill.Clientes`: o `cli` o usa como gerenciador de contexto.
+
+    Sem isto o `cli` abre `Cliente` de verdade e a unidade falsa sai para a rede.
+    """
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
+
+def test_cli_migrate_aplica_as_pendentes_e_a_segunda_rodada_nao_reaplica(conn, sql_dir, capsys):
+    """`migrate` e o comando sem o qual nenhum outro roda em banco novo, e nao tinha teste.
+
+    A conexao e a do teste (`conexao=lambda: conn`), nunca o banco `portal` real: a fixture desfaz
+    tudo por rollback.
+    """
+    from portal import cli
+    assert cli.main(["migrate", "--sql", str(sql_dir)], conexao=lambda: conn) == 0
+    saida = capsys.readouterr().out
+    assert "001_coleta.sql" in saida and "027_coleta_datas_anuladas.sql" in saida
+    aplicadas = conn.execute("select count(*) from schema_migracao").fetchone()[0]
+    assert aplicadas == len(sorted(sql_dir.glob("*.sql")))
+    # segunda rodada: nenhuma pendente, e nada e reaplicado
+    assert cli.main(["migrate", "--sql", str(sql_dir)], conexao=lambda: conn) == 0
+    assert "0 migracao(oes) aplicada(s)" in capsys.readouterr().out
+    assert conn.execute("select count(*) from schema_migracao").fetchone()[0] == aplicadas
+
+
+def test_cli_identity_ano_com_fusao_resolve_antes_de_fundir(banco, monkeypatch, capsys):
+    """Achado 6: o `return` no ramo `--fusao` fundia SEM resolver e saia 0.
+
+    A fusao consome `identidade_decisao` com estado `ativa`, que e o que a resolucao produz. Medido
+    antes do conserto: `rodar_identidade` chamado 0 vez(es), codigo de saida 0, com a tela dizendo
+    "fusao: 0 pessoa(s) fundida(s)". E o mesmo zero que custou dez tarefas a este projeto, ausencia
+    de ENTRADA parecendo ausencia de caso.
+    """
+    from portal import cli
+    ordem = []
+
+    def resolucao(conn, sistema, ano, **kwargs):
+        ordem.append(f"resolver:{sistema}:{ano}")
+        return identidade.Resumo(aceites=0, fila=0, rejeicoes=0, sem_candidato=0)
+
+    def fusao(conn):
+        ordem.append("fundir")
+        return backfill.fusao.Resumo(fundidas=0, recusadas=0)
+
+    monkeypatch.setattr(backfill, "rodar_identidade", resolucao)
+    monkeypatch.setattr(backfill, "rodar_fusao", fusao)
+    assert cli.main(["identity", "--ano", "2026", "--fusao", "--sistema", "camara"],
+                    conexao=lambda: banco) == 0
+    assert ordem == ["resolver:camara:2026", "fundir"]
+    assert "fusao: 0 pessoa(s) fundida(s)" in capsys.readouterr().out
+
+
+def test_cli_identity_fusao_sozinha_nao_resolve_e_sai_zero(banco, monkeypatch):
+    """`--fusao` sem `--ano` continua sendo so a fusao: quem nao pediu resolucao nao a recebe."""
+    from portal import cli
+
+    def nao_pode(*a, **k):
+        raise AssertionError("rodar_identidade nao devia ser chamado sem --ano")
+
+    monkeypatch.setattr(backfill, "rodar_identidade", nao_pode)
+    assert cli.main(["identity", "--fusao"], conexao=lambda: banco) == 0
+
+
+def test_cli_identity_sem_nada_pedido_recusa_com_codigo_dois(banco, capsys):
+    from portal import cli
+    assert cli.main(["identity"], conexao=lambda: banco) == 2
+    assert "nada a fazer" in capsys.readouterr().out
+
+
+def test_cli_identity_diagnostico_lista_a_linha_e_reprova(banco, capsys):
+    from portal import cli
+    pessoa, candidatura = _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    assert cli.main(["identity", "--diagnostico"], conexao=lambda: banco) == 1
+    saida = capsys.readouterr().out
+    assert f"candidatura {candidatura}" in saida and f"pessoa {pessoa}" in saida
+    # banco limpo: o diagnostico sai 0 e nao inventa linha
+    banco.execute("update candidatura set pessoa_id = null")
+    assert cli.main(["identity", "--diagnostico"], conexao=lambda: banco) == 0
+
+
+def test_cli_identity_reparar_libera_a_ligacao_e_sai_zero(banco, capsys):
+    """`--reparar` sozinho FAZ trabalho, entao sai 0: antes caia no "nada a fazer" com codigo 2."""
+    from portal import cli
+    _, candidatura = _pessoa_com_candidatura_ligada_sem_decisao(banco)
+    assert cli.main(["identity", "--reparar"], conexao=lambda: banco) == 0
+    assert "1 ligacao(oes) sem prova liberada(s)" in capsys.readouterr().out
+    assert banco.execute(
+        "select pessoa_id from candidatura where id = %s", (candidatura,)).fetchone() == (None,)
+
+
+def test_cli_collect_padrao_coleta_a_etapa_base(banco, tmp_raw, monkeypatch):
+    """O caminho PADRAO de `collect` (sem flag) e a etapa base, e nenhum teste o chamava."""
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    monkeypatch.setattr(backfill, "unidades_da_base", lambda: [
+        backfill.Etapa("base", [_unidade_de_teste(camara.FONTE, camara.RECURSO, 0)])])
+    assert cli.main(["collect"], conexao=lambda: banco) == 0
+    assert banco.execute(
+        "select fonte, status from coleta").fetchall() == [(camara.FONTE, "ok")]
+    assert banco.execute(
+        "select era, etapa from backfill_estado").fetchall() == [(backfill.ERA_DA_BASE, "base")]
+
+
+def test_cli_collect_ano_pede_os_anuais_do_ano_e_nomeia_o_ano_sem_arquivo(banco, tmp_raw, monkeypatch, capsys):
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    pedidos = []
+
+    def registro(ano):
+        pedidos.append(ano)
+        if ano == 1998:
+            return []           # a Camara nao publica arquivo anual de 1998
+        return [backfill.Etapa("camara_anual", [
+            _unidade_de_teste(camara.FONTE, f"votos_{ano}", ano)])]
+
+    monkeypatch.setattr(backfill, "unidades_anuais_da_camara", registro)
+    assert cli.main(["collect", "--ano", "2019", "--ano", "1998"], conexao=lambda: banco) == 0
+    assert pedidos == [2019, 1998]
+    assert "anos sem arquivo anual publicado pela Camara: [1998]" in capsys.readouterr().out
+    assert banco.execute("select recurso from coleta").fetchall() == [("votos_2019",)]
+
+
+def test_cli_collect_legislatura_pede_a_listagem_da_legislatura(banco, tmp_raw, monkeypatch):
+    """E o comando que a mensagem de lacuna do Ruling 110 manda rodar, e nao tinha teste."""
+    from portal import cli
+    provedor = ProvedorFalso()
+    monkeypatch.setattr(backfill, "Clientes", lambda **_: provedor)
+    pedidas = []
+
+    def registro(legislaturas):
+        pedidas.append(sorted(legislaturas))
+        return [backfill.Etapa(f"camara_legislatura_{n}", [
+            _unidade_de_teste(camara.FONTE_API, camara.recurso_deputados_legislatura(n), 0)])
+            for n in sorted(legislaturas)]
+
+    monkeypatch.setattr(backfill, "unidades_de_legislatura", registro)
+    assert cli.main(["collect", "--legislatura", "55", "--legislatura", "54"],
+                    conexao=lambda: banco) == 0
+    assert pedidas == [[54, 55]]
+    assert banco.execute("select recurso from coleta order by recurso").fetchall() == [
+        ("deputados_legislatura_54",), ("deputados_legislatura_55",)]

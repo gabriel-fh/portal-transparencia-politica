@@ -482,6 +482,58 @@ def test_formato_novo_de_data_reprova_o_corpo(banco, tmp_raw, zip_amostra):
     assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
 
 
+def test_a_proporcao_acima_do_limite_reprova_o_corpo(banco, tmp_raw, zip_amostra):
+    """Achado 4 (B1): o limite de 1% e PROPRIEDADE, e nenhum teste o fixava.
+
+    O unico teste de troca de formato usa corpo 100% ruim, e com `>=` isso mantem o gatilho verde
+    para qualquer limite entre 1% e 100%: medido, `LIMITE_DE_DATA_RUIM` de 0.01 para 1.0 sobreviveu
+    a suite inteira com 718 passed. O que isso valeria na aritmetica dos anos reais: com 50% de
+    limite, metade do arquivo seria anulada sem nada levantar, e pelo achado 5 ninguem leria o
+    numero.
+
+    Aqui sao 8 datas ruins de 400 nao nulas, 2%, o dobro do limite e muito acima do minimo de 100.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    for i in range(8):
+        datas[i] = "01/01/1850"
+    with pytest.raises(ValueError, match="ruim em 8 de 400 datas nao nulas"):
+        load.carregar_tse_candidatos(
+            banco, _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas))))
+    assert banco.execute("select count(*) from candidatura").fetchone()[0] == 0
+
+
+def test_a_proporcao_abaixo_do_limite_anula_e_grava(banco, tmp_raw, zip_amostra):
+    """O outro lado da fronteira, sem o qual o de cima e satisfeito por limite errado para baixo.
+
+    2 de 400 e 0,5%: linha podre, nao troca de formato. As candidaturas ficam, com a data nula.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = df["DT_NASCIMENTO"].to_list()
+    datas[0], datas[1] = "01/01/1850", "00/00/1900"
+    cid = _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas)))
+    assert load.carregar_tse_candidatos(banco, cid) == df.height
+    assert banco.execute(
+        "select descartados, datas_anuladas from coleta where id = %s", (cid,)).fetchone() == (0, 2)
+
+
+def test_o_denominador_do_gatilho_e_datas_nao_nulas_e_nao_linhas(banco, tmp_raw, zip_amostra):
+    """Achado 4 (B2): trocar o denominador por `df.height` nao derrubava teste nenhum.
+
+    Os dois corpos de teste que existiam tinham data em TODAS as linhas, entao os dois denominadores
+    davam o mesmo numero. O corpo que os separa e o de ano com muita data suprimida pela fonte:
+    120 datas nao nulas em 400 linhas, 2 delas ruins. Sobre as datas nao nulas da 1,67% e reprova;
+    sobre as linhas da 0,5% e nao reprova. A troca enfraquece o gatilho exatamente no ano em que a
+    fonte publica menos data, que e o ano mais antigo.
+    """
+    df = tse.parse_candidatos(zip_amostra)
+    datas = [""] * 280 + ["01/02/1990"] * 118 + ["01/01/1850", "00/00/1900"]
+    assert len(datas) == df.height
+    with pytest.raises(ValueError, match="ruim em 2 de 120 datas nao nulas"):
+        load.carregar_tse_candidatos(
+            banco, _gravar(banco, df.with_columns(DT_NASCIMENTO=pl.Series(datas))))
+
+
 def test_uma_linha_ruim_num_corpo_bom_anula_a_data_e_grava_a_candidatura(banco, tmp_raw, zip_amostra):
     """Ruling 111: a candidatura e o FATO publicado e ela fica; a data e evidencia e ela sai.
 

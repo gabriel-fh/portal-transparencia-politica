@@ -189,38 +189,7 @@ def comando_backfill(conn, args) -> int:
     return max(codigo, comando_load(conn, args))
 
 
-def comando_identity(conn, args) -> int:
-    """Diagnostica, repara, resolve identidade e funde pessoas."""
-    sem_prova = backfill.identidade.ligacoes_sem_decisao_ativa(conn)
-    merito = backfill.identidade.decisoes_sem_ligacao(conn)
-    print(f"diagnostico da invariante: {len(sem_prova)} ligacao(oes) publicada(s) sem decisao ativa, "
-          f"{len(merito)} decisao(oes) ativa(s) sem a ligacao")
-    if args.diagnostico:
-        for cid, pessoa in sem_prova[:50]:
-            print(f"  sem prova   candidatura {cid}, ligada a pessoa {pessoa}")
-        for cid, da_decisao, da_ligacao in merito[:50]:
-            print(f"  merito      candidatura {cid}, decisao da pessoa {da_decisao}, "
-                  f"ligacao em {da_ligacao}")
-        return 1 if (sem_prova or merito) else 0
-    if args.reparar:
-        liberadas = backfill.reparar_identidade(conn)
-        print(f"reparo: {liberadas} ligacao(oes) sem prova liberada(s). A proxima rodada religa as "
-              f"que tiverem evidencia, COM evidencia.")
-    if args.fusao:
-        resumo = backfill.rodar_fusao(conn)
-        print(f"fusao: {resumo.fundidas} pessoa(s) fundida(s), {resumo.recusadas} recusa(s)")
-        for tabela, movidos in sorted(resumo.movidos.items()):
-            if movidos:
-                print(f"  {movidos:>7} linhas movidas  {tabela}")
-        # a recusa NAO e persistida: o numero morre com o processo, entao ele e impresso inteiro
-        for recusa in resumo.recusas:
-            print(f"  RECUSA  {recusa}")
-        print("as recusas acima nao estao no banco: elas so existem nesta saida")
-        return 1 if resumo.recusadas else 0
-    if args.ano is None:
-        print("nada a fazer: passe --ano para resolver identidade, --fusao para fundir, "
-              "ou --diagnostico")
-        return 2
+def _resolver_identidade(conn, args) -> int:
     codigo = 0
     for sistema in args.sistema:
         resumo = backfill.rodar_identidade(conn, sistema, args.ano, reparar=False)
@@ -238,6 +207,69 @@ def comando_identity(conn, args) -> int:
             print("  ATENCAO: escopo nao casado diferente de zero significa que quem chamou e o "
                   "banco discordam (deputado que saiu, id errado)")
             codigo = 1
+    return codigo
+
+
+def _fundir(conn) -> int:
+    resumo = backfill.rodar_fusao(conn)
+    print(f"fusao: {resumo.fundidas} pessoa(s) fundida(s), {resumo.recusadas} recusa(s)")
+    for tabela, movidos in sorted(resumo.movidos.items()):
+        if movidos:
+            print(f"  {movidos:>7} linhas movidas  {tabela}")
+    # a recusa NAO e persistida: o numero morre com o processo, entao ele e impresso inteiro
+    for recusa in resumo.recusas:
+        print(f"  RECUSA  {recusa}")
+    print("as recusas acima nao estao no banco: elas so existem nesta saida")
+    return 1 if resumo.recusadas else 0
+
+
+def comando_identity(conn, args) -> int:
+    """Diagnostica, repara, resolve identidade e funde pessoas, NESTA ordem.
+
+    A ORDEM E LOAD-BEARING, nao arrumacao. A fusao consome `identidade_decisao` com estado `ativa`,
+    e quem produz essa entrada e a resolucao. O codigo tinha um `return` no ramo `--fusao` ANTES do
+    laco da resolucao, entao `identity --ano N --fusao`, que e o comando natural para "resolve e
+    funde", fundia SEM resolver, imprimia "fusao: 0 pessoa(s) fundida(s)" e saia 0. Medido:
+    `rodar_identidade` chamado 0 vez(es), codigo de saida 0.
+
+    Por que isso e grave e nao cosmetico: e o MESMO zero que custou dez tarefas a este projeto. A
+    fusao da base real dava zero por ausencia de ENTRADA, e o zero foi lido como ausencia de caso.
+    Um comando que reproduz esse zero por um `return` no lugar errado, e que nao reclama, leva quem
+    rodar num banco novo a mesma conclusao falsa.
+
+    Escolha entre as duas saidas do despacho: rodar a resolucao antes, e nao recusar a combinacao com
+    codigo 2. Recusar obrigaria o operador a rodar dois comandos para a unica ordem que faz sentido,
+    e nao existe segunda ordem valida: fundir antes de resolver nunca e o que alguem quer. Codigo de
+    saida: o pior dos dois (`max`), porque uma etapa limpa nao apaga a reclamacao da outra.
+
+    `--reparar` sozinho passou a sair 0 em vez de 2: ele FAZ trabalho, e imprimir "nada a fazer" e
+    devolver uso errado depois de liberar ligacoes era falso. Codigo 2 fica para quando nada foi
+    pedido.
+    """
+    sem_prova = backfill.identidade.ligacoes_sem_decisao_ativa(conn)
+    merito = backfill.identidade.decisoes_sem_ligacao(conn)
+    print(f"diagnostico da invariante: {len(sem_prova)} ligacao(oes) publicada(s) sem decisao ativa, "
+          f"{len(merito)} decisao(oes) ativa(s) sem a ligacao")
+    if args.diagnostico:
+        for cid, pessoa in sem_prova[:50]:
+            print(f"  sem prova   candidatura {cid}, ligada a pessoa {pessoa}")
+        for cid, da_decisao, da_ligacao in merito[:50]:
+            print(f"  merito      candidatura {cid}, decisao da pessoa {da_decisao}, "
+                  f"ligacao em {da_ligacao}")
+        return 1 if (sem_prova or merito) else 0
+    if args.ano is None and not args.fusao and not args.reparar:
+        print("nada a fazer: passe --ano para resolver identidade, --fusao para fundir, "
+              "--reparar para liberar ligacao sem prova, ou --diagnostico")
+        return 2
+    codigo = 0
+    if args.reparar:
+        liberadas = backfill.reparar_identidade(conn)
+        print(f"reparo: {liberadas} ligacao(oes) sem prova liberada(s). A proxima rodada religa as "
+              f"que tiverem evidencia, COM evidencia.")
+    if args.ano is not None:
+        codigo = max(codigo, _resolver_identidade(conn, args))
+    if args.fusao:
+        codigo = max(codigo, _fundir(conn))
     return codigo
 
 
