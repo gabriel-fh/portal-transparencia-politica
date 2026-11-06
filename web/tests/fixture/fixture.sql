@@ -161,7 +161,7 @@ insert into candidatura (id, pessoa_id, ano, turno, cargo, uf, municipio, partid
  --    permitida pelo schema e produzivel pelo codigo que ja existe. Sem o filtro na consulta, a
  --    pagina da pessoa 1 diria que ha "outro registro com o mesmo CPF que nao esta unificado a
  --    este", que e o contrario do que aconteceu com ele.
- (9, null, 2010, 1, 'DEPUTADO ESTADUAL', 'MS', null, 'PMDB', null, '120000900009', 'DEFERIDO', 'NAO ELEITO', 10, 'Q01010101010101010101010101010101010101010101010101010101010101'::bytea, 'MS', '1971-04-12', 'ANDRADINA F DE SOUSA LIMA');
+ (9, null, 2010, 1, 'DEPUTADO ESTADUAL', 'MS', null, 'PMDB', null, '120000900009', 'DEFERIDO', 'NAO ELEITO', 10, '\x5101010101010101010101010101010101010101010101010101010101010101'::bytea, 'MS', '1971-04-12', 'ANDRADINA F DE SOUSA LIMA');
 
 select setval('candidatura_id_seq', 9, true);
 
