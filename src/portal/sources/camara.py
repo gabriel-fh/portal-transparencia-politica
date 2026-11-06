@@ -591,11 +591,15 @@ def coletar_temas(conn, cliente: Cliente, ano: int, *, minimo_linhas: int = MINI
 # Medido em 2026-11-06:
 # - `GET /orgaos` e PAGINADO: 17 paginas de 100, 1659 orgaos, ids distintos nos 1659, 21 valores de
 #   `tipoOrgao` e 2 orgaos sem sigla. O apendice da tarefa orcou UMA requisicao para este recurso.
-# - `GET /legislaturas/{id}/lideres` tambem e paginado, e e o recurso MAIS INSTAVEL do projeto: a L56
-#   anunciou 50 paginas em `links[rel=last]` e devolveu 100 itens na primeira; depois disso toda
-#   tentativa nas duas legislaturas respondeu 504 text/plain, inclusive a PRIMEIRA pagina, com 8
-#   tentativas e espera base de 2s. O total nunca foi medido, e o piso diz isso.
+# - `GET /legislaturas/{id}/lideres` tambem e paginado, e e o recurso MAIS INSTAVEL do projeto: por
+#   horas ele respondeu 504 text/plain em toda tentativa nas duas legislaturas, inclusive na PRIMEIRA
+#   pagina, com 8 tentativas e espera base de 2s. Depois, no mesmo dia, respondeu inteiro: 3063
+#   designacoes na legislatura 57 (31 paginas) e 4967 na 56 (50 paginas). As duas leituras sao
+#   verdadeiras, e e por isso que a coleta parcial de recurso paginado nao grava nada: o 504 no meio
+#   da paginacao vira `FonteIndisponivel`, linha de `coleta` com `erro` e aviso no `freshness`.
 #   O item traz `parlamentar` (objeto), `titulo` ('Líder'), `bancada` ({tipo, nome, uri}) e as datas.
+#   `bancada.uri` falta em 692 das 3063 linhas da 57 e em 300 das 4967 da 56 (as bancadas de
+#   lideranca, como 'Governo na CD' e 'Minoria no CN', nao tem recurso proprio na API).
 # - `GET /deputados/{id}/historico` traz `{"dados": [...]}`, uma linha por mudanca de nome, partido ou
 #   exercicio, com `dataHora`, `siglaPartido`, `idLegislatura`, `situacao`, `condicaoEleitoral` e
 #   `descricaoStatus`. NAO e paginado (so `links[rel=self]`). O deputado 204426 tem 6 linhas, 3 delas
@@ -633,11 +637,13 @@ COLUNAS_ORGAOS_DEPUTADOS_ESPERADAS = frozenset({"uriOrgao", "siglaOrgao", "nomeO
 # medida provisoria), entao so cresce; 1000 recusa captura truncada com folga e nao foi calibrado em
 # fixture.
 MINIMO_ORGAOS_PRODUCAO = 1000
-# NAO MEDIDO: o total de lideres de uma legislatura. O que se mediu foi UMA pagina de 100 itens na L56
-# e o `links[rel=last]` dizendo 50 paginas; o resto respondeu 504 em toda tentativa. O piso fica em 50,
-# abaixo de uma pagina, exatamente porque o numero real e desconhecido: subir o piso com base no
-# `rel=last` seria calibrar em algo que nunca chegou. Quem medir o total deve subir este piso.
-MINIMO_LIDERES_PRODUCAO = 50
+# MEDIDO em 2026-11-06, depois de o endpoint voltar: 3063 designacoes na legislatura 57 e 4967 na 56.
+# O piso fica em 1000, DELIBERADAMENTE abaixo da faixa de 40% a 100% que os pisos anuais usam, e a
+# razao e que o menor dos dois numeros vem de uma legislatura EM CURSO: a 57 ainda recebe designacao,
+# e no comeco de uma legislatura a contagem e pequena de verdade. 1000 recusa captura truncada (uma
+# pagina tem 100) e nao recusa legislatura jovem ate ela passar de dez paginas. Quem coletar uma
+# legislatura recem-instalada passa `minimo_linhas` de proposito, como nos arquivos anuais.
+MINIMO_LIDERES_PRODUCAO = 1000
 # 13343 linhas medidas na L57 (unica legislatura medida). 5000 fica bem abaixo e acima de uma captura
 # truncada; legislatura antiga, com menos orgaos, pode cair abaixo dele e ser recusada como corpo
 # implausivel, e nesse dia o piso e que precisa de medicao.
@@ -714,7 +720,9 @@ def coletar_lideres(conn, cliente: Cliente, legislatura: int, *,
 
     Legislatura fora das medidas recusa ANTES da rede (Ruling 135). Uma pagina que caia no meio da
     paginacao sobe como `FonteIndisponivel` e NADA e gravado: copia parcial de recurso paginado nao e
-    copia valida, e foi assim que as duas legislaturas ficaram sem lideranca em 2026-11-06.
+    copia valida. Isso aconteceu de verdade em 2026-11-06, por horas, nas duas legislaturas, e depois
+    o mesmo endpoint entregou as 31 e as 50 paginas: o furo era da fonte e era temporario, e e a linha
+    de `coleta` com `erro` que diz ao operador qual recurso ficou sem copia naquele dia.
     """
     exigir_legislatura_medida(legislatura)
     url = URL_LIDERES.format(legislatura=legislatura)
