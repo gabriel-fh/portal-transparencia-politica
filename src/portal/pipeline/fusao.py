@@ -733,6 +733,16 @@ def fusoes_com_fato_na_absorvida(conn) -> list[tuple[int, int, str, int]]:
       julgamento. Antes deste ramo o conflito era invisivel aqui, e era a forma mais grave de
       invisibilidade do desenho: filiacao partidaria publicada sem data de fim.
 
+      O QUE A PESSOA VIVA MOSTRA ENQUANTO O CONFLITO EXISTE (Ruling 145, medido na Tarefa 13): a
+      linha que FICA na mantida e a dela, e ela pode ser a PERDEDORA da precedencia de
+      `load.PRECEDENCIA_DA_FILIACAO` (data explicita do Senado vence data inferida da Camara). Nos 9
+      conflitos das 25 fusoes da base de medicao a mantida era sempre o lado da Camara, e em 4 deles
+      a pessoa viva fica com `fim` NULO no lugar da data que o Senado publica. Isso e TRANSITORIO de
+      proposito: a fusao move linha, nao reconsulta fonte, e `backfill.carregar_tudo` recarrega todas
+      as coletas a cada rodada (Senado antes da Camara), entao a proxima `portal load` reconverge as
+      9 chaves para a data do Senado. Quem ler o banco logo depois de `identity --fusao` ve o estado
+      invertido, e e esta frase que explica por que.
+
     Devolve (mantida, absorvida, natureza, linhas).
     """
     consulta = " union all ".join(

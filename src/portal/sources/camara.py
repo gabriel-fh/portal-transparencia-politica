@@ -640,9 +640,18 @@ MINIMO_ORGAOS_PRODUCAO = 1000
 # MEDIDO em 2026-11-06, depois de o endpoint voltar: 3063 designacoes na legislatura 57 e 4967 na 56.
 # O piso fica em 1000, DELIBERADAMENTE abaixo da faixa de 40% a 100% que os pisos anuais usam, e a
 # razao e que o menor dos dois numeros vem de uma legislatura EM CURSO: a 57 ainda recebe designacao,
-# e no comeco de uma legislatura a contagem e pequena de verdade. 1000 recusa captura truncada (uma
-# pagina tem 100) e nao recusa legislatura jovem ate ela passar de dez paginas. Quem coletar uma
-# legislatura recem-instalada passa `minimo_linhas` de proposito, como nos arquivos anuais.
+# e no comeco de uma legislatura a contagem e pequena de verdade. Quem coletar uma legislatura
+# recem-instalada passa `minimo_linhas` de proposito, como nos arquivos anuais.
+#
+# O QUE ESTE PISO NAO FAZ: ele NAO recusa captura truncada. A comparacao e `df.height < minimo_linhas`
+# (ver `_validar_csv`), entao 1000 linhas PASSA, e 1000 e 33% das 3063 da L57. Medido: `validar_lideres`
+# aceita 10 das 31 paginas da legislatura 57 como copia valida, e recusa 9 (900 linhas). A unica
+# protecao real contra truncamento e ESTRUTURAL e esta em `_paginar`: a paginacao termina quando a
+# fonte para de declarar `links[rel=next]`, e 504, link para outro servidor ou pagina repetida
+# levantam. Se a fonte parar de emitir `rel=next` antes do fim, o laco termina normal e so a contagem
+# decide, e ai este piso aceita o corpo curto. Isso fica declarado, nao consertado: exigir que a
+# ultima pagina seja a do `links[rel=last]` e o conserto, e ele precisa de medicao do envelope, que a
+# camada bruta nao guarda (ela guarda so `dados`).
 MINIMO_LIDERES_PRODUCAO = 1000
 # 13343 linhas medidas na L57 (unica legislatura medida). 5000 fica bem abaixo e acima de uma captura
 # truncada; legislatura antiga, com menos orgaos, pode cair abaixo dele e ser recusada como corpo
