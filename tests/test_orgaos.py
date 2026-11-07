@@ -777,23 +777,51 @@ def test_coletar_filiacoes_recusa_corpo_vazio(banco, tmp_raw, servidor_falso, mo
 
 # ------------------------------------------------------------------ frescor (Ruling 136)
 
+COLUNAS_QUE_APONTAM_PARA_COLETA = (
+    "select c.table_name, c.column_name from information_schema.columns c "
+    "join information_schema.tables t on t.table_schema = c.table_schema "
+    "and t.table_name = c.table_name "
+    "where c.table_schema = current_schema() and t.table_type = 'BASE TABLE' "
+    "and c.column_name in ('coleta_id', 'nascimento_coleta_id') "
+    "order by c.table_name, c.column_name"
+)
+
+# As tabelas que a view DE FATO le, lidas do `pg_depend` da regra dela. Nao e o texto da definicao
+# (que casaria um nome dentro de um comentario) e nao e copia da uniao: e a dependencia que o
+# Postgres registrou quando a view foi criada.
+TABELAS_QUE_A_VIEW_LE = (
+    "select distinct origem.relname from pg_depend d "
+    "join pg_rewrite r on r.oid = d.objid "
+    "join pg_class v on v.oid = r.ev_class "
+    "join pg_class origem on origem.oid = d.refobjid "
+    "where v.relname = %s and d.classid = 'pg_rewrite'::regclass "
+    "and origem.relkind = 'r' and origem.relname <> %s"
+)
+
+
 def test_as_tabelas_novas_entram_na_vw_freshness_nucleo(banco, base_comissoes):
     """Ruling 136 dizia que tabela nova entra na view AUTOMATICAMENTE. Nao entra, e este teste mede.
 
     A regra "toda tabela que referencia coleta" esta no comentario da view e no gate do portal, mas a
-    uniao e lista escrita a mao: `orgao` e `orgao_membro` precisaram ser acrescentadas na 034. A conta
-    independente aqui sai do CATALOGO, nao de uma copia da uniao, entao a proxima tabela com
-    `coleta_id` que ficar de fora reprova por aqui tambem.
+    uniao e lista escrita a mao: `orgao` e `orgao_membro` precisaram ser acrescentadas na 034.
+
+    A SENTINELA E A COMPARACAO DE CONJUNTOS, e isso e o conserto do Ruling 143. A revisao mostrou que
+    o literal `24/23` sozinho nao protege nada: quem acrescenta tabela ve a contagem falhar, atualiza
+    o literal, deixa a tabela FORA da view e a suite passa inteira, porque `da_view == esperado` e
+    derivado das LINHAS e tabela nova sem linha na fixture nao muda nenhum dos dois lados. O conjunto
+    do `pg_depend` nao depende de linha nenhuma: tabela com `coleta_id` fora da view reprova com a
+    fixture vazia.
     """
-    colunas = banco.execute(
-        "select c.table_name, c.column_name from information_schema.columns c "
-        "join information_schema.tables t on t.table_schema = c.table_schema "
-        "and t.table_name = c.table_name "
-        "where c.table_schema = current_schema() and t.table_type = 'BASE TABLE' "
-        "and c.column_name in ('coleta_id', 'nascimento_coleta_id') "
-        "order by c.table_name, c.column_name").fetchall()
-    assert len(colunas) == 24 and len({t for t, _ in colunas}) == 23
-    assert {"orgao", "orgao_membro"} <= {t for t, _ in colunas}
+    colunas = banco.execute(COLUNAS_QUE_APONTAM_PARA_COLETA).fetchall()
+    do_catalogo = {t for t, _ in colunas}
+    lidas_pela_view = {linha[0] for linha in banco.execute(
+        TABELAS_QUE_A_VIEW_LE, ("vw_freshness_nucleo", "coleta"))}
+    # A SENTINELA: toda tabela que aponta para `coleta` e lida pela view, sem depender de dado
+    assert do_catalogo - lidas_pela_view == set()
+    assert {"orgao", "orgao_membro"} <= lidas_pela_view
+    # o literal fica como assertiva SECUNDARIA: ele diz que a consulta do catalogo ainda acha o que
+    # procura, e sem ele a comparacao de conjuntos viraria tautologia se a consulta parasse de achar
+    assert (len(colunas), len(do_catalogo)) == (24, 23)
     referenciadas = set()
     for tabela, coluna in colunas:
         referenciadas |= {linha[0] for linha in banco.execute(
@@ -975,3 +1003,210 @@ def test_o_504_do_lideres_chega_ao_operador_com_a_classe(banco, tmp_raw, capsys,
     assert "RECURSO QUEBRADO AGORA" in saida
     assert camara.recurso_lideres(57) in saida and "FonteIndisponivel" in saida
     assert "HTTP 504" in saida
+
+
+# ------------------------------------------------------------------ rodada de conserto 2 (Ruling 142)
+#
+# A sobreposicao REAL medida em 2026-11-06, do senador 5672: o Senado publica REPUBLICANOS de
+# 2015-02-01 a 2017-07-31 e a Camara DERIVA `PRB` com o mesmo `inicio`, e publica UNIÃO desde
+# 2022-02-24 enquanto a Camara deriva UNIÃO desde 2022-02-23 e sem fim. As chaves NAO colidem (o
+# `inicio` difere, ou o partido), entao o `on conflict` do Ruling 139 nunca as veria.
+SOBREPOSICAO_DO_SENADO = [
+    ("REPUBLICANOS", "2015-02-01", "2017-07-31"),
+    ("DEM", "2017-08-01", "2022-02-23"),
+    ("UNIÃO", "2022-02-24", "2025-11-10"),
+    ("REPUBLICANOS", "2025-11-12", None),
+]
+SOBREPOSICAO_DA_CAMARA = [
+    # (idLegislatura, dataHora, siglaPartido, situacao, descricaoStatus)
+    (57, "2015-02-01T00:00", "PRB", "Exercício", "Entrada - Posse de Eleito Titular"),
+    (57, "2017-08-01T00:00", "DEM", "Exercício", "Alteração de partido"),
+    (57, "2022-02-23T00:00", "UNIÃO", "Exercício", "Alteração de partido"),
+]
+# O numero que a fonte publica, e que o Ruling 142 exige in vivo: 3 transicoes.
+TROCAS_COM_AS_DUAS_FONTES = 3
+PARTIDOS_COM_AS_DUAS_FONTES = ["REPUBLICANOS", "DEM", "UNIÃO", "REPUBLICANOS"]
+
+
+def _pessoa_das_duas_casas(banco, codigo, id_camara, nome):
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    pessoa = _pessoa(banco, nome, "senado", codigo, coleta_cadastro)
+    banco.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'camara', %s, 1.0, 'fonte_direta', %s)",
+        (pessoa, id_camara, coleta_cadastro))
+    return pessoa
+
+
+@pytest.mark.parametrize("senado_antes", [True, False], ids=["senado_antes", "camara_antes"])
+def test_a_filiacao_derivada_que_descreve_a_mesma_do_senado_nao_fica(banco, tmp_raw, senado_antes):
+    """Ruling 142, o achado G1: o `inicio` da Camara TAMBEM e inferido, e esta na chave unica.
+
+    Com a precedencia so no `on conflict`, as duas linhas entravam (as chaves nao colidem) e a view
+    publicava uma troca que nunca houve. A assertiva e o NUMERO da fonte, nas duas ordens de carga.
+    """
+    pessoa = _pessoa_das_duas_casas(banco, "5672", "204400", "ALAN RICK MIRANDA")
+    do_senado = _gravar_filiacoes(banco, "5672", "ALAN RICK MIRANDA", SOBREPOSICAO_DO_SENADO)
+    da_camara = _gravar_historico(banco, "204400", _payload_historico("204400", SOBREPOSICAO_DA_CAMARA))
+    for coleta in ((do_senado, da_camara) if senado_antes else (da_camara, do_senado)):
+        load.carregar_filiacoes(banco, coleta)
+    with banco.cursor() as c:
+        c.execute("select trocas, partidos from vw_trocas_partido where pessoa_id = %s", (pessoa,))
+        trocas, partidos = c.fetchone()
+        c.execute("select co.fonte, count(*) from filiacao f join coleta co on co.id = f.coleta_id "
+                  "where f.pessoa_id = %s group by 1 order by 1", (pessoa,))
+        por_fonte = dict(c.fetchall())
+    # o numero que a FONTE publica, nas duas ordens, e nao o da soma das linhas
+    assert (trocas, partidos) == (TROCAS_COM_AS_DUAS_FONTES, PARTIDOS_COM_AS_DUAS_FONTES)
+    # `PRB` e a UNIÃO derivada sairam; o que sobrou e tudo do Senado
+    assert por_fonte == {senado.FONTE: len(SOBREPOSICAO_DO_SENADO)}
+
+
+def test_re_filiacao_com_intervalo_sobrevive_ao_casamento_por_sobreposicao(banco, tmp_raw):
+    """Periodos DISJUNTOS do mesmo partido sao dois fatos, nao duplicata: 64 pares medidos na base.
+
+    E o fato que a Tarefa 13 existe para contar (o Ruling 129 mediu 36 pessoas voltando a um partido
+    anterior). Se o casamento por sobreposicao comesse o intervalo, a tarefa perderia o seu numero.
+    """
+    pessoa = _pessoa_das_duas_casas(banco, "9201", "204401", "SENADOR QUE VOLTOU")
+    # o Senado publica A, B, A com INTERVALO, e a Camara deriva a MESMA sequencia com outro inicio
+    do_senado = _gravar_filiacoes(banco, "9201", "SENADOR QUE VOLTOU", [
+        ("A", "2011-01-01", "2015-01-01"), ("B", "2015-01-02", "2019-01-01"),
+        ("A", "2019-01-02", None)])
+    da_camara = _gravar_historico(banco, "204401", _payload_historico("204401", [
+        (57, "2011-01-03T00:00", "A", "Exercício", "Entrada - Posse de Eleito Titular"),
+        (57, "2015-01-05T00:00", "B", "Exercício", "Alteração de partido"),
+        (57, "2019-01-05T00:00", "A", "Exercício", "Alteração de partido"),
+    ]))
+    load.carregar_filiacoes(banco, do_senado)
+    load.carregar_filiacoes(banco, da_camara)
+    with banco.cursor() as c:
+        c.execute("select trocas, partidos from vw_trocas_partido where pessoa_id = %s", (pessoa,))
+        assert c.fetchone() == (2, ["A", "B", "A"])
+        c.execute("select partido, inicio, fim from filiacao where pessoa_id = %s order by inicio",
+                  (pessoa,))
+        linhas = [(p, str(i), str(f) if f else None) for p, i, f in c.fetchall()]
+    # as TRES do Senado, e o retorno ao A continua la como terceira linha
+    assert linhas == [("A", "2011-01-01", "2015-01-01"), ("B", "2015-01-02", "2019-01-01"),
+                      ("A", "2019-01-02", None)]
+
+
+def test_periodo_disjunto_de_fontes_diferentes_nao_e_apagado(banco, tmp_raw):
+    """A regra olha SOBREPOSICAO, nao "a outra fonte tem alguma linha desta pessoa".
+
+    Medido: casar por `pessoa_id` sozinho apagaria 41 linhas da Camara e tiraria da pessoa 9028 onze
+    anos de PSDB (2012 a 2024) que nenhuma outra linha cobre. Este teste fixa o contrario.
+    """
+    pessoa = _pessoa_das_duas_casas(banco, "9028", "204402", "SENADOR COM HISTORIA SO NA CAMARA")
+    do_senado = _gravar_filiacoes(banco, "9028", "SENADOR COM HISTORIA SO NA CAMARA", [
+        ("PL", "2024-03-27", None)])
+    da_camara = _gravar_historico(banco, "204402", _payload_historico("204402", [
+        (57, "2012-10-16T00:00", "PSDB", "Exercício", "Entrada - Posse de Eleito Titular"),
+    ]))
+    load.carregar_filiacoes(banco, do_senado)
+    assert load.carregar_filiacoes(banco, da_camara) == 1
+    with banco.cursor() as c:
+        c.execute("select partido, inicio from filiacao where pessoa_id = %s order by inicio", (pessoa,))
+        # o PSDB de 2012, que SO a Camara tem, fica: ele nao sobrepoe o PL de 2024
+        assert [(p, str(i)) for p, i in c.fetchall()] == [("PSDB", "2012-10-16"), ("PL", "2024-03-27")]
+
+
+def test_a_filiacao_do_senado_apaga_a_derivada_que_chegou_antes(banco, tmp_raw, caplog):
+    """A outra direcao: quando a derivada JA ESTA no banco, ela e apagada, nao mantida.
+
+    E o que faz o resultado nao depender da ordem, e o `test_a_filiacao_derivada...[camara_antes]`
+    cobre o mesmo pelo numero da view; aqui a assertiva e sobre a linha e sobre o log.
+    """
+    pessoa = _pessoa_das_duas_casas(banco, "5673", "204403", "SENADOR DA ORDEM INVERSA")
+    da_camara = _gravar_historico(banco, "204403", _payload_historico("204403", [
+        (57, "2015-02-01T00:00", "PRB", "Exercício", "Entrada - Posse de Eleito Titular"),
+        (57, "2017-08-01T00:00", "DEM", "Exercício", "Alteração de partido"),
+    ]))
+    load.carregar_filiacoes(banco, da_camara)
+    assert banco.execute("select count(*) from filiacao where pessoa_id = %s", (pessoa,)).fetchone()[0] == 2
+    do_senado = _gravar_filiacoes(banco, "5673", "SENADOR DA ORDEM INVERSA", [
+        ("REPUBLICANOS", "2015-02-01", "2017-07-31")])
+    with caplog.at_level("WARNING"):
+        load.carregar_filiacoes(banco, do_senado)
+    assert "a linha ja gravada e APAGADA" in caplog.text
+    with banco.cursor() as c:
+        c.execute("select f.partido, co.fonte from filiacao f join coleta co on co.id = f.coleta_id "
+                  "where f.pessoa_id = %s order by f.inicio", (pessoa,))
+        # o PRB derivado saiu; o DEM derivado, que nao sobrepoe nada do Senado, ficou
+        assert c.fetchall() == [("REPUBLICANOS", senado.FONTE), ("DEM", camara.FONTE_API)]
+
+
+def test_a_mesma_fonte_com_dois_fim_na_mesma_chave_levanta_nomeando(banco, tmp_raw):
+    """Ruling 144: a condicao que o Ruling 132 manda "parar e me dizer" tem de ser DETECTADA.
+
+    Antes disso ela morria com `CardinalityViolation: ON CONFLICT DO UPDATE command cannot affect row
+    a second time`, que nao e `ValueError` nem `LookupError`: `portal load` saia com traceback cru.
+    Medido: ZERO casos nos 81 senadores e nos 673 deputados, entao a fixture e o unico caminho hoje.
+    """
+    coleta_cadastro = _coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, 1)
+    _pessoa(banco, "SENADOR CONTRADITORIO", "senado", "9999", coleta_cadastro)
+    coleta = _gravar_filiacoes(banco, "9999", "SENADOR CONTRADITORIO", [
+        ("A", "2011-01-01", "2015-01-01"), ("A", "2011-01-01", "2016-06-01")])
+    with pytest.raises(ValueError, match="MESMA fonte") as erro:
+        load.carregar_filiacoes(banco, coleta)
+    assert "Ruling 92" in str(erro.value) and "2015-01-01" in str(erro.value)
+    assert "2016-06-01" in str(erro.value) and "HUMANA" in str(erro.value)
+    assert banco.execute("select count(*) from filiacao").fetchone()[0] == 0
+
+
+def test_orgao_com_dois_nomes_no_mesmo_corpo_tem_vencedor_deterministico(banco, tmp_raw):
+    """Achado B2: o `distinct on` sem desempate deixava o plano de execucao escolher o nome publicado.
+
+    Medido nos quatro corpos reais: ZERO grupos ambiguos hoje (49 bancadas na L56, 36 na L57, 426
+    comissoes do Senado, 215 orgaos do CSV). O desempate existe para o dia em que a fonte publicar
+    dois nomes para a mesma chave, e a fixture reproduz esse dia, porque regra sem caso nao e medida.
+    """
+    coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
+    _pessoa(banco, "DEPUTADO 999007", "camara", "999007", coleta_cadastro)
+    base = {"uriOrgao": "https://dadosabertos.camara.leg.br/api/v2/orgaos/7777",
+            "siglaOrgao": "CPIX", "nomePublicacaoOrgao": "CPIX",
+            "uriDeputado": "https://dadosabertos.camara.leg.br/api/v2/deputados/999007",
+            "nomeDeputado": "DEPUTADO 999007", "siglaPartido": "PT", "siglaUF": "DF",
+            "dataInicio": "2023-08-23", "dataFim": ""}
+    linhas = [base | {"nomeOrgao": "Zeta, o nome que a fonte publica depois", "cargo": "Titular"},
+              base | {"nomeOrgao": "Alfa, o nome que a fonte publica antes", "cargo": "Suplente"}]
+    df = pl.from_dicts(linhas).cast(pl.String)
+    camara.validar_orgaos_deputados(df, minimo_linhas=len(linhas))
+    coleta = raw.gravar(banco, camara.FONTE, camara.recurso_orgaos_deputados(57),
+                        camara.URL_ORGAOS_DEPUTADOS.format(legislatura=57), df)
+    assert load.carregar_orgaos_deputados(banco, coleta) == 2
+    with banco.cursor() as c:
+        c.execute("select nome from orgao where sistema = 'camara' and id_externo = '7777'")
+        # o primeiro em ordem, e nao "o que o plano devolver primeiro"
+        assert c.fetchone() == ("Alfa, o nome que a fonte publica antes",)
+
+
+def test_periodos_que_apenas_se_TOCAM_nao_sao_a_mesma_filiacao(banco, tmp_raw):
+    """A fronteira do periodo e MEIO ABERTA, `[inicio, fim)`, e esta assertiva e a que fixa isso.
+
+    Medido em 2026-11-06: ZERO pares entre fontes, do mesmo partido, que apenas se tocam (o `fim` de
+    um igual ao `inicio` do outro), e 684 pares assim DENTRO de cada fonte, que a regra nem compara.
+    Com a fronteira fechada (`<=`), o par que se toca casaria e a linha da Camara seria APAGADA, e
+    com ela o periodo que vai do `fim` publicado pelo Senado para frente, que o Senado nao cobre. E a
+    mesma perda que o casamento por pessoa sozinho causaria, e por isso a fronteira fica aberta.
+    """
+    pessoa = _pessoa_das_duas_casas(banco, "9301", "204404", "SENADOR DO PERIODO QUE TOCA")
+    do_senado = _gravar_filiacoes(banco, "9301", "SENADOR DO PERIODO QUE TOCA", [
+        ("A", "2011-01-01", "2015-01-01")])
+    da_camara = _gravar_historico(banco, "204404", _payload_historico("204404", [
+        (57, "2015-01-01T00:00", "A", "Exercício", "Entrada - Posse de Eleito Titular"),
+        (57, "2019-01-01T00:00", "B", "Exercício", "Alteração de partido"),
+    ]))
+    load.carregar_filiacoes(banco, do_senado)
+    assert load.carregar_filiacoes(banco, da_camara) == 2
+    with banco.cursor() as c:
+        c.execute("select f.partido, f.inicio, f.fim, co.fonte from filiacao f "
+                  "join coleta co on co.id = f.coleta_id where f.pessoa_id = %s "
+                  "order by f.inicio, f.partido", (pessoa,))
+        linhas = [(p, str(i), str(f) if f else None, fo) for p, i, f, fo in c.fetchall()]
+    # as duas de A ficam: a do Senado cobre ate 2015-01-01, e a da Camara cobre dali para frente
+    assert linhas == [
+        ("A", "2011-01-01", "2015-01-01", senado.FONTE),
+        ("A", "2015-01-01", "2019-01-01", camara.FONTE_API),
+        ("B", "2019-01-01", None, camara.FONTE_API),
+    ]

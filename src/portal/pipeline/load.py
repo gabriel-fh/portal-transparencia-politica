@@ -1457,10 +1457,18 @@ STAGE_DO_MEMBRO = "sistema text, id_externo text, pessoa_id bigint, cargo text, 
 # `orgaosDeputados-L57.csv` nao estao em `GET /orgaos`, e o CSV nao publica `tipo` nem casa. Sem o
 # coalesce, carregar o CSV depois de `/orgaos` APAGARIA o tipo dos 156 que o tinham, e a ordem de
 # carga passaria a decidir o conteudo da coluna.
+# O `order by` do `distinct on` leva TODAS as colunas, e nao so as do `distinct on`: com apenas
+# `(sistema, id_externo)` qual linha do grupo sobrevive e escolha do plano de execucao, e `nome` vai
+# para o banco sem `coalesce`, entao a ordem decidiria o nome publicado. E a mesma doenca que o
+# Ruling 139 resolveu para `filiacao`. Medido em 2026-11-06, nos quatro corpos reais: ZERO grupos com
+# nome, sigla, casa ou tipo ambiguo (49 bancadas na L56, 36 na L57, 426 comissoes do Senado e 215
+# orgaos do CSV), entao hoje o desempate nao muda nenhuma linha; ele existe para o dia em que a fonte
+# publicar dois nomes para a mesma chave, e ai a escolha e deterministica e conferivel.
 ORGAO_UPSERT = (
     "insert into orgao (sistema, casa, id_externo, sigla, nome, tipo, coleta_id) "
     "select sistema, casa, id_externo, sigla, nome, tipo, %s from "
-    "(select distinct on (sistema, id_externo) * from stage_orgao order by sistema, id_externo) s "
+    "(select distinct on (sistema, id_externo) * from stage_orgao "
+    " order by sistema, id_externo, nome, sigla nulls last, tipo nulls last, casa nulls last) s "
     "on conflict (sistema, id_externo) do update set "
     "casa = coalesce(excluded.casa, orgao.casa), sigla = coalesce(excluded.sigla, orgao.sigla), "
     "nome = excluded.nome, tipo = coalesce(excluded.tipo, orgao.tipo), coleta_id = excluded.coleta_id"
@@ -1791,10 +1799,64 @@ def carregar_liderancas(conn, coleta_id: int) -> int:
 # carrega antes da Camara); quando a perdedora e a que ja estava, ela pertence a outra coleta, cujo
 # `descartados` foi fechado no dia em que ela de fato virou linha, e reescrever aquele numero agora
 # seria mentir sobre o que aquela carga fez.
+#
+# DEPOIS DE UMA FUSAO A PRECEDENCIA FICA INVERTIDA NO BANCO ATE A PROXIMA CARGA, e isso se declara
+# aqui porque e aqui que a proxima pessoa vem ler (Ruling 145). `fusao.MOVER['filiacao']` move a
+# linha da absorvida so quando a mantida nao tem a mesma chave: quando as duas tem, a que FICA na
+# pessoa viva e a da MANTIDA, que pode ser a perdedora desta precedencia. Medido: nos 9 conflitos de
+# `fim` das 25 fusoes a mantida era sempre o lado da Camara, e em 4 deles a pessoa viva fica com
+# `fim` NULO no lugar da data que o Senado publica. A direcao da fusao (quem foi mantida) nao e
+# propriedade do dado, entao esse estado e transitorio de proposito: `backfill.carregar_tudo`
+# recarrega TODAS as coletas a cada rodada, com o Senado antes da Camara, e a proxima `portal load`
+# reconverge as 9 chaves para a data do Senado (medido numa recarga do clone).
 PRECEDENCIA_DA_FILIACAO = {
     senado.FONTE: 2,        # publica `DataDesfiliacao`: o fim e campo da fonte
     camara.FONTE_API: 1,    # o fim e deduzido do evento seguinte do `/historico`
 }
+
+# RULING 142: a precedencia resolve no nivel do FATO, e nao da chave, porque o `inicio` TAMBEM e
+# inferido pela Camara.
+#
+# O Ruling 139 mandou aplicar a precedencia no `on conflict (pessoa_id, partido, inicio)`, e o
+# `on conflict` so avalia o `where` quando a chave COLIDE. O `inicio` derivado do `/historico` nao e
+# a data em que a pessoa se filiou: e o instante do primeiro EVENTO de mandato da corrida de
+# partido. Quando as duas fontes discordam dele nao ha colisao, as duas linhas entram, e a
+# precedencia nunca roda. Medido em 2026-11-06 nas 25 pessoas com identificador nas duas casas: 14 de
+# 37 pares discordam do `inicio`, produzindo 16 pares de filiacao com periodo sobreposto em 11
+# pessoas vivas, e `vw_trocas_partido` publicava 4 trocas para o senador 5672 onde a fonte diz 3.
+#
+# DUAS LINHAS DESCREVEM A MESMA FILIACAO quando:
+#
+# 1. sao do mesmo `partido` e os periodos se SOBREPOEM; ou
+# 2. tem o MESMO `inicio`, mesmo com `partido` diferente, porque ninguem entra em dois partidos no
+#    mesmo dia. Medido: os 8 pares assim sao o mesmo partido com duas siglas (PRB e REPUBLICANOS, PR
+#    e PL, SDD e SOLIDARIEDADE, PMDB e MDB, S.PART. e S/Partido), e sem este ramo o senador 5672
+#    continuaria publicando 4 trocas, que e a assertiva que o Ruling 142 exige em 3.
+#
+# O PERIODO E MEIO ABERTO, `[inicio, fim)`, e isso nao e detalhe: a filiacao derivada termina NO dia
+# em que a seguinte comeca (o `fim` e o instante do evento seguinte), entao com `<=` toda corrida
+# consecutiva da MESMA fonte apareceria como sobreposta. Medido: 684 pares falsos com `<=` e ZERO com
+# `<`, dentro de cada fonte. Com `<`, re-filiacao com INTERVALO (periodos disjuntos do mesmo partido,
+# 64 pares medidos) sobrevive, que e o fato que o Ruling 129 existe para contar.
+#
+# `fim` NULO conta como periodo aberto NESTA comparacao, e so nela: o Ruling 141 diz que `fim` nulo e
+# AUSENCIA e que a tela nao pode ler "ainda no partido". Aqui a leitura e conservadora de proposito,
+# porque uma linha de fim desconhecido que comeca dentro do periodo publicado pela outra fonte e a
+# mesma filiacao com o fim ignorado, e e exatamente o caso que a Camara produz na ultima corrida.
+#
+# O QUE A REGRA NAO FAZ, e isso foi medido antes de escolher: casar por `pessoa_id` SOZINHO (periodos
+# sobrepostos de partidos diferentes) apagaria filiacao real. Medido: 41 linhas da Camara perderiam e
+# a pessoa 9028 perderia 11 anos de PSDB (2012 a 2024) que NENHUMA outra linha cobre, porque o Senado
+# publica PL em 2011 e em 2024 e nada no meio. Com a regra desta tabela, 22 das 1347 linhas da Camara
+# perdem, em 15 pessoas, e a unica perda grande (2895 dias da pessoa 9634) e a remocao de uma
+# afirmacao FALSA: a corrida de DEM que o `/historico` deixou aberta em 2007 enquanto o Senado
+# publica DEM ate 2011, DEM de novo em 2019, UNIÃO e PSB.
+FILIACAO_MESMA_FILIACAO = (
+    "((b.partido = a.partido "
+    "  and a.inicio < coalesce(b.fim, date '9999-12-31') "
+    "  and b.inicio < coalesce(a.fim, date '9999-12-31')) "
+    " or b.inicio = a.inicio)"
+)
 
 
 def _precedencia_em_sql(expressao_da_fonte: str) -> str:
@@ -1839,6 +1901,86 @@ FILIACAO_DE_FONTE_DESCONHECIDA = (
     "select distinct c.fonte from filiacao f join coleta c on c.id = f.coleta_id "
     "where not (c.fonte = any(%s::text[])) order by 1"
 )
+
+# Os dois lados do Ruling 142. `a` e sempre o estagio (o que esta chegando) e `b` a linha ja gravada,
+# para `FILIACAO_MESMA_FILIACAO` ler igual nos dois. A chave COLIDINDO fica de fora dos dois: aquele
+# caso e do `on conflict` do `FILIACAO_UPSERT`, que ja resolve por precedencia desde o Ruling 139, e
+# deixar os dois mecanismos disputarem a mesma linha seria duas decisoes sobre um fato.
+MESMA_CHAVE = "b.partido = a.partido and b.inicio is not distinct from a.inicio"
+
+FILIACAO_QUE_CHEGA_PERDE = f"""
+select a.pessoa_id, a.partido, a.inicio, a.fim, b.partido, b.inicio, b.fim, c.fonte
+from stage_filiacao a
+join filiacao b on b.pessoa_id = a.pessoa_id and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
+join coleta c on c.id = b.coleta_id
+where c.fonte <> %(fonte)s
+  and {{precedencia_da_gravada}} > %(precedencia)s
+order by a.pessoa_id, a.inicio, a.partido
+"""
+
+FILIACAO_GRAVADA_PERDE = f"""
+select b.pessoa_id, b.partido, b.inicio, b.fim, a.partido, a.inicio, a.fim, c.fonte
+from filiacao b
+join coleta c on c.id = b.coleta_id
+join stage_filiacao a on a.pessoa_id = b.pessoa_id and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
+where c.fonte <> %(fonte)s
+  and {{precedencia_da_gravada}} < %(precedencia)s
+order by b.pessoa_id, b.inicio, b.partido
+"""
+
+APAGAR_FILIACAO_GRAVADA_QUE_PERDE = f"""
+delete from filiacao b using coleta c, stage_filiacao a
+where c.id = b.coleta_id and a.pessoa_id = b.pessoa_id
+  and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
+  and c.fonte <> %(fonte)s
+  and {{precedencia_da_gravada}} < %(precedencia)s
+"""
+
+TIRAR_DO_ESTAGIO_QUEM_PERDE = f"""
+delete from stage_filiacao a
+where exists (select 1 from filiacao b join coleta c on c.id = b.coleta_id
+              where b.pessoa_id = a.pessoa_id and not ({MESMA_CHAVE})
+                and {FILIACAO_MESMA_FILIACAO} and c.fonte <> %(fonte)s
+                and {{precedencia_da_gravada}} > %(precedencia)s)
+"""
+
+FILIACAO_CONTRADITORIA_DA_MESMA_FONTE = """
+select pessoa_id, partido, inicio, array_agg(fim order by fim nulls last) as fins
+from stage_filiacao group by pessoa_id, partido, inicio having count(*) > 1
+order by pessoa_id, partido, inicio
+"""
+
+
+def _com_precedencia(consulta: str) -> str:
+    """Preenche a precedencia da linha JA GRAVADA, gerada da tabela, nas consultas do Ruling 142."""
+    return consulta.format(precedencia_da_gravada=_precedencia_em_sql("c.fonte"))
+
+
+def _exigir_fonte_sem_contradicao(conn, fonte: str) -> None:
+    """A condicao que o Ruling 132 manda "parar e me dizer", DETECTADA em vez de estourar (Ruling 144).
+
+    Duas filiacoes da MESMA fonte com o mesmo (pessoa, partido, inicio) e `fim` diferente nao cabem
+    na chave da 004, e o upsert morria com `CardinalityViolation: ON CONFLICT DO UPDATE command
+    cannot affect row a second time`, que nao e `ValueError` nem `LookupError`: `portal load` saia com
+    traceback cru, e `--continuar` mostrava o nome da classe e nada da causa. Instrucao que o codigo
+    imprime para um humano e que nao funciona e a familia mais cara desta sessao, e aqui era pior,
+    porque esta condicao existe exatamente para CHAMAR o humano.
+
+    Medido em 2026-11-06: ZERO casos nos 81 senadores e nos 673 deputados, entao hoje este ramo so e
+    alcancavel por fixture, e isso fica declarado. O estagio ja vem `unique`, entao repeticao da
+    tripla aqui significa `fim` diferente, nao duplicata exata.
+    """
+    contraditorias = conn.execute(FILIACAO_CONTRADITORIA_DA_MESMA_FONTE).fetchall()
+    if contraditorias:
+        casos = "; ".join(
+            f"pessoa {pessoa} {partido} desde {inicio} com fim {[str(f) if f else None for f in fins]}"
+            for pessoa, partido, inicio, fins in contraditorias[:10])
+        raise ValueError(
+            f"{len(contraditorias)} filiacao(oes) em que a MESMA fonte ({fonte}) publica o mesmo "
+            f"(pessoa, partido, inicio) com `fim` diferente: {casos}. Isto CONTRARIA o Ruling 92, que "
+            f"supoe o conflito de `fim` so entre fontes diferentes, e a chave unica da migracao 004 "
+            f"nao tem onde guardar as duas versoes. A decisao de qual `fim` vale e HUMANA e nao e "
+            f"desta carga: nada foi gravado desta coleta")
 
 
 def _exigir_fonte_de_filiacao_conhecida(conn) -> None:
@@ -1885,6 +2027,18 @@ def _filiacoes_do_historico(conn, coleta_id: int) -> tuple[pl.DataFrame, int]:
     exercicio, cada uma com o partido vigente naquele instante. Colapsando as corridas do mesmo
     `siglaPartido` em ordem, cada corrida e uma filiacao: `inicio` no primeiro instante dela e `fim`
     no instante em que a corrida seguinte comeca (nulo na ultima, que e a de hoje).
+
+    OS DOIS CAMPOS SAO INFERIDOS, e nao so o `fim`: o `inicio` daqui e o instante do primeiro EVENTO
+    DE MANDATO da corrida, nao a data em que a pessoa se filiou ao partido. Quem le `filiacao.inicio`
+    de uma linha desta fonte esta lendo "a partir deste evento o partido publicado era este". Medido
+    em 2026-11-06, nas 25 pessoas com identificador nas duas casas: o `inicio` daqui bate com o
+    `DataFiliacao` do Senado em 23 pares e DISCORDA em 14, por 1 a 102 dias. E por isso que a
+    precedencia do Ruling 142 casa por periodo e nao pela chave: duas linhas da mesma filiacao com
+    `inicio` diferente nao colidem, e sem aquele casamento as duas ficavam no banco.
+
+    `fim` NULO na ultima corrida significa "a fonte nao diz quando acabou", nao "ainda no partido"
+    (Ruling 141). Para quem saiu da Camara, a ultima corrida fica aberta porque nao ha evento
+    seguinte, e e essa a afirmacao que o Ruling 142 remove quando a outra fonte publica o periodo.
 
     O RETRATO DE LEGISLATURA FICA DE FORA, e esta e a medicao mais importante desta carga. A fonte
     publica, alem dos eventos, uma linha "Nome no inicio da legislatura / Partido no inicio da
@@ -1998,9 +2152,30 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
             f"({camara.FONTE_API}/{camara.RECURSO_HISTORICO_PREFIXO}*)")
 
     minha_precedencia = PRECEDENCIA_DA_FILIACAO[fonte]
+    parametros = {"coleta": coleta_id, "fonte": fonte, "precedencia": minha_precedencia}
     with conn.transaction():
         _stage_e_copia(conn, "stage_filiacao", "pessoa_id bigint, partido text, inicio date, fim date",
                        df.select("pessoa_id", "partido", "inicio", "fim").unique().iter_rows())
+        _exigir_fonte_sem_contradicao(conn, fonte)
+        # Ruling 142, e vem ANTES do upsert de proposito: a linha que descreve a mesma filiacao com
+        # `inicio` diferente nao colide na chave, entao o `on conflict` nunca a veria. Os dois lados
+        # sao nomeados no log, e a perdedora perde INTEIRA (`inicio` e `fim`), nao so o `fim`.
+        perdem_chegando = conn.execute(_com_precedencia(FILIACAO_QUE_CHEGA_PERDE), parametros).fetchall()
+        perdem_gravadas = conn.execute(_com_precedencia(FILIACAO_GRAVADA_PERDE), parametros).fetchall()
+        for casos, rotulo in (
+                (perdem_chegando, "esta coleta NAO grava a sua (a fonte que publica o fim vence)"),
+                (perdem_gravadas, "a linha ja gravada e APAGADA (esta coleta publica o fim)")):
+            if casos:
+                logger.warning(
+                    "%d filiacao(oes) que descrevem a MESMA filiacao de outra fonte com `inicio` ou "
+                    "`partido` diferente (Ruling 142, periodo sobreposto ou mesmo inicio): %s. %s",
+                    len(casos), rotulo,
+                    "; ".join(f"pessoa {p}: {pa} {i}..{f} contra {pb} {ib}..{fb} de {fo}"
+                              for p, pa, i, f, pb, ib, fb, fo in casos[:10]))
+        if perdem_gravadas:
+            conn.execute(_com_precedencia(APAGAR_FILIACAO_GRAVADA_QUE_PERDE), parametros)
+        if perdem_chegando:
+            conn.execute(_com_precedencia(TIRAR_DO_ESTAGIO_QUEM_PERDE), parametros)
         # Ruling 139: a discordancia de `fim` entre as duas fontes e resolvida por PRECEDENCIA, e a
         # linha perdedora e nomeada no log antes de o upsert decidir, nas DUAS direcoes. Sem isto a
         # decisao ficaria invisivel justamente onde ela muda o que o portal publica sobre pessoa
