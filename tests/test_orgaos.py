@@ -531,11 +531,19 @@ def test_a_precedencia_da_filiacao_tem_exatamente_as_duas_fontes_de_hoje():
     DECLARAR a fonte nova, este obriga a OLHAR para o `delete` ao declara-la.
 
     O QUE AS DUAS FONTES DE HOJE DIZEM SOBRE A MESMA FILIACAO, medido em 2026-11-06 nas 25 pessoas
-    com identificador nas duas casas: 23 chaves aparecem nas duas fontes; dessas, 14 tem a MESMA data
-    de inicio, 5 tem datas diferentes (a da Camara sempre UM DIA depois, porque ela e o instante do
-    evento de posse e nao a data da filiacao), 4 tem data so no Senado e **ZERO** tem data so na
-    Camara. E essa assimetria que a precedencia existe para resolver: o Senado PUBLICA e a Camara
-    DEDUZ.
+    com identificador nas duas casas: 23 chaves `(pessoa, partido, inicio)` aparecem nas DUAS fontes,
+    e a reparticao abaixo e do `fim` dessas 23, nao do `inicio` (o `inicio` e o mesmo, senao a chave
+    nao colidiria):
+
+      14  a MESMA data nas duas fontes
+       5  as duas com data, diferentes, e a da Camara sempre UM DIA depois, porque ela deduz o fim do
+          instante do evento seguinte do `/historico`
+       4  data so no Senado, com a corrida ainda aberta na Camara
+       0  data so na Camara, que e o caso que mandaria PARAR, e ele nao existe no dado medido
+
+    E essa assimetria que a precedencia existe para resolver: o Senado PUBLICA o fim e a Camara o
+    DEDUZ, e os 4 nulos estao todos do lado que perde, entao o criterio nunca troca uma data por um
+    nulo.
     """
     assert load.PRECEDENCIA_DA_FILIACAO == {senado.FONTE: 2, camara.FONTE_API: 1}
 
