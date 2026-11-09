@@ -2210,6 +2210,34 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
         # linha perdedora e nomeada no log antes de o upsert decidir, nas DUAS direcoes. Sem isto a
         # decisao ficaria invisivel justamente onde ela muda o que o portal publica sobre pessoa
         # nomeada.
+        #
+        # ISTO E PRE-CONDICAO PARA QUEM MEXER NO UPSERT, e nao nota de rodape (Ruling 152). A decisao
+        # de quem vence a chave COLIDENTE existe em DOIS lugares, em duas linguagens, e as duas tem de
+        # mudar juntas:
+        #
+        #   em SQL      o `where` do `FILIACAO_UPSERT`: `%(precedencia)s >= case ... end`, que decide
+        #               se a linha gravada e reescrita;
+        #   em Python   a comparacao da linha de baixo, que decide qual dos dois ROTULOS o operador
+        #               le sobre o mesmo fato.
+        #
+        # Duas copias do mesmo predicado divergem, e foi isso que a Tarefa 12 custou (Ruling 121: a
+        # tela recalculava em TypeScript um predicado da view, as duas divergiram e o portal afirmou
+        # falso sobre 2906 votos de 613 pessoas nomeadas). O lado do `delete` ja foi unificado na
+        # rodada de conserto 4 (Ruling 149); este NAO foi, de proposito, porque mora no caminho
+        # principal da carga e a decisao foi nao refatorar o nucleo sem rodada de conserto sobrando.
+        #
+        # O CONSERTO, para quem vier: pedir `returning pessoa_id, partido, inicio` ao
+        # `FILIACAO_UPSERT`. A linha do estagio que NAO volta no `returning` e exatamente a que o
+        # `where` saltou, entao a classificacao passa a vir do que o banco FEZ e esta comparacao em
+        # Python desaparece. O `select` de `FILIACAO_DE_OUTRA_FONTE` CONTINUA, porque o `fim` ANTIGO
+        # so pode ser lido antes do upsert (o `returning` de um `do update` devolve a linha nova): ler
+        # o estado de antes nao e duplicar predicado.
+        #
+        # O QUE SEGURA A DIVERGENCIA HOJE sao os dois testes do Ruling 151
+        # (`test_o_rotulo_de_quem_VENCE_a_colisao...` e `..._de_quem_PERDE_a_colisao...`), que afirmam
+        # o ROTULO e o `fim` que ficou na tabela, nas duas direcoes de chegada. Quem unificar por
+        # `returning` pode apagar os dois junto com esta comparacao: sem duas copias, nao ha o que
+        # divergir.
         de_outra_fonte = conn.execute(FILIACAO_DE_OUTRA_FONTE, (fonte,)).fetchall()
         if de_outra_fonte:
             for vence, rotulo in ((True, "esta coleta VENCE e reescreve o fim"),
