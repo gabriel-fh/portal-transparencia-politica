@@ -1129,7 +1129,7 @@ def test_a_filiacao_do_senado_apaga_a_derivada_que_chegou_antes(banco, tmp_raw, 
         ("REPUBLICANOS", "2015-02-01", "2017-07-31")])
     with caplog.at_level("WARNING"):
         load.carregar_filiacoes(banco, do_senado)
-    assert "a linha ja gravada e APAGADA" in caplog.text
+    assert "a linha ja gravada FOI apagada" in caplog.text
     with banco.cursor() as c:
         c.execute("select f.partido, co.fonte from filiacao f join coleta co on co.id = f.coleta_id "
                   "where f.pessoa_id = %s order by f.inicio", (pessoa,))

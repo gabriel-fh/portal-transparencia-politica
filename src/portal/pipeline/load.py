@@ -1909,25 +1909,33 @@ FILIACAO_DE_FONTE_DESCONHECIDA = (
 # deixar os dois mecanismos disputarem a mesma linha seria duas decisoes sobre um fato.
 MESMA_CHAVE = "b.partido = a.partido and b.inicio is not distinct from a.inicio"
 
-FILIACAO_QUE_CHEGA_PERDE = f"""
-select a.pessoa_id, a.partido, a.inicio, a.fim, b.partido, b.inicio, b.fim, c.fonte
-from stage_filiacao a
-join filiacao b on b.pessoa_id = a.pessoa_id and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
-join coleta c on c.id = b.coleta_id
-where c.fonte <> %(fonte)s
-  and {{precedencia_da_gravada}} > %(precedencia)s
-order by a.pessoa_id, a.inicio, a.partido
-"""
-
-FILIACAO_GRAVADA_PERDE = f"""
-select b.pessoa_id, b.partido, b.inicio, b.fim, a.partido, a.inicio, a.fim, c.fonte
-from filiacao b
-join coleta c on c.id = b.coleta_id
-join stage_filiacao a on a.pessoa_id = b.pessoa_id and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
-where c.fonte <> %(fonte)s
-  and {{precedencia_da_gravada}} < %(precedencia)s
-order by b.pessoa_id, b.inicio, b.partido
-"""
+# UMA DEFINICAO DE CADA LADO, e o `returning` e o que torna isso possivel (Ruling 149). Antes cada
+# lado tinha DUAS copias do mesmo predicado: uma para PREVER ao operador o que seria apagado e outra
+# para apagar. Nenhum mutante de uma copia so era observavel, porque a outra cobria, entao a
+# divergencia entre elas seria invisivel para a suite PARA SEMPRE, e divergir e o que duas copias
+# fazem. E a doenca do Ruling 121 da Tarefa 12 nesta mesma arvore: a tela recalculava em TypeScript
+# um predicado que a view ja tinha, as duas definicoes divergiram e o portal afirmou falso sobre 2906
+# votos de 613 pessoas nomeadas.
+#
+# O LOG MUDA DE NATUREZA, e para melhor: ele relatava PREVISAO (o que a outra consulta achava que
+# seria apagado) e passa a relatar FATO (o que o `delete` apagou). E a mesma regra que o projeto
+# aplica a tela, que nao publica previsao como fato.
+#
+# A ORDEM INVERTE: apaga primeiro, loga depois. Isso e aceitavel porque as duas coisas estao na MESMA
+# transacao (o `with conn.transaction()` de `carregar_filiacoes`): se ela voltar atras, nao houve nem
+# apagamento nem aviso, e o operador nunca le um aviso sobre linha que continua no banco. O
+# comentario de antes dizia que as duas direcoes iam para o log ANTES de qualquer linha sair, e isso
+# deixou de ser verdade de proposito.
+#
+# OS DOIS `delete` NAO INTERFEREM UM NO OUTRO, e por isso a ordem entre eles nao decide nada: numa
+# carga a precedencia de quem CHEGA e fixa, entao uma linha gravada ou perde para as linhas do
+# estagio que ela casa, ou vence todas elas, nunca as duas coisas. O primeiro `delete` tira as que
+# perdem; o segundo precisa das que vencem.
+#
+# QUANDO MAIS DE UMA LINHA DO ESTAGIO casa com a MESMA linha gravada, o `delete` apaga a linha uma
+# vez e o `returning` devolve UM dos pares. Qual, e escolha do plano de execucao, entao o log ordena
+# em Python (`_ordenado_para_log`) e nenhuma assertiva olha qual par saiu (Ruling 146). A contagem
+# passa a ser de LINHAS APAGADAS, que e o que o operador precisa saber, e nao de pares casados.
 
 # POR QUE APAGAR E ACEITAVEL AQUI, e este e o unico `delete` de fato do projeto (Ruling 147).
 # A linha de `filiacao` e DERIVADA: ela veio de uma copia bruta em Parquet que nunca e apagada,
@@ -1937,21 +1945,24 @@ order by b.pessoa_id, b.inicio, b.partido
 # Sem ele o resultado dependeria de qual carga rodou antes, que e o defeito que o Ruling 142
 # existe para fechar. O escopo e estreito de proposito: nunca a chave colidente (essa e do
 # `on conflict`), nunca periodo disjunto, so fonte de precedencia ESTRITAMENTE menor descrevendo
-# a mesma filiacao, e as duas direcoes vao para o log antes de qualquer linha sair.
+# a mesma filiacao, e as duas direcoes vao para o log na MESMA transacao, com o que foi de fato
+# apagado (Ruling 149).
 APAGAR_FILIACAO_GRAVADA_QUE_PERDE = f"""
 delete from filiacao b using coleta c, stage_filiacao a
 where c.id = b.coleta_id and a.pessoa_id = b.pessoa_id
   and not ({MESMA_CHAVE}) and {FILIACAO_MESMA_FILIACAO}
   and c.fonte <> %(fonte)s
   and {{precedencia_da_gravada}} < %(precedencia)s
+returning b.pessoa_id, b.partido, b.inicio, b.fim, a.partido, a.inicio, a.fim, c.fonte
 """
 
 TIRAR_DO_ESTAGIO_QUEM_PERDE = f"""
 delete from stage_filiacao a
-where exists (select 1 from filiacao b join coleta c on c.id = b.coleta_id
-              where b.pessoa_id = a.pessoa_id and not ({MESMA_CHAVE})
-                and {FILIACAO_MESMA_FILIACAO} and c.fonte <> %(fonte)s
-                and {{precedencia_da_gravada}} > %(precedencia)s)
+using filiacao b join coleta c on c.id = b.coleta_id
+where b.pessoa_id = a.pessoa_id and not ({MESMA_CHAVE})
+  and {FILIACAO_MESMA_FILIACAO} and c.fonte <> %(fonte)s
+  and {{precedencia_da_gravada}} > %(precedencia)s
+returning a.pessoa_id, a.partido, a.inicio, a.fim, b.partido, b.inicio, b.fim, c.fonte
 """
 
 FILIACAO_CONTRADITORIA_DA_MESMA_FONTE = """
@@ -1959,6 +1970,16 @@ select pessoa_id, partido, inicio, array_agg(fim order by fim nulls last) as fin
 from stage_filiacao group by pessoa_id, partido, inicio having count(*) > 1
 order by pessoa_id, partido, inicio
 """
+
+
+def _ordenado_para_log(casos: list) -> list:
+    """Ordem estavel das linhas que o `returning` do `delete` devolve, que vem sem ordem nenhuma.
+
+    A chave e (pessoa, inicio, partido), a mesma das consultas que o Ruling 149 substituiu, com `str`
+    no `inicio` porque a coluna e nulavel e `None` nao compara com `date`. Sem isto a ORDEM das
+    linhas do aviso seria escolha do plano de execucao, que e o defeito que o Ruling 146 condena.
+    """
+    return sorted(casos, key=lambda linha: (linha[0], str(linha[2]), linha[1]))
 
 
 def _com_precedencia(consulta: str) -> str:
@@ -2168,24 +2189,23 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
                        df.select("pessoa_id", "partido", "inicio", "fim").unique().iter_rows())
         _exigir_fonte_sem_contradicao(conn, fonte)
         # Ruling 142, e vem ANTES do upsert de proposito: a linha que descreve a mesma filiacao com
-        # `inicio` diferente nao colide na chave, entao o `on conflict` nunca a veria. Os dois lados
-        # sao nomeados no log, e a perdedora perde INTEIRA (`inicio` e `fim`), nao so o `fim`.
-        perdem_chegando = conn.execute(_com_precedencia(FILIACAO_QUE_CHEGA_PERDE), parametros).fetchall()
-        perdem_gravadas = conn.execute(_com_precedencia(FILIACAO_GRAVADA_PERDE), parametros).fetchall()
+        # `inicio` diferente nao colide na chave, entao o `on conflict` nunca a veria, e a perdedora
+        # perde INTEIRA (`inicio` e `fim`), nao so o `fim`. Ruling 149: estes dois
+        # `delete ... returning` sao as UNICAS definicoes dos dois lados, e o que eles devolvem e o
+        # que eles apagaram, nao o que outra consulta previa que seria apagado.
+        apagadas = conn.execute(_com_precedencia(APAGAR_FILIACAO_GRAVADA_QUE_PERDE),
+                                parametros).fetchall()
+        tiradas = conn.execute(_com_precedencia(TIRAR_DO_ESTAGIO_QUEM_PERDE), parametros).fetchall()
         for casos, rotulo in (
-                (perdem_chegando, "esta coleta NAO grava a sua (a fonte que publica o fim vence)"),
-                (perdem_gravadas, "a linha ja gravada e APAGADA (esta coleta publica o fim)")):
+                (tiradas, "esta coleta NAO grava a sua (a fonte que publica o fim vence)"),
+                (apagadas, "a linha ja gravada FOI apagada (esta coleta publica o fim)")):
             if casos:
                 logger.warning(
                     "%d filiacao(oes) que descrevem a MESMA filiacao de outra fonte com `inicio` ou "
                     "`partido` diferente (Ruling 142, periodo sobreposto ou mesmo inicio): %s. %s",
                     len(casos), rotulo,
                     "; ".join(f"pessoa {p}: {pa} {i}..{f} contra {pb} {ib}..{fb} de {fo}"
-                              for p, pa, i, f, pb, ib, fb, fo in casos[:10]))
-        if perdem_gravadas:
-            conn.execute(_com_precedencia(APAGAR_FILIACAO_GRAVADA_QUE_PERDE), parametros)
-        if perdem_chegando:
-            conn.execute(_com_precedencia(TIRAR_DO_ESTAGIO_QUEM_PERDE), parametros)
+                              for p, pa, i, f, pb, ib, fb, fo in _ordenado_para_log(casos)[:10]))
         # Ruling 139: a discordancia de `fim` entre as duas fontes e resolvida por PRECEDENCIA, e a
         # linha perdedora e nomeada no log antes de o upsert decidir, nas DUAS direcoes. Sem isto a
         # decisao ficaria invisivel justamente onde ela muda o que o portal publica sobre pessoa
