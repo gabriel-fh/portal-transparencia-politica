@@ -21,6 +21,7 @@ senado_comissoes_5672.json, camara_historico_204426.json) mais tres casos DECLAR
 nao oferece junta (a sequencia A, B, A exata do Ruling 129, a re-filiacao A, A e a filiacao unica).
 """
 import json
+import re
 from types import SimpleNamespace
 
 import polars as pl
@@ -1154,13 +1155,53 @@ def test_a_mesma_fonte_com_dois_fim_na_mesma_chave_levanta_nomeando(banco, tmp_r
     assert banco.execute("select count(*) from filiacao").fetchone()[0] == 0
 
 
-def test_orgao_com_dois_nomes_no_mesmo_corpo_tem_vencedor_deterministico(banco, tmp_raw):
-    """Achado B2: o `distinct on` sem desempate deixava o plano de execucao escolher o nome publicado.
+def _chaves_do_distinct_on_do_orgao() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Le do proprio `ORGAO_UPSERT` o grupo do `distinct on` e a chave inteira do `order by`.
 
-    Medido nos quatro corpos reais: ZERO grupos ambiguos hoje (49 bancadas na L56, 36 na L57, 426
-    comissoes do Senado, 215 orgaos do CSV). O desempate existe para o dia em que a fonte publicar
-    dois nomes para a mesma chave, e a fixture reproduz esse dia, porque regra sem caso nao e medida.
+    Ler do SQL, e nao de uma copia escrita no teste, e o que faz a assertiva SEGUIR a implementacao:
+    tirar coluna do `order by` muda a chave que o teste confere, em vez de o teste continuar olhando
+    para uma lista que so ele conhece.
     """
+    grupo = re.search(r"distinct on \(([^)]+)\)", load.ORGAO_UPSERT)
+    ordem = re.search(r"order by ([^)]+)\)", load.ORGAO_UPSERT)
+    assert grupo and ordem, "o `distinct on` de ORGAO_UPSERT perdeu o grupo ou o `order by`"
+    limpar = lambda bruto: tuple(c.strip().removesuffix(" nulls last").strip()
+                                 for c in bruto.split(","))
+    return limpar(grupo.group(1)), limpar(ordem.group(1))
+
+
+def test_a_ordenacao_do_distinct_on_do_orgao_e_TOTAL_no_estagio(banco, tmp_raw, monkeypatch):
+    """Achado B2 pelo Ruling 146: a assertiva e PROPRIEDADE da ordenacao, nao o vencedor que saiu.
+
+    A primeira forma deste teste afirmava QUAL nome foi publicado, e por isso era instavel: sem o
+    desempate, quem vence o `distinct on` e escolha do plano de execucao, e o mutante que tira o
+    desempate MORREU numa rodada e SOBREVIVEU na seguinte sem nada mudar entre as duas. Pela regra do
+    Ruling 146 isso conta como SOBREVIVEU, porque gate que as vezes nao dispara nao e gate.
+
+    A propriedade que torna o `distinct on` deterministico e esta: dentro de um grupo, nao existem
+    duas linhas do estagio EMPATADAS na chave de ordenacao INTEIRA. Com empate, qualquer uma das duas
+    pode vencer e quem decide e o planejador; sem empate, o vencedor e o mesmo em toda execucao, em
+    todo plano e em toda versao do Postgres. Nenhuma das assertivas abaixo depende de qual linha
+    venceu, entao tirar o desempate reprova SEMPRE, e nao as vezes.
+
+    O estagio conferido e o REAL: as linhas sao capturadas do `_stage_e_copia` que a propria carga
+    chama, sem reconstruir a normalizacao aqui.
+
+    A fixture traz o dia em que a fonte publica dois nomes para a mesma chave. Medido em 2026-11-06:
+    ZERO grupos ambiguos nos quatro corpos reais (49 bancadas na L56, 36 na L57, 426 comissoes do
+    Senado e 215 orgaos do CSV), e regra sem caso nao e medida.
+    """
+    capturado = []
+    original = load._stage_e_copia
+
+    def espiao(conn, tabela, colunas, linhas):
+        linhas = list(linhas)
+        if tabela == "stage_orgao":
+            capturado.extend(linhas)
+        return original(conn, tabela, colunas, iter(linhas))
+
+    monkeypatch.setattr(load, "_stage_e_copia", espiao)
+
     coleta_cadastro = _coleta(banco, camara.FONTE, camara.RECURSO, 1)
     _pessoa(banco, "DEPUTADO 999007", "camara", "999007", coleta_cadastro)
     base = {"uriOrgao": "https://dadosabertos.camara.leg.br/api/v2/orgaos/7777",
@@ -1168,17 +1209,42 @@ def test_orgao_com_dois_nomes_no_mesmo_corpo_tem_vencedor_deterministico(banco, 
             "uriDeputado": "https://dadosabertos.camara.leg.br/api/v2/deputados/999007",
             "nomeDeputado": "DEPUTADO 999007", "siglaPartido": "PT", "siglaUF": "DF",
             "dataInicio": "2023-08-23", "dataFim": ""}
-    linhas = [base | {"nomeOrgao": "Zeta, o nome que a fonte publica depois", "cargo": "Titular"},
-              base | {"nomeOrgao": "Alfa, o nome que a fonte publica antes", "cargo": "Suplente"}]
+    nomes = ("Zeta, o nome que a fonte publica depois", "Alfa, o nome que a fonte publica antes")
+    linhas = [base | {"nomeOrgao": nomes[0], "cargo": "Titular"},
+              base | {"nomeOrgao": nomes[1], "cargo": "Suplente"}]
     df = pl.from_dicts(linhas).cast(pl.String)
     camara.validar_orgaos_deputados(df, minimo_linhas=len(linhas))
     coleta = raw.gravar(banco, camara.FONTE, camara.recurso_orgaos_deputados(57),
                         camara.URL_ORGAOS_DEPUTADOS.format(legislatura=57), df)
     assert load.carregar_orgaos_deputados(banco, coleta) == 2
+
+    grupo, ordem = _chaves_do_distinct_on_do_orgao()
+    desconhecidas = set(grupo + ordem) - set(load.COLUNAS_DO_ORGAO)
+    assert not desconhecidas, f"coluna fora do estagio no `distinct on`: {sorted(desconhecidas)}"
+    assert ordem[:len(grupo)] == grupo, "o `order by` tem de comecar pelo grupo do `distinct on`"
+    posicao = {coluna: i for i, coluna in enumerate(load.COLUNAS_DO_ORGAO)}
+    chave = lambda linha, colunas: tuple(linha[posicao[c]] for c in colunas)
+
+    # 1. a fixture REPRODUZ o dia ambiguo: duas linhas do estagio no mesmo grupo. Sem esta assertiva
+    #    a de baixo passaria por vacuidade, e o mutante do desempate sobreviveria de novo.
+    grupos = {}
+    for linha in capturado:
+        grupos.setdefault(chave(linha, grupo), []).append(linha)
+    assert sorted(len(v) for v in grupos.values()) == [2], (
+        f"a fixture deixou de produzir um grupo ambiguo: {grupos}")
+
+    # 2. A PROPRIEDADE: a ordenacao e TOTAL, ou seja nenhum par empatado na chave inteira. Com o
+    #    `order by` reduzido ao grupo, as duas linhas empatam e esta assertiva falha em toda rodada.
+    for linhas_do_grupo in grupos.values():
+        chaves = [chave(linha, ordem) for linha in linhas_do_grupo]
+        assert len(set(chaves)) == len(chaves), (
+            f"duas linhas empatadas na chave de ordenacao {ordem}: {sorted(chaves)}")
+
+    # 3. o grupo colapsou numa linha so, com um dos dois nomes publicados (qual, o teste nao afirma)
     with banco.cursor() as c:
         c.execute("select nome from orgao where sistema = 'camara' and id_externo = '7777'")
-        # o primeiro em ordem, e nao "o que o plano devolver primeiro"
-        assert c.fetchone() == ("Alfa, o nome que a fonte publica antes",)
+        gravadas = c.fetchall()
+    assert len(gravadas) == 1 and gravadas[0][0] in nomes
 
 
 def test_periodos_que_apenas_se_TOCAM_nao_sao_a_mesma_filiacao(banco, tmp_raw):
