@@ -2010,6 +2010,28 @@ order by pessoa_id, partido, inicio
 """
 
 
+def _linha_do_aviso(caso: tuple, fonte_desta_coleta: str, primeiro_lado_e_desta_coleta: bool) -> str:
+    """Uma linha do aviso do Ruling 142, com CADA metade da frase colada na SUA fonte (achado N3).
+
+    O `returning` dos dois `delete` devolve UMA fonte, a da linha JA GRAVADA (o `coleta` do `using`),
+    e qual metade da frase ela descreve depende da direcao:
+
+      - no lado que TIRA DO ESTAGIO, a primeira metade e a linha que chega (a fonte desta coleta) e a
+        segunda e a que ja estava (a fonte do `returning`);
+      - no lado que APAGA e o contrario: a primeira metade e a linha apagada (a fonte do `returning`)
+        e a segunda e a que chega.
+
+    Antes desta rodada a frase colava a fonte do `returning` SEMPRE na segunda metade, entao na
+    direcao que apaga ela nomeava a fonte errada: saia "contra D 2010-01-02..2012-01-02 de camara_api"
+    quando o par da segunda metade era do Senado. Nasceu em `2533d32` e nenhum teste olhava a fonte.
+    """
+    pessoa, partido_a, inicio_a, fim_a, partido_b, inicio_b, fim_b, fonte_gravada = caso
+    primeira, segunda = ((fonte_desta_coleta, fonte_gravada) if primeiro_lado_e_desta_coleta
+                         else (fonte_gravada, fonte_desta_coleta))
+    return (f"pessoa {pessoa}: {partido_a} {inicio_a}..{fim_a} de {primeira} "
+            f"contra {partido_b} {inicio_b}..{fim_b} de {segunda}")
+
+
 def _ordenado_para_log(casos: list) -> list:
     """Ordem estavel das linhas que o `returning` do `delete` devolve, que vem sem ordem nenhuma.
 
@@ -2234,16 +2256,16 @@ def carregar_filiacoes(conn, coleta_id: int) -> int:
         apagadas = conn.execute(_com_precedencia(APAGAR_FILIACAO_GRAVADA_QUE_PERDE),
                                 parametros).fetchall()
         tiradas = conn.execute(_com_precedencia(TIRAR_DO_ESTAGIO_QUEM_PERDE), parametros).fetchall()
-        for casos, rotulo in (
-                (tiradas, "esta coleta NAO grava a sua (a fonte que publica o fim vence)"),
-                (apagadas, "a linha ja gravada FOI apagada (esta coleta publica o fim)")):
+        for casos, rotulo, primeiro_lado_e_desta_coleta in (
+                (tiradas, "esta coleta NAO grava a sua (a fonte que publica o fim vence)", True),
+                (apagadas, "a linha ja gravada FOI apagada (esta coleta publica o fim)", False)):
             if casos:
                 logger.warning(
                     "%d filiacao(oes) que descrevem a MESMA filiacao de outra fonte com `inicio` ou "
                     "`partido` diferente (Ruling 142, periodo sobreposto ou mesmo inicio): %s. %s",
                     len(casos), rotulo,
-                    "; ".join(f"pessoa {p}: {pa} {i}..{f} contra {pb} {ib}..{fb} de {fo}"
-                              for p, pa, i, f, pb, ib, fb, fo in _ordenado_para_log(casos)[:10]))
+                    "; ".join(_linha_do_aviso(caso, fonte, primeiro_lado_e_desta_coleta)
+                              for caso in _ordenado_para_log(casos)[:10]))
         # Ruling 139: a discordancia de `fim` entre as duas fontes e resolvida por PRECEDENCIA, e a
         # linha perdedora e nomeada no log antes de o upsert decidir, nas DUAS direcoes. Sem isto a
         # decisao ficaria invisivel justamente onde ela muda o que o portal publica sobre pessoa

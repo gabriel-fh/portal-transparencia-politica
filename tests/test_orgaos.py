@@ -22,6 +22,9 @@ nao oferece junta (a sequencia A, B, A exata do Ruling 129, a re-filiacao A, A e
 """
 import json
 import re
+from collections import Counter
+from datetime import date
+from itertools import permutations
 from types import SimpleNamespace
 
 import polars as pl
@@ -1254,6 +1257,83 @@ def test_a_filiacao_do_senado_apaga_a_derivada_que_chegou_antes(banco, tmp_raw, 
                   "where f.pessoa_id = %s order by f.inicio", (pessoa,))
         # o PRB derivado saiu; o DEM derivado, que nao sobrepoe nada do Senado, ficou
         assert c.fetchall() == [("REPUBLICANOS", senado.FONTE), ("DEM", camara.FONTE_API)]
+
+
+def test_a_ordem_do_aviso_nao_depende_da_ordem_que_o_returning_devolveu():
+    """Achado N2: `_ordenado_para_log` nao tinha observador, e trocar por `list(casos)` passava tudo.
+
+    A propriedade e a do Ruling 146, a mesma do `distinct on`: o que o operador le nao pode depender
+    de uma escolha do plano de execucao. `delete ... returning` devolve as linhas SEM ordem nenhuma,
+    entao duas execucoes da mesma carga poderiam imprimir o mesmo aviso em ordens diferentes, e
+    `[:10]` faria pior, porque com mais de dez casos a ordem decide QUAIS dez o operador ve.
+
+    A assertiva e invariancia por permutacao, e isso de proposito nao e uma copia da implementacao:
+    qualquer ordenacao estavel por uma chave total satisfaz, e `list(casos)` nao satisfaz. As 24
+    permutacoes do corpo abaixo sao exaustivas, entao nao ha sorte envolvida.
+
+    O corpo tem `fim` NULO e `inicio` NULO de proposito: `None` nao compara com `date` em Python, e
+    sem o `str` da chave a funcao estouraria com `TypeError` justamente no caso que o Ruling 141
+    descreve (fim ausente).
+    """
+    casos = [
+        (9001, "B", date(2015, 2, 1), None,
+         "REPUBLICANOS", date(2015, 2, 1), date(2017, 7, 31), senado.FONTE),
+        (9001, "A", date(2011, 1, 1), date(2015, 1, 1), "PT", date(2011, 1, 1), None, senado.FONTE),
+        (9002, "C", None, date(2019, 1, 1), "PP", date(2018, 1, 1), None, senado.FONTE),
+        (9001, "A", date(2015, 2, 1), date(2019, 1, 1), "PSB", date(2016, 1, 1), None, senado.FONTE),
+    ]
+    assert len({(c[0], str(c[2]), c[1]) for c in casos}) == len(casos), "o corpo tem chave repetida"
+
+    esperado = load._ordenado_para_log(list(casos))
+    assert Counter(map(repr, esperado)) == Counter(map(repr, casos)), "a funcao perdeu ou criou linha"
+    for permutacao in permutations(casos):
+        assert load._ordenado_para_log(list(permutacao)) == esperado, (
+            f"a ordem do aviso mudou com a ordem de entrada: {permutacao}")
+
+
+def test_o_aviso_do_Ruling_142_nomeia_a_fonte_de_CADA_lado_nas_duas_direcoes(banco, tmp_raw, caplog):
+    """Achado N3: na direcao que APAGA, o aviso prendia a fonte no lado errado da frase.
+
+    O `returning` dos dois `delete` devolve UMA fonte, a da linha ja GRAVADA, e qual metade da frase
+    ela descreve depende da direcao. A frase antiga colava essa fonte sempre na SEGUNDA metade, entao
+    no lado que apaga ela dizia "de camara_api" sobre o par que vinha do Senado: fonte errada sobre
+    pessoa nomeada, no aviso que existe exatamente para o humano conferir a decisao.
+
+    As duas direcoes aqui dao a MESMA frase, e isso e a propriedade: o mesmo fato, nomeado igual, com
+    a Camara (que DEDUZ o fim) de um lado e o Senado (que o PUBLICA) do outro, seja qual for a ordem
+    de chegada. O que muda entre as duas e o rotulo, e o teste afirma os dois.
+    """
+    frase = ("PRB 2015-02-01..2017-08-01 de camara_api "
+             "contra REPUBLICANOS 2015-02-01..2017-07-31 de senado_api")
+
+    # 1. direcao que APAGA: a derivada ja esta gravada e o Senado chega
+    _pessoa_das_duas_casas(banco, "9108", "999108", "PARLAMENTAR DA FONTE NO AVISO, CAMARA ANTES")
+    da_camara = _gravar_historico(banco, "999108", _payload_historico("999108", [
+        (57, "2015-02-01T00:00", "PRB", "Exercício", "Entrada - Posse de Eleito Titular"),
+        (57, "2017-08-01T00:00", "DEM", "Exercício", "Alteração de partido"),
+    ]))
+    load.carregar_filiacoes(banco, da_camara)
+    do_senado = _gravar_filiacoes(banco, "9108", "PARLAMENTAR DA FONTE NO AVISO, CAMARA ANTES", [
+        ("REPUBLICANOS", "2015-02-01", "2017-07-31")])
+    with caplog.at_level("WARNING"):
+        load.carregar_filiacoes(banco, do_senado)
+    assert "a linha ja gravada FOI apagada" in caplog.text
+    assert frase in caplog.text, f"a frase do aviso mudou: {caplog.text}"
+    caplog.clear()
+
+    # 2. direcao que TIRA DO ESTAGIO: o Senado ja esta gravado e a derivada chega perdendo
+    _pessoa_das_duas_casas(banco, "9109", "999109", "PARLAMENTAR DA FONTE NO AVISO, SENADO ANTES")
+    outro_senado = _gravar_filiacoes(banco, "9109", "PARLAMENTAR DA FONTE NO AVISO, SENADO ANTES", [
+        ("REPUBLICANOS", "2015-02-01", "2017-07-31")])
+    load.carregar_filiacoes(banco, outro_senado)
+    outra_camara = _gravar_historico(banco, "999109", _payload_historico("999109", [
+        (57, "2015-02-01T00:00", "PRB", "Exercício", "Entrada - Posse de Eleito Titular"),
+        (57, "2017-08-01T00:00", "DEM", "Exercício", "Alteração de partido"),
+    ]))
+    with caplog.at_level("WARNING"):
+        load.carregar_filiacoes(banco, outra_camara)
+    assert "esta coleta NAO grava a sua" in caplog.text
+    assert frase in caplog.text, f"a frase do aviso mudou: {caplog.text}"
 
 
 def test_a_mesma_fonte_com_dois_fim_na_mesma_chave_levanta_nomeando(banco, tmp_raw):
