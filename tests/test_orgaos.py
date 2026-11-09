@@ -487,6 +487,84 @@ def test_o_fim_publicado_nao_depende_da_ordem_de_chegada(banco, tmp_raw):
     assert (registros, descartados) == (2, 1)
 
 
+ROTULO_DE_QUEM_VENCE = "esta coleta VENCE e reescreve o fim"
+ROTULO_DE_QUEM_PERDE = "a linha que ja estava VENCE e esta coleta nao a reescreve"
+
+
+def _colisao_carregada(banco, codigo, id_camara, nome, senado_antes):
+    """Carrega a MESMA filiacao das duas fontes na ordem pedida; devolve (pessoa, log da 2a carga).
+
+    O corpo e o de `_filiacao_das_duas_fontes`: chave `(pessoa, ZZ, 2015-02-01)` nas duas fontes com
+    `fim` diferente, o do Senado publicado (2019-03-10) e o da Camara inferido do evento seguinte
+    (2019-03-11). So a SEGUNDA carga ve as duas linhas, entao e a dela que o log fala.
+    """
+    pessoa, do_senado, da_camara = _filiacao_das_duas_fontes(banco, codigo, id_camara, nome)
+    primeira, segunda = (do_senado, da_camara) if senado_antes else (da_camara, do_senado)
+    load.carregar_filiacoes(banco, primeira)
+    return pessoa, segunda
+
+
+def _fim_da_colisao(banco, pessoa):
+    with banco.cursor() as c:
+        c.execute("select fim from filiacao where pessoa_id = %s and partido = %s and inicio = %s",
+                  (pessoa, PARTIDO_EM_CONFLITO, INICIO_EM_CONFLITO))
+        linhas = c.fetchall()
+    assert len(linhas) == 1, f"a chave da 004 deixou {len(linhas)} linhas"
+    return str(linhas[0][0])
+
+
+def test_o_rotulo_de_quem_VENCE_a_colisao_bate_com_o_fim_que_ficou(banco, tmp_raw, caplog):
+    """Ruling 151: o rotulo que o operador le E o `fim` que ficou na tabela, na MESMA assertiva.
+
+    A decisao sobre a chave colidente esta escrita DUAS vezes, em duas linguagens: o `where` do
+    `FILIACAO_UPSERT` decide em SQL se a linha gravada e reescrita, e a comparacao em Python decide
+    qual dos dois rotulos o operador le sobre o mesmo fato. Duas copias do mesmo predicado divergem,
+    e nenhum teste alcancava os rotulos: um mutante que invertesse so a comparacao em Python nao era
+    observavel, entao o aviso podia passar a dizer o contrario do que a tabela guarda sem a suite
+    notar.
+
+    As duas metades sao necessarias e cada uma pega um lado:
+
+    - o ROTULO pega a divergencia do lado do Python (inverter a comparacao de la troca o rotulo e
+      este teste reprova);
+    - o `fim` QUE FICOU pega a do lado do SQL (inverter o `where` do upsert deixa o rotulo igual e
+      muda a tabela, e este teste reprova).
+
+    Afirmar so o rotulo mediria a frase e nao a verdade dela, que e o mesmo defeito do teste de
+    `trocas` que o plano trouxe: repetir a implementacao e passar sempre.
+
+    Esta direcao e a Camara ANTES: a derivada ja esta gravada e o Senado chega para reescrever o
+    `fim`, porque ele PUBLICA `DataDesfiliacao` e a Camara o deduz.
+    """
+    pessoa, segunda = _colisao_carregada(
+        banco, "9104", "999104", "PARLAMENTAR DO ROTULO QUE VENCE", senado_antes=False)
+    with caplog.at_level("WARNING"):
+        load.carregar_filiacoes(banco, segunda)
+    assert ROTULO_DE_QUEM_VENCE in caplog.text
+    assert ROTULO_DE_QUEM_PERDE not in caplog.text
+    # e o estado bate com o rotulo: quem escreveu foi esta coleta, a do Senado
+    assert _fim_da_colisao(banco, pessoa) == FIM_DO_SENADO
+
+
+def test_o_rotulo_de_quem_PERDE_a_colisao_bate_com_o_fim_que_ficou(banco, tmp_raw, caplog):
+    """A outra direcao do Ruling 151, e o rotulo tem de ser o OUTRO com o mesmo `fim` no fim.
+
+    Senado ANTES: a linha publicada ja esta gravada e a derivada da Camara chega perdendo, entao o
+    operador le "a linha que ja estava VENCE" e a tabela conserva o `fim` do Senado. O `fim` final e
+    o MESMO das duas direcoes, e e isso que o Ruling 139 existe para garantir: a ordem de chegada nao
+    decide o que o portal publica. O que muda entre as direcoes e o rotulo, e e por isso que os dois
+    testes existem em vez de um.
+    """
+    pessoa, segunda = _colisao_carregada(
+        banco, "9105", "999105", "PARLAMENTAR DO ROTULO QUE PERDE", senado_antes=True)
+    with caplog.at_level("WARNING"):
+        load.carregar_filiacoes(banco, segunda)
+    assert ROTULO_DE_QUEM_PERDE in caplog.text
+    assert ROTULO_DE_QUEM_VENCE not in caplog.text
+    # o `fim` publicado pelo Senado ficou, apesar de a Camara ter sido a ultima a chegar
+    assert _fim_da_colisao(banco, pessoa) == FIM_DO_SENADO
+
+
 def test_precedencia_da_filiacao_cobre_as_duas_fontes_que_escrevem_nela(banco, base_filiacoes):
     """Fonte de filiacao sem precedencia declarada perderia de todas as outras em silencio.
 
