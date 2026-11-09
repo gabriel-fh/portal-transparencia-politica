@@ -507,6 +507,39 @@ def test_precedencia_da_filiacao_cobre_as_duas_fontes_que_escrevem_nela(banco, b
     assert banco.execute("select count(*) from filiacao").fetchone()[0] == antes
 
 
+def test_a_precedencia_da_filiacao_tem_exatamente_as_duas_fontes_de_hoje():
+    """ALARME DE CONFIGURACAO: a comparacao de precedencia do `delete` e invisivel com DUAS fontes.
+
+    Este teste nao mede comportamento, ele fixa a CONFIGURACAO sob a qual uma medicao desta tarefa
+    vale, e o motivo de ele existir e uma coisa que a mutacao mostrou:
+
+    - `APAGAR_FILIACAO_GRAVADA_QUE_PERDE` junta `coleta c` com `c.fonte <> %(fonte)s`, entao toda
+      linha gravada que ele alcanca vem de uma das OUTRAS fontes. Com duas fontes no dicionario, "a
+      outra fonte" e uma so, com uma precedencia so, e ai `precedencia_da_gravada < a_que_chega` e
+      INDISTINGUIVEL de um simples "fonte diferente": trocar a comparacao por `is distinct from` nao
+      muda nenhuma linha apagada. Medido na rodada de conserto 3: o mutante que afrouxa a comparacao
+      nao era observavel pelo teste nenhum.
+    - UMA TERCEIRA FONTE torna a comparacao observavel na hora, porque a mesma carga passa a alcancar
+      linhas gravadas de DUAS precedencias diferentes, e a afrouxada apagaria a de precedencia MAIOR,
+      que e justamente a que deveria vencer.
+
+    Entao, ao acrescentar uma terceira fonte de filiacao aqui: **a bateria de mutacao do `delete`
+    tem de ser refeita**, com o afrouxamento da comparacao de precedencia dentro dela. Sem isso, o
+    projeto herda uma medicao que deixou de valer no commit que mexeu neste dicionario.
+
+    `_exigir_fonte_de_filiacao_conhecida` e o outro guarda, e eles sao diferentes: aquele obriga a
+    DECLARAR a fonte nova, este obriga a OLHAR para o `delete` ao declara-la.
+
+    O QUE AS DUAS FONTES DE HOJE DIZEM SOBRE A MESMA FILIACAO, medido em 2026-11-06 nas 25 pessoas
+    com identificador nas duas casas: 23 chaves aparecem nas duas fontes; dessas, 14 tem a MESMA data
+    de inicio, 5 tem datas diferentes (a da Camara sempre UM DIA depois, porque ela e o instante do
+    evento de posse e nao a data da filiacao), 4 tem data so no Senado e **ZERO** tem data so na
+    Camara. E essa assimetria que a precedencia existe para resolver: o Senado PUBLICA e a Camara
+    DEDUZ.
+    """
+    assert load.PRECEDENCIA_DA_FILIACAO == {senado.FONTE: 2, camara.FONTE_API: 1}
+
+
 # ------------------------------------------------------------------ orgao e composicao
 
 def test_orgao_do_csv_que_a_api_nao_lista_entra_sem_apagar_o_tipo(banco, base_comissoes, tmp_raw):
