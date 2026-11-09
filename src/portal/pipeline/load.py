@@ -1846,12 +1846,50 @@ PRECEDENCIA_DA_FILIACAO = {
 # mesma filiacao com o fim ignorado, e e exatamente o caso que a Camara produz na ultima corrida.
 #
 # O QUE A REGRA NAO FAZ, e isso foi medido antes de escolher: casar por `pessoa_id` SOZINHO (periodos
-# sobrepostos de partidos diferentes) apagaria filiacao real. Medido: 41 linhas da Camara perderiam e
-# a pessoa 9028 perderia 11 anos de PSDB (2012 a 2024) que NENHUMA outra linha cobre, porque o Senado
-# publica PL em 2011 e em 2024 e nada no meio. Com a regra desta tabela, 22 das 1347 linhas da Camara
-# perdem, em 15 pessoas, e a unica perda grande (2895 dias da pessoa 9634) e a remocao de uma
-# afirmacao FALSA: a corrida de DEM que o `/historico` deixou aberta em 2007 enquanto o Senado
-# publica DEM ate 2011, DEM de novo em 2019, UNIÃO e PSB.
+# sobrepostos de partidos diferentes) apagaria filiacao real. Medido: 41 linhas da Camara perderiam,
+# em 20 pessoas, e a pessoa 9028 perderia 11 anos de PSDB (2012 a 2024) que NENHUMA outra linha
+# cobre, porque o Senado publica PL em 2011 e em 2024 e nada no meio.
+#
+# QUANTO A REGRA DESTA TABELA TIRA, com a soma conferivel na propria frase (medido em 2026-11-09 nas
+# mesmas 754 coletas: 673 de `/historico` e 81 de filiacoes, base `portal_t13fus2` antes e
+# `portal_t13inv` depois):
+#
+#   14   linhas da Camara perdem SO pelo ramo 1 (mesmo partido, periodos sobrepostos)
+#    8   perdem SO pelo ramo 2 (mesmo `inicio`, partido diferente)
+#    0   perdem pelos DOIS ramos, e esse zero nao e sorte: par que satisfaz os dois tem partido E
+#        `inicio` iguais, que e a chave colidente, e o `not (MESMA_CHAVE)` a exclui dos dois lados
+#   ---
+#   22   linhas perdem no total, de 1347, em 15 pessoas
+#
+# NAO CONFUNDIR COM AS 45, e esta armadilha ja custou um achado de revisao. Contando o lado da Camara
+# como um todo, ele cai de 1347 para 1302 linhas, 45 em 19 pessoas, e a diferenca sao as 22 acima MAIS
+# 23 chaves COLIDENTES que nao perdem nada: a linha fica, o `on conflict` so troca o dono dela para a
+# coleta do Senado (14 pessoas). 22 + 23 = 45, e as 23 sao decisao do upsert, nao desta tabela.
+#
+# A unica perda grande das 22 (2895 dias da pessoa 9634) e a remocao de uma afirmacao FALSA: a corrida
+# de DEM que o `/historico` deixou aberta em 2007 enquanto o Senado publica DEM ate 2011, DEM de novo
+# em 2019, UNIÃO e PSB.
+#
+# O QUE SOBRA DEPOIS DA REGRA, e e pre-condicao para por filiacao na tela (achado N1, do mesmo
+# formato do B3). Medido na base recarregada: 18 PARES DE FILIACAO SIMULTANEA em 10 pessoas nao
+# fundidas, com siglas diferentes e periodos que SE SOBREPOEM (eram 43 pares em 18 pessoas antes
+# deste conserto, entao a regra reduziu e nao criou). A tela nao pode mostrar duas filiacoes vigentes
+# no mesmo dia sobre pessoa nomeada. Os 18 se repartem assim:
+#
+#    6   sao o MESMO partido sob duas siglas, dos seis pares que a `035` declara (PMDB/MDB,
+#        SDD/SD/SOLIDARIEDADE, PR/PL): tabela de equivalencia de sigla resolve
+#   12   NAO sao, em 6 pessoas, e tabela de equivalencia NAO resolve: PFL/AVANTE, PMDB/PSC,
+#        PPB/S-Partido, PR/S-Partido, PTB/PDT, S.PART./PSC, SD/MDB, SD/PL. Sao as duas fontes
+#        discordando do FATO, e a saida deles e o Ruling 92 (trabalho humano), nao normalizacao
+#    7   dos 18 (3 deles entre os 12) tem um lado com `fim` NULO, que o Ruling 141 manda ler como
+#        AUSENCIA: a corrida que o `/historico` deixou aberta sobrepoe tudo o que vem depois, entao
+#        parte desta sobreposicao e artefato de fim desconhecido, nao filiacao dupla de fato
+#
+# E ATENCAO AO TEXTO DA `035`: o `comment on view vw_trocas_partido` diz que o que a carga nao resolve
+# sao "duas linhas de periodos DISJUNTOS com duas siglas do mesmo partido". A palavra e estreita: os
+# 18 pares acima se SOBREPOEM e 12 deles nao sao sigla do mesmo partido. Consertar a frase dentro da
+# migracao pede uma `036`, que esta rodada nao abriu; a medicao correta e esta, e e aqui que o
+# proximo leitor a encontra.
 FILIACAO_MESMA_FILIACAO = (
     "((b.partido = a.partido "
     "  and a.inicio < coalesce(b.fim, date '9999-12-31') "
