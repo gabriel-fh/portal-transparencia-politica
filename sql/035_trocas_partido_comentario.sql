@@ -19,8 +19,15 @@
 -- NAO resolve, e por isso esta aqui, e a sigla: as duas fontes nomeiam o mesmo partido de formas
 -- diferentes, e duas linhas de periodos DISJUNTOS com siglas diferentes do mesmo partido continuam
 -- sendo duas filiacoes para a view. Pares medidos: PRB e REPUBLICANOS, PR e PL, SDD/SD e
--- SOLIDARIEDADE, PMDB e MDB, S.PART. e S/Partido, PFL e DEM. Tabela de equivalencia de sigla e
--- escopo novo e nao e desta tarefa.
+-- SOLIDARIEDADE, PMDB e MDB, S.PART. e S/Partido, PFL e DEM. A tabela de equivalencia pede data
+-- de corte por partido, e decisao de produto e nao e desta tarefa; o que e desta tarefa e dizer
+-- que resolver os seis pares e PRE-CONDICAO para por essa contagem numa tela.
+--
+-- RODADA DE CONSERTO 3: este arquivo foi EDITADO depois de commitado, e a regra que ele proprio
+-- cita permite isso neste caso exato, porque nenhum banco duravel o tinha aplicado. Medido antes
+-- de editar, nos 33 bancos da instancia: `portal` tem 28 migracoes e nao tem a 034 nem a 035, e
+-- as duas unicas bases com a 035 aplicada eram clones de medicao desta sessao. Depois da 035
+-- entrar em qualquer base duravel, esta mesma regra transforma qualquer mudanca aqui em 036.
 
 comment on view vw_trocas_partido is
     'Por pessoa: `partidos` e a sequencia das LINHAS de `filiacao` em ordem cronologica (uma entrada '
@@ -31,11 +38,14 @@ comment on view vw_trocas_partido is
     'mundo. Duas fontes descrevendo a mesma filiacao com `inicio` diferente dariam duas linhas, e a '
     'carga resolve isso por precedencia desde a rodada de conserto 2 (Ruling 142: periodo sobreposto '
     'ou mesmo inicio, a fonte que publica vence a que deduz). O que a carga NAO resolve e a SIGLA: '
-    '`partido` e vocabulario verbatim de cada fonte, e o mesmo partido aparece como PRB e '
-    'REPUBLICANOS, PR e PL, SDD/SD e SOLIDARIEDADE, PMDB e MDB, S.PART. e S/Partido, PFL e DEM. '
-    'Duas linhas de periodos DISJUNTOS com duas siglas do mesmo partido contam como duas filiacoes '
-    'aqui, e isso infla `cardinality(partidos)` e pode inflar `trocas`. Tabela de equivalencia de '
-    'sigla e escopo novo, declarado na Tarefa 13.';
+    '`partido` e vocabulario verbatim de cada fonte, e duas linhas de periodos DISJUNTOS com duas '
+    'siglas do mesmo partido contam como duas filiacoes aqui, inflando `cardinality(partidos)` e '
+    'podendo inflar `trocas`. ISTO E PRE-CONDICAO, NAO NOTA DE RODAPE: antes de publicar esta '
+    'contagem numa tela, resolva os seis pares de sigla medidos em 2026-11-06, porque sem eles a '
+    'tela mostra troca que nao houve sobre pessoa NOMEADA. Os seis: PRB e REPUBLICANOS; PR e PL; '
+    'SDD/SD e SOLIDARIEDADE; PMDB e MDB; S.PART. e S/Partido; PFL e DEM. O portal nao mostra '
+    'filiacao hoje (Ruling 141), e e so por isso que declarar basta. A tabela de equivalencia '
+    'pede data de corte por partido, e decisao de produto, declarada na Tarefa 13.';
 
 comment on column filiacao.inicio is
     'Data em que a filiacao comeca, e o que ela SIGNIFICA depende da fonte da coleta. De '

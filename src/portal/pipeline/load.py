@@ -1825,7 +1825,8 @@ PRECEDENCIA_DA_FILIACAO = {
 # 37 pares discordam do `inicio`, produzindo 16 pares de filiacao com periodo sobreposto em 11
 # pessoas vivas, e `vw_trocas_partido` publicava 4 trocas para o senador 5672 onde a fonte diz 3.
 #
-# DUAS LINHAS DESCREVEM A MESMA FILIACAO quando:
+# DUAS LINHAS DESCREVEM A MESMA FILIACAO quando (Ruling 142, emendado pelo Ruling 148 depois de
+# esta medicao: a segunda condicao nao estava na letra do 142 e passou a fazer parte dela):
 #
 # 1. sao do mesmo `partido` e os periodos se SOBREPOEM; ou
 # 2. tem o MESMO `inicio`, mesmo com `partido` diferente, porque ninguem entra em dois partidos no
@@ -1928,6 +1929,15 @@ where c.fonte <> %(fonte)s
 order by b.pessoa_id, b.inicio, b.partido
 """
 
+# POR QUE APAGAR E ACEITAVEL AQUI, e este e o unico `delete` de fato do projeto (Ruling 147).
+# A linha de `filiacao` e DERIVADA: ela veio de uma copia bruta em Parquet que nunca e apagada,
+# e a coleta que a produziu continua no banco. Apagar linha derivada nao perde FATO, perde uma
+# CONCLUSAO, e a conclusao se reconstroi recarregando a mesma coleta. E isso que separa este
+# `delete` de apagar dado de origem, que continua proibido: a camada bruta guarda a evidencia.
+# Sem ele o resultado dependeria de qual carga rodou antes, que e o defeito que o Ruling 142
+# existe para fechar. O escopo e estreito de proposito: nunca a chave colidente (essa e do
+# `on conflict`), nunca periodo disjunto, so fonte de precedencia ESTRITAMENTE menor descrevendo
+# a mesma filiacao, e as duas direcoes vao para o log antes de qualquer linha sair.
 APAGAR_FILIACAO_GRAVADA_QUE_PERDE = f"""
 delete from filiacao b using coleta c, stage_filiacao a
 where c.id = b.coleta_id and a.pessoa_id = b.pessoa_id
