@@ -154,7 +154,25 @@ A causa: os senadores em exercício foram eleitos em **2018**, e 2018 era exatam
 - [ ] `condicao` do mandato da Câmara (titular ou suplente) vem do `historico`.
 - [ ] Se orientação por liderança levantar a cobertura da infidelidade, é lá que se mede.
 
-### Menores, não urgentes
+### Estetica e visual, decidido em 2026-11-10
+
+A ordem e do Gabriel: **usabilidade primeiro, melhoria visual depois.** Nada desta secao bloqueia
+leitura, e e por isso que ela vem depois.
+
+- [ ] **Foto de cada politico, quando a fonte publicar.** O Senado publica: o campo
+  `UrlFotoParlamentar` vem no proprio payload do parlamentar, medido em 2026-11-10
+  (`http://www.senado.leg.br/senadores/img/fotos-oficiais/senador5672.jpg`). **Nenhuma camada deste
+  projeto coleta nem guarda esse campo hoje:** `grep -i foto` em `src`, `sql` e `web` nao devolve
+  uma linha. O lado da Camara ficou **nao verificado**, e isto e medicao e nao fato sobre a API: ela
+  devolveu 503 em quatro tentativas, nas duas rotas, no dia da medicao.
+  A decisao a tomar antes de por na tela nao e de codigo: o portal **aponta** para a imagem no
+  servidor da casa, com link direto, ou **copia** a imagem para a camada bruta como qualquer outro
+  fato, com `coleta_id` e hora da copia? Apontar vaza o leitor para o `senado.leg.br` e quebra em
+  silencio quando eles mudarem o caminho. Copiar e o que a regra do projeto manda, porque e o que
+  torna a imagem citavel, e custa armazenamento e uma leitura da licenca de uso da imagem oficial.
+- [ ] **O visual por inteiro.** A tela hoje e HTML quase sem estilo.
+
+### Menores, nao urgentes
 
 - [ ] ~25 itens cosméticos no ledger: linha longa, import desagrupado, docstring desatualizada.
 
@@ -164,15 +182,15 @@ A causa: os senadores em exercício foram eleitos em **2018**, e 2018 era exatam
 
 | | |
 |---|---|
-| Tarefas mergeadas | **12 de 16** |
-| Testes na `main` | **775**, mais 1 pulado que exige a camada bruta real |
-| Migrações | 27 (com o buraco do `013`, documentado) |
-| Decisões registradas no ledger | **118 rulings**, cada uma com o custo se estiver errada |
-| Linhas de ledger | 4.136 |
+| Tarefas mergeadas | **14 de 15** (a 14 esta em branch, commitada e sem revisao) |
+| Testes na `main` | **831**, mais 1 pulado que exige a camada bruta real |
+| Migrações | **35** na `main` (com o buraco do `013`, documentado), 36 no branch da 14 |
+| Decisões registradas no ledger | **154 rulings** distintas, até a 156, cada uma com o custo se estiver errada |
+| Linhas de ledger | **5.442** |
 | Rodadas de correção da Tarefa 8 | 10, com 4 revisões independentes |
 | Rodadas de correção da Tarefa 11 | 5 mais adjudicação, com 2 revisões |
 | Achados de revisão fechados na Tarefa 11 | **19** (13 na primeira revisão, 6 na re-revisão) |
 | Formas de cobertura falsa catalogadas | **10**, cada uma com o caso real que a gerou |
 | Defeitos graves que vieram de decisões minhas | 4 na Tarefa 8, mais 1 que sobreviveu por um rótulo meu que envelheceu |
-| Erros meus de medição, nomeados e registrados | **16** |
+| Erros meus de medição, nomeados e registrados | **22** |
 | Vezes que medição de implementador ou revisor me corrigiu | **15**, e nas 15 eu estava errado |
