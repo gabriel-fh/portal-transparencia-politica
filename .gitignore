@@ -7,3 +7,6 @@ __pycache__/
 .venv/
 *.egg-info/
 .pytest_cache/
+.env.local
+web/.env
+web/.env.local
