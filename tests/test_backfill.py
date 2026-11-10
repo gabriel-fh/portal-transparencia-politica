@@ -812,15 +812,21 @@ def test_unidade_que_falhou_continua_pendente_mesmo_com_a_etapa_marcada_concluid
 
 
 class ClienteDoSenado:
-    """Responde `/senador/{codigo}` e `/senador/{codigo}/mandatos` com as amostras REAIS.
+    """Responde os quatro recursos por parlamentar do Senado com as amostras REAIS.
 
-    O codigo da amostra e trocado pelo pedido, porque `validar_detalhe` e `validar_mandatos` recusam
-    corpo de outro parlamentar. Entra pelos coletores reais, entao o Parquet bruto que a carga le
-    tambem e o real.
+    `/senador/{codigo}`, `/mandatos`, `/filiacoes` e `/comissoes`. O codigo da amostra e trocado pelo
+    pedido, porque os quatro validadores recusam corpo de outro parlamentar. Entra pelos coletores
+    reais, entao o Parquet bruto que a carga le tambem e o real.
+
+    Os dois ultimos entraram na Tarefa 13: `unidades_dependentes` passou a produzir quatro unidades
+    por senador, e um cliente que respondesse o detalhe no lugar das filiacoes faria a etapa inteira
+    falhar por envelope inesperado.
     """
 
     DETALHE = (FIXTURES / "senado_detalhe_5672.json").read_bytes()
     MANDATOS = (FIXTURES / "senado_mandatos_5672.json").read_bytes()
+    FILIACOES = (FIXTURES / "senado_filiacoes_5672.json").read_bytes()
+    COMISSOES = (FIXTURES / "senado_comissoes_5672.json").read_bytes()
 
     def __init__(self):
         self.pedidas: list[str] = []
@@ -837,7 +843,9 @@ class ClienteDoSenado:
     def obter(self, url, *, tipo_esperado="application/json", params=None):
         self.pedidas.append(url)
         codigo = url.rstrip("/").split("/senador/")[1].split("/")[0]
-        amostra = self.MANDATOS if url.endswith("/mandatos") else self.DETALHE
+        por_sufixo = {"/mandatos": self.MANDATOS, "/filiacoes": self.FILIACOES,
+                      "/comissoes": self.COMISSOES}
+        amostra = next((a for sufixo, a in por_sufixo.items() if url.endswith(sufixo)), self.DETALHE)
         return amostra.replace(b'"5672"', f'"{codigo}"'.encode())
 
 
@@ -848,6 +856,21 @@ def _senador_no_banco(conn, codigo: str, coleta: int) -> int:
     conn.execute(
         "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
         "coleta_id) values (%s, 'senado', %s, 1.0, 'fonte_direta', %s)", (pessoa, codigo, coleta))
+    return pessoa
+
+
+def _deputado_no_banco(conn, id_externo: str, coleta: int, legislatura: int = 57) -> int:
+    """Deputado com MANDATO na legislatura: e do mandato que sai a etapa `camara_por_deputado`."""
+    pessoa = conn.execute(
+        "insert into pessoa (nome_civil, coleta_id) values (%s, %s) returning id",
+        (f"DEPUTADO {id_externo} DE TESTE", coleta)).fetchone()[0]
+    conn.execute(
+        "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
+        "coleta_id) values (%s, 'camara', %s, 1.0, 'fonte_direta', %s)", (pessoa, id_externo, coleta))
+    conn.execute(
+        "insert into mandato (pessoa_id, cargo, legislatura, inicio, fim, coleta_id) "
+        "values (%s, 'deputado_federal', %s, '2023-02-01', '2027-01-31', %s)",
+        (pessoa, legislatura, coleta))
     return pessoa
 
 
@@ -892,9 +915,11 @@ def test_o_conselho_da_lacuna_fecha_a_lacuna_quando_executado(banco, tmp_raw, mo
     assert banco.execute(
         "select nascimento is not null from pessoa p join pessoa_identificador i "
         "on i.pessoa_id = p.id where i.id_externo = '6336'").fetchone() == (True,)
-    # e so as duas unidades do senador novo foram a fonte: a retomada e por unidade
+    # e so as unidades do senador novo foram a fonte: a retomada e por unidade. Quatro desde a
+    # Tarefa 13, que acrescentou filiacoes e comissoes ao mesmo ciclo dependente.
     assert sorted(cliente.pedidas[ja_pedidas:]) == [
-        f"{senado.BASE}/senador/6336", f"{senado.BASE}/senador/6336/mandatos"]
+        f"{senado.BASE}/senador/6336", f"{senado.BASE}/senador/6336/comissoes",
+        f"{senado.BASE}/senador/6336/filiacoes", f"{senado.BASE}/senador/6336/mandatos"]
 
 
 def test_era_sem_nenhuma_unidade_nao_conta_como_concluida(banco, tmp_raw):
@@ -954,9 +979,12 @@ def test_unidades_dependentes_saem_do_banco_e_nao_do_registro_fixo(banco):
         "insert into pessoa_identificador (pessoa_id, sistema, id_externo, confianca, metodo, "
         "coleta_id) values (%s, 'senado', '5672', 1.0, 'fonte_direta', %s)", (pessoa, coleta))
     etapas = backfill.unidades_dependentes(banco)
+    # so a etapa do Senado: nao ha mandato de deputado neste banco, e a etapa `camara_por_deputado`
+    # sai do `mandato` das legislaturas medidas, nao do cadastro inteiro
     assert [e.nome for e in etapas] == ["senado_por_parlamentar"]
     assert [(u.fonte, u.recurso) for u in etapas[0].unidades] == [
-        (senado.FONTE, "mandatos_5672"), (senado.FONTE, "detalhe_5672")]
+        (senado.FONTE, "mandatos_5672"), (senado.FONTE, "detalhe_5672"),
+        (senado.FONTE, "filiacoes_5672"), (senado.FONTE, "comissoes_5672")]
     # e os recursos casam com os passos de carga que os consomem, senao a coleta nao viraria nucleo
     for unidade in etapas[0].unidades:
         assert any(p.casa(unidade.fonte, unidade.recurso) for p in backfill.ORDEM_DE_CARGA)
@@ -990,9 +1018,11 @@ def test_era_de_2003_em_diante_recebe_a_etapa_anual_da_camara():
 
 def test_a_etapa_base_vem_antes_de_toda_era_e_nao_pertence_a_eleicao_nenhuma():
     assert backfill.ERA_DA_BASE == 0
-    # tres etapas, nao uma: o 504 de seis minutos do /blocos nao pode forcar a recoleta do cadastro
+    # etapas pequenas, nao uma: o 504 de seis minutos do /blocos nao pode forcar a recoleta do
+    # cadastro, e o 504 de `/lideres` (que a Tarefa 13 trouxe, e que falha na maioria das tentativas)
+    # nao pode forcar a recoleta da listagem das legislaturas
     nomes = [etapa.nome for etapa in backfill.unidades_da_base()]
-    assert nomes == ["base", "camara_legislaturas", "blocos"]
+    assert nomes == ["base", "camara_legislaturas", "camara_por_legislatura", "blocos"]
     fontes = {u.fonte for etapa in backfill.unidades_da_base() for u in etapa.unidades}
     assert fontes == {camara.FONTE, camara.FONTE_API, senado.FONTE}
 
@@ -1321,11 +1351,13 @@ def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw, monkeyp
     monkeypatch.setattr(backfill, "ANUAIS_DA_CAMARA", tuple(
         (nome, url, recurso, getattr(camara, coletor.__name__))
         for nome, url, recurso, coletor in backfill.ANUAIS_DA_CAMARA))
-    # um senador no banco, senao o registro dependente vem vazio e os coletores por parlamentar
-    # apareceriam como "sem porta" por falta de ENTRADA, nao por falta de porta
+    # um senador e um deputado no banco, senao o registro dependente vem vazio e os coletores por
+    # parlamentar apareceriam como "sem porta" por falta de ENTRADA, nao por falta de porta. O
+    # deputado precisa de MANDATO numa legislatura medida: e dele que sai `camara_por_deputado`
     coleta = db.registrar_coleta(banco, senado.FONTE, senado.RECURSO_SENADORES, "u", "raw/x",
                                  "ok", 1, None)
     _senador_no_banco(banco, "5672", coleta)
+    _deputado_no_banco(banco, "204426", coleta)
     registros = (
         backfill.unidades_da_base() + backfill.unidades_dependentes(banco)
         + backfill.unidades_de_legislatura([55]) + backfill.unidades_da_era(2026)
@@ -1335,7 +1367,9 @@ def test_toda_fonte_implementada_tem_porta_no_entrypoint(banco, tmp_raw, monkeyp
     for etapa in registros:
         for unidade in etapa.unidades:
             unidade.coletar(banco, None)
-    assert len(coletores) == 19, coletores        # o conjunto medido, para a conta nao andar sozinha
+    # 19 antes da Tarefa 13, que acrescentou sete coletores: orgaos, lideres, historico e
+    # orgaos_deputados na Camara, filiacoes, comissoes e liderancas no Senado
+    assert len(coletores) == 26, coletores        # o conjunto medido, para a conta nao andar sozinha
     assert coletores - chamados == {"camara.coletar_blocos"}
 
 

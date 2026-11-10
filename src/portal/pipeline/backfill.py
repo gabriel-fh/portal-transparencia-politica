@@ -191,12 +191,25 @@ def unidades_da_base() -> list[Etapa]:
                     camara.coletar_legislaturas),
             Unidade(senado.FONTE, senado.RECURSO_SENADORES, f"{senado.BASE}/senador/lista/atual",
                     senado.coletar_senadores),
+            # Tarefa 13: os dois recursos de orgao e lideranca que NAO dependem de nada do banco
+            Unidade(camara.FONTE_API, camara.RECURSO_ORGAOS, camara.URL_ORGAOS, camara.coletar_orgaos),
+            Unidade(senado.FONTE, senado.RECURSO_LIDERANCAS, f"{senado.BASE}/composicao/lideranca",
+                    senado.coletar_liderancas),
         ]),
         Etapa("camara_legislaturas", [
             Unidade(camara.FONTE_API, camara.recurso_deputados_legislatura(legislatura),
                     camara.URL_DEPUTADOS_API,
                     partial(_coletar_legislatura, legislatura=legislatura))
             for legislatura in LEGISLATURAS_MEDIDAS
+        ]),
+        # Etapa PROPRIA, e nao junto da listagem, por causa do custo da retomada: medido em
+        # 2026-11-06, `/legislaturas/{n}/lideres` e paginado (50 paginas na 56) e responde 504 na
+        # maioria das tentativas, inclusive na primeira pagina. Na mesma etapa da listagem, cada
+        # rodada recoletaria o cadastro por causa de um 504 da lideranca.
+        Etapa("camara_por_legislatura", [
+            unidade
+            for legislatura in LEGISLATURAS_MEDIDAS
+            for unidade in _unidades_da_legislatura_medida(legislatura)
         ]),
         # uma unidade por bloco, nao uma por `coletar_blocos`: o 504 de um bloco nao pode levar os
         # outros, e cada bloco tem a sua propria linha `coleta` e o seu proprio `erro`
@@ -208,8 +221,26 @@ def unidades_da_base() -> list[Etapa]:
     ]
 
 
+def _unidades_da_legislatura_medida(legislatura: int) -> list[Unidade]:
+    """Lideranca de bancada e composicao de orgao de UMA legislatura medida (Tarefa 13).
+
+    So para legislatura de `LEGISLATURAS_MEDIDAS`: `camara.exigir_legislatura_medida` recusa as outras
+    com `ValueError` antes da rede (Ruling 135), e uma unidade que nao pode existir gravaria `erro`
+    dizendo que a fonte caiu quando a fonte nunca foi chamada. Mesma decisao de
+    `unidades_anuais_da_camara` para ano fora da janela.
+    """
+    return [
+        Unidade(camara.FONTE_API, camara.recurso_lideres(legislatura),
+                camara.URL_LIDERES.format(legislatura=legislatura),
+                partial(_coletar_lideres, legislatura=legislatura)),
+        Unidade(camara.FONTE, camara.recurso_orgaos_deputados(legislatura),
+                camara.URL_ORGAOS_DEPUTADOS.format(legislatura=legislatura),
+                partial(_coletar_orgaos_deputados, legislatura=legislatura)),
+    ]
+
+
 def unidades_dependentes(conn: psycopg.Connection) -> list[Etapa]:
-    """Os recursos POR PARLAMENTAR do Senado, cujos nomes so existem depois da CARGA.
+    """Os recursos POR PARLAMENTAR, cujos nomes so existem depois da CARGA.
 
     `mandatos_{codigo}` e `detalhe_{codigo}` precisam do `CodigoParlamentar`, e o codigo so esta no
     banco depois de `carregar_senado_senadores`. Logo o ciclo e coletar, carregar, COLETAR DE NOVO, e
@@ -220,22 +251,54 @@ def unidades_dependentes(conn: psycopg.Connection) -> list[Etapa]:
     automatico exige data confirmada nas duas bases). Sem aceite nao ha decisao `ativa` do lado do
     Senado, e sem ela nenhum `cpf_hash` e provado por duas pessoas distintas: a fusao da Tarefa 8b
     propoe ZERO candidatas, nao porque o algoritmo erre, mas porque a entrada nao foi coletada.
+
+    A TAREFA 13 TROUXE TRES RECURSOS POR PESSOA, e e aqui que eles vivem pela mesma razao (Ruling
+    136): `filiacoes_{codigo}` e `comissoes_{codigo}` por senador, e `historico_{id}` por deputado,
+    cada um com a sua PROPRIA linha de `coleta`. Uma coleta so para centenas de respostas deixaria a
+    retomada sem granularidade e o `freshness` sem saber o que falta.
+
+    O recorte dos deputados e `mandato` de `deputado_federal` nas `LEGISLATURAS_MEDIDAS`, nao os 7889
+    do cadastro historico: a legislatura 55 para tras nao foi medida, e `/historico` de deputado do
+    seculo passado seria coleta que nenhuma pos-condicao deste projeto confere. Medido em 2026-11-06:
+    648 deputados na legislatura 57 e 613 na 56, e os 648 somam 6867 linhas de historico.
     """
     codigos = [linha[0] for linha in conn.execute(
         "select id_externo from pessoa_identificador where sistema = 'senado' order by id_externo")]
-    if not codigos:
-        return []
-    return [Etapa("senado_por_parlamentar", [
-        unidade
-        for codigo in codigos
-        for unidade in (
-            Unidade(senado.FONTE, f"mandatos_{codigo}",
-                    f"{senado.BASE}/senador/{codigo}/mandatos",
-                    partial(_coletar_mandatos, codigo=codigo)),
-            Unidade(senado.FONTE, f"detalhe_{codigo}", f"{senado.BASE}/senador/{codigo}",
-                    partial(_coletar_detalhe, codigo=codigo)),
-        )
-    ])]
+    deputados = [linha[0] for linha in conn.execute(
+        "select distinct i.id_externo from mandato m "
+        "join pessoa_identificador i on i.pessoa_id = m.pessoa_id "
+        "where i.sistema = 'camara' and m.cargo = 'deputado_federal' "
+        "and m.legislatura = any(%s) order by i.id_externo",
+        (list(LEGISLATURAS_MEDIDAS),))]
+    etapas = []
+    if codigos:
+        etapas.append(Etapa("senado_por_parlamentar", [
+            unidade
+            for codigo in codigos
+            for unidade in (
+                Unidade(senado.FONTE, f"mandatos_{codigo}",
+                        f"{senado.BASE}/senador/{codigo}/mandatos",
+                        partial(_coletar_mandatos, codigo=codigo)),
+                Unidade(senado.FONTE, f"detalhe_{codigo}", f"{senado.BASE}/senador/{codigo}",
+                        partial(_coletar_detalhe, codigo=codigo)),
+                Unidade(senado.FONTE, senado._recurso_filiacoes(codigo),
+                        f"{senado.BASE}/senador/{codigo}/filiacoes",
+                        partial(_coletar_filiacoes, codigo=codigo)),
+                Unidade(senado.FONTE, senado._recurso_comissoes(codigo),
+                        f"{senado.BASE}/senador/{codigo}/comissoes",
+                        partial(_coletar_comissoes, codigo=codigo)),
+            )
+        ]))
+    if deputados:
+        # etapa propria: a lista de deputados cresce por outro caminho (a listagem da legislatura) e
+        # o custo dela e de centenas de requisicoes, entao a retomada dela nao pode depender do Senado
+        etapas.append(Etapa("camara_por_deputado", [
+            Unidade(camara.FONTE_API, camara.recurso_historico(id_deputado),
+                    camara.URL_HISTORICO.format(id=id_deputado),
+                    partial(_coletar_historico, id_deputado=id_deputado))
+            for id_deputado in deputados
+        ]))
+    return etapas
 
 
 def _coletar_mandatos(conn, cliente, *, codigo: str) -> int:
@@ -244,6 +307,26 @@ def _coletar_mandatos(conn, cliente, *, codigo: str) -> int:
 
 def _coletar_detalhe(conn, cliente, *, codigo: str) -> int:
     return senado.coletar_detalhe(conn, cliente, codigo)
+
+
+def _coletar_filiacoes(conn, cliente, *, codigo: str) -> int:
+    return senado.coletar_filiacoes(conn, cliente, codigo)
+
+
+def _coletar_comissoes(conn, cliente, *, codigo: str) -> int:
+    return senado.coletar_comissoes(conn, cliente, codigo)
+
+
+def _coletar_historico(conn, cliente, *, id_deputado: str) -> int:
+    return camara.coletar_historico(conn, cliente, id_deputado)
+
+
+def _coletar_lideres(conn, cliente, *, legislatura: int) -> int:
+    return camara.coletar_lideres(conn, cliente, legislatura)
+
+
+def _coletar_orgaos_deputados(conn, cliente, *, legislatura: int) -> int:
+    return camara.coletar_orgaos_deputados(conn, cliente, legislatura)
 
 
 def unidades_de_legislatura(legislaturas: Collection[int]) -> list[Etapa]:
@@ -259,6 +342,11 @@ def unidades_de_legislatura(legislaturas: Collection[int]) -> list[Etapa]:
     return [Etapa(f"camara_legislatura_{n}", [
         Unidade(camara.FONTE_API, camara.recurso_deputados_legislatura(n),
                 camara.URL_DEPUTADOS_API, partial(_coletar_legislatura, legislatura=n)),
+        # a lideranca e a composicao de orgao da legislatura entram SO quando ela e medida: fora
+        # disso `camara.exigir_legislatura_medida` recusaria antes da rede e a unidade gravaria um
+        # `erro` que nao e erro de fonte. A listagem de deputados continua valendo para qualquer n,
+        # porque e ela que o Ruling 110 manda o operador coletar para fechar a lacuna de mandato.
+        *(_unidades_da_legislatura_medida(n) if n in LEGISLATURAS_MEDIDAS else []),
     ]) for n in sorted(set(legislaturas))]
 
 
@@ -708,6 +796,23 @@ ORDEM_DE_CARGA: tuple[Passo, ...] = (
     Passo(load.carregar_proposicoes, camara.FONTE, _prefixo("proposicoes_")),
     Passo(load.carregar_autores, camara.FONTE, _prefixo("autores_")),
     Passo(load.carregar_temas, camara.FONTE, _prefixo("temas_")),
+    # Tarefa 13. As arestas novas:
+    # - `/orgaos` antes da composicao: e o unico recurso da Camara com o TIPO do orgao, e o upsert da
+    #   composicao preserva o tipo por `coalesce` em vez de apaga-lo (59 dos 215 orgaos do CSV nao
+    #   estao em `/orgaos`, entao a ordem inversa tambem carrega, so sem tipo em 156 deles).
+    # - pessoa antes de tudo aqui: composicao e filiacao resolvem a pessoa por
+    #   `pessoa_identificador` e falham alto, nomeadas, quando ela nao esta carregada.
+    Passo(load.carregar_orgaos, camara.FONTE_API, _igual(camara.RECURSO_ORGAOS)),
+    Passo(load.carregar_orgaos_deputados, camara.FONTE,
+          _prefixo(camara.RECURSO_ORGAOS_DEPUTADOS_PREFIXO)),
+    Passo(load.carregar_lideres, camara.FONTE_API, _prefixo(camara.RECURSO_LIDERES_PREFIXO)),
+    Passo(load.carregar_comissoes, senado.FONTE, _prefixo(senado.RECURSO_COMISSOES_PREFIXO)),
+    Passo(load.carregar_liderancas, senado.FONTE, _igual(senado.RECURSO_LIDERANCAS)),
+    # `carregar_filiacoes` casa com DOIS (fonte, recurso), e `Passo` tem uma fonte so: duas entradas
+    # para a mesma funcao, que e o unico caso do projeto em que isso acontece. A alternativa seria
+    # `Passo` com lista de fontes, e ela mudaria a classe por causa de um caso.
+    Passo(load.carregar_filiacoes, senado.FONTE, _prefixo(senado.RECURSO_FILIACOES_PREFIXO)),
+    Passo(load.carregar_filiacoes, camara.FONTE_API, _prefixo(camara.RECURSO_HISTORICO_PREFIXO)),
 )
 
 # `legislaturas.csv` nao tem passo proprio: ele e carregado COMO COMPANHEIRO de
